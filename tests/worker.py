@@ -382,7 +382,19 @@ def shared_store():
     wk(A, "note", w["id"], "--set", "amended", code=1)
     git("push", "-q", "--force-with-lease", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git]
+def detached():
+    w = start(A, "--task", "detached")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    branch = git("branch", "--show-current", cwd=co)
+    git("checkout", "-q", "--detach", cwd=co); (co / "d").write_text("d\n"); git("add", "d", cwd=co); git("commit", "-qm", "only-detached", cwd=co)
+    oid = git("rev-parse", "HEAD", cwd=co); git("checkout", "-q", branch, cwd=co)
+    r = js(wk(A, "close", w["id"], "--json"))
+    assert r["removed"] and any("only-detached" in n and saved(w) in n for n in r["notes"]), r
+    assert run("git", "merge-base", "--is-ancestor", oid, saved(w), cwd=REPO, code=None).returncode == 0, "the commit is not on the keeper"
+    w = start(A, "--from", w["id"])["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    git("checkout", "-q", "--detach", cwd=co); git("checkout", "-q", "-", cwd=co)
+    r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and not any("detached" in n for n in r["notes"]), r
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached]
 passed, failed, skipped = 0, [], []
 try:
     setup()

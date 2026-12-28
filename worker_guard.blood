@@ -1,0 +1,44 @@
+// What a snapshot would upload that it must not, or would leave behind that it must not.
+namespace gitd.worker
+
+const MAX_REFLOG: str = "10000"
+const MAX_LEFT: u64 = 64
+
+struct Left { oid: str, subject: str }
+
+// ---------------------------------------------------------------------------
+// Commits left on a detached HEAD
+
+/// The commits HEAD was moved away from while detached that no branch or keeper ref holds: git
+/// names them in the reflog, which goes away with the checkout.
+fn left_behind(co: str, rec: Record, head: str) -> Vec<Left>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let log = gitd.gitcmd.probe(co, ["log", "-g", "-n", MAX_REFLOG, "--format=%gs", "HEAD"])? ?? ""
+    let seen: Set<str> = Set.new()
+    let found: Vec<Left> = Vec.new()
+    for line in log.lines() {
+        if !line.starts_with("checkout: moving from ") { continue }
+        let words = line.split(" ")
+        // Only a detached HEAD is written as a full id.
+        if words.len() != 6 || !valid_oid(words[3]) || !seen.insert(words[3].clone()) { continue }
+        let oid = words[3].clone()
+        let args: Vec<str> = ["rev-list", "-n1", "--ignore-missing", oid.clone(), "--not", "--branches", "--remotes", "--tags"]
+        if !head.is_empty() { args.push(head.clone()) }
+        if !rec.base_oid.is_empty() { args.push(rec.base_oid.clone()) }
+        if git(co, args)?.is_empty() { continue }
+        if found.len() >= MAX_LEFT {
+            fail refused("too many commits were left on a detached HEAD to save: put them on branches and push those")
+        }
+        found.push(Left { subject: git(co, ["log", "-n1", "--format=%s", oid.clone()])?, oid })
+    }
+    found
+}
+
+fn left_warnings(rec: Record, left: Vec<Left>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for l in left {
+        out.push("commit ${oid_short(l.oid)} left on a detached HEAD is saved under ${saved_ref(rec)}: ${l.subject}")
+    }
+    out
+}

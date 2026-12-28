@@ -88,7 +88,7 @@ fn cut_short(co: str, rec: Record) -> bool
         return true
     }
     let parts = rec.last_state.split(" ")
-    if parts.len() != 4 { return false }
+    if parts.len() < 4 { return false }
     let now = snapshot(co)?
     if now.head != parts[0] { return false }
     let gone = net(co, ["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", parts[3].clone(), now.work_tree.clone()])?

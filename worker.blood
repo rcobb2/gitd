@@ -116,7 +116,7 @@ pub struct DeepenResult { worker: str, fetched: bool, commits: u64 }
 @derive(std.Json)
 pub struct SweepResult { repo: str, removed_refs: Vec<str> }
 
-struct Snapshot { head: str, head_ref: str, index_tree: str, work_tree: str }
+struct Snapshot { head: str, head_ref: str, index_tree: str, work_tree: str, left: Vec<Left> = [] }
 
 struct RemoteRef { name: str, oid: str }
 struct Remote { default_branch: str, refs: Vec<RemoteRef> }
