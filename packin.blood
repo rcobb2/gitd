@@ -576,9 +576,9 @@ priv fn write_index(path: str, mut entries: Vec<Entry>, hash: [u8; 20], fsync: b
     let prior: Option<Resolved> = .None
     for e in entries {
         let .Some(obj) = e.resolved else { fail corrupt("unresolved pack object") }
-        if prior is .Some(old) && old.oid == obj.oid && (old.size != obj.size || old.kind != obj.kind) {
-            fail corrupt("conflicting objects in pack")
-        }
+        // As `git index-pack --strict`. Two copies are more than waste: when each copy's delta chain can
+        // lead to the other, a reader that looks the base up by name goes round forever.
+        if prior is .Some(old) && old.oid == obj.oid { fail corrupt("the same object appears twice in the pack") }
         for i in 0..20 { out.push_byte(obj.oid.byte(i)) }
         prior = .Some(obj)
     }

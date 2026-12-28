@@ -228,7 +228,7 @@ test "pack corruption and truncation at every byte, plus trailing junk, leave no
     }
 }
 
-test "Git indexes an empty pack and a pack with duplicate objects" {
+test "an empty pack is valid and a repeated object is refused" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close_quiet()
@@ -241,6 +241,7 @@ test "Git indexes an empty pack and a pack with duplicate objects" {
             pack.push_bytes(header)
             for _ in 0..count.to_u64() { put_blob(mut pack, b"") }
             write_signed(spool, pack.view_of())?
+            if count > 0 { expect_corrupt(repo, spool)?; continue }
             let i = ingest(repo, spool, false)?
             assert i.count == count
             run(tmp.path(), "git index-pack -o \"$1/reference.idx\" \"$1/fixture.pack\"", [])?
