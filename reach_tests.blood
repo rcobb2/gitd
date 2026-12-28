@@ -1,0 +1,329 @@
+namespace gitd.reach
+
+priv const BASE_DATE: i64 = 1_700_000_000
+
+priv fn git_run(dir: str, args: Vec<str>, date: i64, shallow: str) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Reach Test",
+        "GIT_AUTHOR_EMAIL=reach@example.com",
+        "GIT_COMMITTER_NAME=Reach Test",
+        "GIT_COMMITTER_EMAIL=reach@example.com",
+        "GIT_AUTHOR_DATE=${date} +0000",
+        "GIT_COMMITTER_DATE=${date} +0000",
+    ]
+    if !shallow.is_empty() { env.push("GIT_SHALLOW_FILE=${shallow}") }
+    cmd.env = .Some(env)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn git_ok(dir: str, args: Vec<str>, date: i64 = BASE_DATE, shallow: str = "") -> str
+    needs { std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let out = git_run(dir, args, date, shallow)?
+    if out.status != .Code(0) { std.sys.Stdio.eprintln(out.stderr) }
+    assert out.status == .Code(0)
+    out.stdout.trim().clone()
+}
+
+priv fn oid_set(text: str) -> std.Set<git.Oid> fails { git.Error } {
+    let oids: std.Set<git.Oid> = std.Set.new()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let end = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let _ = oids.insert(git.Oid.parse(line[0..end])?)
+    }
+    oids
+}
+
+priv fn git_objects(dir: str, tips: Vec<git.Oid>, shallow: str = "") -> std.Set<git.Oid>
+    needs { std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, git.Error } {
+    if tips.is_empty() { return std.Set.new() }
+    let args: Vec<str> = ["rev-list", "--objects"]
+    for oid in tips { args.push(oid.to_hex()) }
+    oid_set(git_ok(dir, args, BASE_DATE, shallow)?)?
+}
+
+priv fn write_shallow(path: str, ids: std.Set<git.Oid>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    for oid in ids.items_view() {
+        text.push_str(oid.to_hex())
+        text.push_byte('\n')
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move text))?
+}
+
+priv fn read_shallow(dir: str) -> std.Set<git.Oid> needs { std.sys.Fs } fails { std.sys.IoError, git.Error } {
+    let text = try { std.sys.Fs.read_text(std.path.join(dir, ".git/shallow"))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return std.Set.new(),
+        std.Malformed { .. } => fail git.Error.InvalidOid,
+        _ => ?,
+    }
+    oid_set(text)?
+}
+
+priv fn assert_same(a: std.Set<git.Oid>, b: std.Set<git.Oid>)
+    needs { std.test.Asserts } {
+    assert a.len() == b.len()
+    for oid in a.items_view() { assert b.contains(oid) }
+}
+
+priv fn oid_vec(set: std.Set<git.Oid>) -> Vec<git.Oid> {
+    let out: Vec<git.Oid> = []
+    for oid in set.items_view() { out.push(oid) }
+    out
+}
+
+priv fn assert_complete(
+    dir: str, before: std.Set<git.Oid>, old_shallow: std.Set<git.Oid>, wants: Vec<git.Oid>, p: Plan,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, git.Error } {
+    let available = before.clone()
+    for oid in p.objects {
+        assert !before.contains(oid)
+        assert available.insert(oid)
+    }
+    let boundary = old_shallow.clone()
+    for oid in p.shallow { assert boundary.insert(oid) }
+    for oid in p.unshallow { assert boundary.remove(oid) }
+    let path = std.path.join(dir, "after-shallow")
+    write_shallow(path, boundary)?
+    let reachable = git_objects(dir, wants, path)?
+    for oid in reachable.items_view() { assert available.contains(oid) }
+}
+
+priv fn make_graph(dir: str, seed: u64) -> Vec<git.Oid>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, git.Error } {
+    let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+    let rng = std.rand.seeded(seed)
+    let commits: Vec<git.Oid> = []
+    std.sys.Fs.make_dir_all(std.path.join(dir, "sub"))?
+    for i in 0u64..12 {
+        let name = if i % 3 == 0 { "before-rename" } else { "after-rename" }
+        std.sys.Fs.write(std.path.join(dir, name), std.bytes.of_str("node ${i / 3}"))?
+        std.sys.Fs.write(std.path.join(dir, "sub/child"), std.bytes.of_str("variant ${rng.next() % 4}"))?
+        let _ = git_ok(dir, ["read-tree", "--empty"])?
+        let _ = git_ok(dir, ["add", name.clone(), "sub/child"])?
+        let _ = git_ok(dir, ["update-index", "--add", "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,submodule"])?
+        let tree = git_ok(dir, ["write-tree"])?
+        let args: Vec<str> = ["commit-tree", tree, "-m", "node ${i}"]
+        if i > 0 {
+            let parent = match i {
+                1 | 2 => 0,
+                3 => 1,
+                4 => 2,
+                11 => 10,
+                _ => rng.next() % i,
+            }
+            args.push("-p")
+            args.push(commits[parent].to_hex())
+            if i >= 3 && i < 11 {
+                let other = match i { 3 => 2, 4 => 1, _ => rng.next() % i }
+                if other != parent { args.push("-p"); args.push(commits[other].to_hex()) }
+            }
+        }
+        let time = match i {
+            0 => 3,
+            1 | 2 => 2,
+            3 => 1,
+            4 => 5,
+            11 => 7,
+            _ => rng.next() % 7,
+        }
+        commits.push(git.Oid.parse(git_ok(dir, args, BASE_DATE + time.to_i64())?)?)
+    }
+    let _ = git_ok(dir, ["update-ref", "refs/heads/main", commits[11].to_hex()])?
+    let _ = git_ok(dir, ["update-ref", "refs/heads/excluded", commits[0].to_hex()])?
+    let _ = git_ok(dir, ["update-ref", "refs/heads/cross-a", commits[3].to_hex()])?
+    let _ = git_ok(dir, ["update-ref", "refs/heads/cross-b", commits[4].to_hex()])?
+    let _ = git_ok(dir, ["tag", "-a", "inner", "-m", "inner", commits[4].to_hex()])?
+    let _ = git_ok(dir, ["tag", "-a", "outer", "-m", "outer", "inner"])?
+    commits
+}
+
+priv fn fixture_parity(dir: str, seed: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, git.Error, gitd.Error } {
+    let commits = make_graph(dir, seed)?
+    let repo = git.open(dir)?
+    let tag = git.refs.resolve_ref(repo, "refs/tags/outer")?
+    let store = git.object.Store.open(repo)?
+    let tips: Vec<git.Oid> = [commits[11], commits[3], commits[0], tag]
+    let all = oid_set(git_ok(dir, ["rev-list", "--objects", "--all"])?)?
+    let full = plan(repo, mut store, Want { wants: tips.clone() })?
+    assert_same(oid_set_from_vec(full.objects), all)
+    assert connected(repo, mut store, tips, [])?
+    let auto = plan(repo, mut store, Want { wants: [commits[11], commits[3], commits[4]], include_tag: true })?
+    assert_same(oid_set_from_vec(auto.objects), all)
+    let cross = plan(repo, mut store, Want { wants: [commits[3]], depth: 1, include_tag: true })?
+    assert !cross.objects.contains(tag)
+
+    let rng = std.rand.seeded(seed + 66)
+    let closure_file = std.path.join(dir, "before-shallow")
+    for _ in 0..12 {
+        let want: Vec<git.Oid> = [commits[rng.next() % 12], commits[rng.next() % 12]]
+        let have: Vec<git.Oid> = [commits[rng.next() % 12], commits[rng.next() % 12]]
+        let shallows = oid_set_from_vec(if rng.next() % 2 == 0 { [have[0]] } else { [] })
+        write_shallow(closure_file, shallows)?
+        let before = git_objects(dir, have, closure_file)?
+        let missing = git.Oid.parse("2222222222222222222222222222222222222222")?
+        let p = plan(repo, mut store, Want {
+            wants: want.clone(), haves: [have[0], have[1], missing], client_shallow: oid_vec(shallows),
+        })?
+        let args: Vec<str> = ["rev-list", "--objects", want[0].to_hex(), want[1].to_hex(),
+            "--not", have[0].to_hex(), have[1].to_hex()]
+        let stock = oid_set(git_ok(dir, args, BASE_DATE, closure_file)?)?
+        for oid in p.objects { assert stock.contains(oid) }
+        assert_complete(dir, before, shallows, want, p)?
+        let deeper = plan(repo, mut store, Want {
+            wants: want.clone(), haves: have.clone(), client_shallow: oid_vec(shallows), depth: 1 + rng.next() % 5,
+        })?
+        assert_complete(dir, before, shallows, want, deeper)?
+    }
+}
+
+priv fn oid_set_from_vec(oids: Vec<git.Oid>) -> std.Set<git.Oid> {
+    let set: std.Set<git.Oid> = std.Set.new()
+    for oid in oids { let _ = set.insert(oid) }
+    set
+}
+
+test "randomized reachability and full object parity with Git" (seed: u64) {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-random")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        fixture_parity(temp.path(), seed)?
+    }
+}
+
+priv fn shallow_parity(dir: str, seed: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, git.Error, gitd.Error } {
+    let src = std.path.join(dir, "src")
+    std.sys.Fs.make_dir_all(src)?
+    let commits = make_graph(src, seed)?
+    let repo = git.open(src)?
+    let store = git.object.Store.open(repo)?
+    let rng = std.rand.seeded(seed + 34)
+    for i in 0..6 {
+        let at = std.path.join(dir, "clone-${i}")
+        let wants: Vec<git.Oid> = if i == 4 { [commits[11], commits[3], commits[4], commits[0]] } else { [commits[11]] }
+        let depth: u64 = if i == 0 { 1 } else if i == 1 || i == 4 { 2 + rng.next() % 4 } else { 0 }
+        let since = BASE_DATE + (rng.next() % 7 + 1).to_i64()
+        let spec = match i {
+            2 | 5 => "--shallow-since=@${since}",
+            3 => "--shallow-exclude=excluded",
+            _ => "--depth=${depth}",
+        }
+        let refs = if i == 4 { "--no-single-branch" } else { "--single-branch" }
+        let args: Vec<str> = ["clone", "-q", "--no-tags", refs.clone(), spec.clone()]
+        if i == 5 { args.push("--shallow-exclude=excluded") }
+        args.push("file://${src}")
+        args.push(at.clone())
+        let _ = git_ok(dir, args)?
+        let p = plan(repo, mut store, Want {
+            wants: wants.clone(), depth, include_tag: i != 4,
+            deepen_since: if i == 2 || i == 5 { .Some(since) } else { .None },
+            deepen_not: if i == 3 || i == 5 { [commits[0]] } else { [] },
+        })?
+        let stock = read_shallow(at)?
+        if p.shallow.len() != stock.len() {
+            std.sys.Stdio.eprintln("seed ${seed} ${spec} case ${i} / planned ${p.shallow} / stock ${oid_vec(stock)}")
+            std.sys.Stdio.eprintln(git_ok(src, ["log", "--all", "--format=%H %ct %P"])?)
+            std.sys.Stdio.eprintln(git_ok(src, ["rev-list", "--max-age=${since}", "main", "^excluded"])?)
+        }
+        assert_same(oid_set_from_vec(p.shallow), stock)
+        let packed = git_ok(at, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])?
+        let packed_oids = oid_set(packed)?
+        if p.objects.len() != packed_oids.len() {
+            std.sys.Stdio.eprintln("seed ${seed} ${spec} ${refs}")
+            for oid in packed_oids.items_view() {
+                if !p.objects.contains(oid) {
+                    let kind = git_ok(src, ["cat-file", "-t", oid.to_hex()])?
+                    std.sys.Stdio.eprintln("stock-only ${kind} ${oid}")
+                }
+            }
+            for oid in p.objects {
+                if !packed_oids.contains(oid) { std.sys.Stdio.eprintln("plan-only ${oid}") }
+            }
+        }
+        assert_same(oid_set_from_vec(p.objects), packed_oids)
+        assert_complete(src, std.Set.new(), std.Set.new(), wants, p)?
+
+        if i != 0 { continue }
+        let before = git_objects(at, [commits[11]])?
+        let next_depth = 2 + rng.next() % 4
+        let _ = git_ok(at, ["fetch", "-q", "--depth=${next_depth}", "origin", "main"])?
+        let deeper = plan(repo, mut store, Want {
+            wants: [commits[11]], haves: [commits[11]], client_shallow: [commits[11]], depth: next_depth,
+        })?
+        assert deeper.unshallow == [commits[11]]
+        assert_same(oid_set_from_vec(deeper.shallow), read_shallow(at)?)
+        assert_complete(src, before, stock, [commits[11]], deeper)?
+    }
+    let refused = try {
+        let _ = plan(repo, mut store, Want { wants: [commits[11]], deepen_not: [commits[11]] })?
+        false
+    } catch { gitd.Error.Refused { msg } => msg == "no commits selected for shallow requests", _ => ? }
+    assert refused
+    let stock_refused = git_run(dir, ["clone", "-q", "--branch", "main", "--shallow-exclude=main",
+        "file://${src}", "refused"], BASE_DATE, "")?
+    assert stock_refused.status != .Code(0)
+    assert stock_refused.stderr.contains("no commits selected for shallow requests")
+}
+
+test "randomized depth, since, exclude and deepen match upload-pack" (seed: u64) {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-shallow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        shallow_parity(temp.path(), seed)?
+    }
+}
+
+test "want tags, trees and blobs with blob:none; reject broken push edges" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-objects")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let commits = make_graph(dir, 0)?
+        let repo = git.open(dir)?
+        let tip = commits[11]
+        let blob = git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD:sub/child"])?)?
+        let tree = git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD^{tree}"])?)?
+        let _ = git_ok(dir, ["tag", "-a", "blob", "-m", "explicit blob target", blob.to_hex()])?
+        let tag = git.refs.resolve_ref(repo, "refs/tags/blob")?
+        let missing = git.Oid.parse("2222222222222222222222222222222222222222")?
+        let input = std.path.join(dir, "invalid")
+        let _ = git_ok(dir, ["update-index", "--add", "--cacheinfo", "100644,${missing},missing"])?
+        let bad_tree = git.Oid.parse(git_ok(dir, ["write-tree", "--missing-ok"])?)?
+        std.sys.Fs.write(input, std.bytes.of_str(
+            "tree ${blob}\nauthor x <x@y> 1 +0000\ncommitter x <x@y> 1 +0000\n\nbad tree type\n"
+        ))?
+        let wrong = git.Oid.parse(git_ok(dir, ["hash-object", "--literally", "-w", "-t", "commit", input.clone()])?)?
+        std.sys.Fs.write(input, std.bytes.of_str("truncated tree"))?
+        let malformed = git.Oid.parse(git_ok(dir, ["hash-object", "--literally", "-w", "-t", "tree", input.clone()])?)?
+        std.sys.Fs.write(input, std.bytes.of_str("truncated commit"))?
+        let broken = git.Oid.parse(git_ok(dir, ["hash-object", "--literally", "-w", "-t", "commit", input])?)?
+        let store = git.object.Store.open(repo)?
+        for oid in [bad_tree, wrong, malformed, broken] { assert !connected(repo, mut store, [oid], [blob])? }
+        assert connected(repo, mut store, [tip], [commits[10]])?
+        for want in [tip, tree, tag, blob] {
+            let p = plan(repo, mut store, Want { wants: [want], blob_none: true })?
+            let expected = oid_set(git_ok(dir, ["rev-list", "--objects", "--filter=blob:none", want.to_hex()])?)?
+            assert_same(oid_set_from_vec(p.objects), expected)
+        }
+        let bad_shallow = try {
+            let _ = plan(repo, mut store, Want { wants: [tip], client_shallow: [blob] })?
+            false
+        } catch { gitd.Error.Protocol { .. } => true, _ => ? }
+        assert bad_shallow
+    }
+}

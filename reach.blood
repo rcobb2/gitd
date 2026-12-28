@@ -1,0 +1,444 @@
+namespace gitd.reach
+
+// Count both distinct objects and queued edges, so wide trees and octopus merges
+// cannot make a walk allocate an unbounded worklist.
+priv const MAX_OBJECTS: u64 = 4_000_000
+priv const MAX_PENDING: u64 = 1_000_000
+priv const MAX_INPUTS: u64 = 100_000
+priv const MAX_TAG_CHAIN: u64 = 256
+
+pub struct Want {
+    pub wants: Vec<git.Oid>
+    pub haves: Vec<git.Oid> = []
+    pub client_shallow: Vec<git.Oid> = []
+    pub depth: u64 = 0
+    pub deepen_since: Option<i64> = .None
+    pub deepen_not: Vec<git.Oid> = []
+    pub include_tag: bool = false
+    pub blob_none: bool = false
+}
+
+pub struct Plan {
+    pub objects: Vec<git.Oid> = []
+    pub shallow: Vec<git.Oid> = []
+    pub unshallow: Vec<git.Oid> = []
+}
+
+@derive(Eq, Copy)
+priv struct Key { oid: git.Oid }
+
+impl std.SipHash for Key {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let raw: [u8; 32] = [0u8; 32]
+        let n = x.oid.raw_len()
+        for i in 0..n { raw[i] = x.oid.byte(i) }
+        key.hash13(raw[0..n])
+    }
+}
+
+priv fn walk_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+priv fn bounded(n: u64, max: u64) fails { gitd.Error } {
+    if n >= max { fail gitd.Error.Refused { msg: "object walk limit exceeded" } }
+}
+
+@derive(Copy)
+priv struct Edge {
+    oid: git.Oid
+    kind: Option<git.ObjectKind> = .None
+    // Stock Git treats a want and any object named directly by a wanted tag
+    // as explicit objects for the blob filter.
+    explicit: bool = false
+}
+
+priv fn queue(mut pending: Vec<Edge>, edge: Edge) fails { gitd.Error } {
+    bounded(pending.len(), MAX_PENDING)?
+    pending.push(edge)
+}
+
+priv fn expect(kind: git.ObjectKind, want: Option<git.ObjectKind>) fails { git.Error } {
+    if want is .Some(expected) && kind != expected { fail git.Error.BadObject { at: 0 } }
+}
+
+priv fn queue_tree(fmt: git.ObjectFormat, data: [u8], mut pending: Vec<Edge>) fails { git.Error, gitd.Error } {
+    let pos: u64 = 0
+    let width = fmt.hash_len()
+    while pos < data.len {
+        let sp = std.bytes.find_byte(data, pos, data.len, ' ')
+        if sp == pos || sp >= data.len || sp - pos > 6 { fail git.Error.BadObject { at: pos } }
+        let mode: u32 = 0
+        for i in pos..sp {
+            let c = data[i]
+            if c < '0' || c > '7' { fail git.Error.BadObject { at: i } }
+            mode = (mode << 3) | (c - '0').to_u32()
+        }
+        let start = sp + 1
+        let nul = std.bytes.find_byte(data, start, data.len, 0u8)
+        if nul == start || nul >= data.len || width > data.len - nul - 1 {
+            fail git.Error.BadObject { at: start }
+        }
+        let name = data[start..nul]
+        if std.bytes.find_byte(name, 0, name.len, '/') < name.len ||
+            std.bytes.eq(name, b".") || std.bytes.eq(name, b"..") || std.bytes.eq(name, b".git") {
+            fail git.Error.BadObject { at: start }
+        }
+        pos = nul + 1 + width
+        if mode > 0xFFFF { fail git.Error.BadObject { at: sp } }
+        let kind: git.ObjectKind = match mode & 0xF000 {
+            0x4000 => .Tree,
+            0xA000 | 0x8000 => .Blob,
+            0xE000 => continue, // gitlink belongs to a different object database
+            _ => fail git.Error.BadObject { at: sp },
+        }
+        let oid = git.Oid.from_bytes(fmt, data[nul + 1..pos])?
+        queue(mut pending, Edge { oid, kind: .Some(kind) })?
+    }
+}
+
+priv struct Walk {
+    seen: std.SecureMap<Key, git.ObjectKind>
+    pending: Vec<Edge> = []
+    trees: Vec<Edge> = []
+    shallow: Vec<git.Oid> = []
+}
+
+priv fn Walk.roots(mut walk: Walk, ids: [git.Oid]) fails { gitd.Error } {
+    bounded(ids.len(), MAX_INPUTS)?
+    for oid in ids { queue(mut walk.pending, Edge { oid, explicit: true })? }
+}
+
+priv fn Walk.mark(mut walk: Walk, oid: git.Oid, kind: git.ObjectKind) fails { gitd.Error } {
+    bounded(walk.seen.len(), MAX_OBJECTS)?
+    walk.seen.insert(Key { oid }, kind)
+}
+
+@derive(Copy)
+priv enum WalkMode { Have, Send, Check }
+
+// A cut applies to parent edges only. The commit's tree is always traversed.
+priv fn Walk.run(
+    mut walk: Walk, mut store: git.object.Store, cuts: std.SecureMap<Key, bool>,
+    stop: std.SecureMap<Key, git.ObjectKind>, trusted: std.SecureMap<Key, bool>, mode: WalkMode, blob_none: bool,
+) needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    while !walk.pending.is_empty() || !walk.trees.is_empty() {
+        let edge = if walk.pending.is_empty() {
+            walk.trees.pop() catch { std.NotFound => break }
+        } else {
+            walk.pending.pop() catch { std.NotFound => break }
+        }
+        let oid = edge.oid
+        let key = Key { oid }
+        if stop.get_cloned(key) is .Some(kind) {
+            expect(kind, edge.kind)?
+            continue
+        }
+        if walk.seen.get_cloned(key) is .Some(kind) {
+            expect(kind, edge.kind)?
+            continue
+        }
+        if trusted.contains(key) {
+            if edge.kind is .Some(expected) {
+                let hdr = store.read_header(oid)?
+                expect(hdr.kind, .Some(expected))?
+                walk.mark(oid, hdr.kind)?
+            }
+            continue
+        }
+        let kind = match edge.kind {
+            .Some(k) => k,
+            .None => {
+                try { store.read_header(oid)?.kind } catch {
+                    git.Error.ObjectNotFound if mode is .Have => continue,
+                    git.Error.InvalidOid if mode is .Have => continue,
+                    _ => ?,
+                }
+            },
+        }
+        match kind {
+            .Blob => {
+                if blob_none && !edge.explicit { continue }
+                if mode is .Check && edge.kind is .Some(_) { expect(store.read_header(oid)?.kind, .Some(.Blob))? }
+            },
+            .Commit => {
+                let c = store.read_commit(oid)?
+                if !cuts.contains(key) {
+                    if !(mode is .Check) && store.is_shallow(oid) {
+                        if mode is .Send { walk.shallow.push(oid) }
+                    } else {
+                        for p in c.parents { queue(mut walk.pending, Edge { oid: p, kind: .Some(.Commit) })? }
+                    }
+                }
+                queue(mut walk.trees, Edge { oid: c.tree, kind: .Some(.Tree) })?
+            },
+            .Tree => {
+                let tree = store.read(oid)?
+                expect(tree.kind, .Some(.Tree))?
+                queue_tree(store.format, tree.data.view_of(), mut walk.pending)?
+            },
+            .Tag => {
+                let tag = store.read_tag(oid)?
+                queue(mut walk.pending, Edge {
+                    oid: tag.target, kind: .Some(tag.target_kind), explicit: edge.explicit,
+                })?
+            },
+        }
+        walk.mark(oid, kind)?
+    }
+}
+
+priv fn add_ids(mut set: std.SecureMap<Key, bool>, ids: [git.Oid]) fails { gitd.Error } {
+    bounded(ids.len(), MAX_INPUTS)?
+    for oid in ids { set.insert(Key { oid }, true) }
+}
+
+priv fn client_boundaries(
+    mut store: git.object.Store, ids: [git.Oid], key: std.crypto.SipKey,
+) -> std.SecureMap<Key, bool> needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    bounded(ids.len, MAX_INPUTS)?
+    let client: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
+    for oid in ids {
+        let id = Key { oid }
+        if client.contains(id) { continue }
+        let h = try { store.read_header(oid)? } catch {
+            git.Error.ObjectNotFound | git.Error.InvalidOid => continue,
+            _ => ?,
+        }
+        if !(h.kind is .Commit) { fail gitd.Error.Protocol { msg: "shallow object is not a commit" } }
+        client.insert(id, true)
+    }
+    client
+}
+
+@derive(Copy)
+priv struct CommitAt {
+    oid: git.Oid
+    depth: u64 = 1
+}
+
+priv fn commit_roots(mut store: git.object.Store, ids: [git.Oid]) -> Vec<CommitAt>
+    needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    bounded(ids.len(), MAX_INPUTS)?
+    let roots: Vec<CommitAt> = []
+    for oid in ids {
+        let tip = oid
+        let hops: u64 = 0
+        while true {
+            match store.read_header(tip)?.kind {
+                .Commit => { roots.push(CommitAt { oid: tip }); break },
+                .Tag => {
+                    bounded(hops, MAX_TAG_CHAIN)?
+                    tip = store.read_tag(tip)?.target
+                    hops += 1
+                },
+                _ => break,
+            }
+        }
+    }
+    roots
+}
+
+// FIFO means a depth-limited traversal first encounters each commit at its
+// shortest distance from any want, even when merges provide competing paths.
+priv fn select_commits(
+    mut store: git.object.Store, roots: Vec<CommitAt>, depth: u64, since: Option<i64>,
+    excluded: std.SecureMap<Key, u64>, key: std.crypto.SipKey,
+) -> std.SecureMap<Key, u64> needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    let seen: std.SecureMap<Key, u64> = std.SecureMap.with_key(key)
+    let enqueue: Vec<CommitAt> = []
+    for at in roots {
+        if seen.contains(Key { oid: at.oid }) || excluded.contains(Key { oid: at.oid }) { continue }
+        seen.insert(Key { oid: at.oid }, 0)
+        enqueue.push(CommitAt { oid: at.oid, depth: at.depth })
+    }
+    let i: u64 = 0
+    while i < enqueue.len() {
+        let at = enqueue[i]
+        i += 1
+        let c = store.read_commit(at.oid)?
+        if since is .Some(cutoff) && c.committer.timestamp < cutoff { continue }
+        seen.insert(Key { oid: at.oid }, at.depth)
+        if at.depth == depth || store.is_shallow(at.oid) { continue }
+        for p in c.parents {
+            let id = Key { oid: p }
+            if seen.contains(id) || excluded.contains(id) { continue }
+            bounded(enqueue.len(), MAX_OBJECTS)?
+            seen.insert(id, 0)
+            enqueue.push(CommitAt { oid: p, depth: at.depth + 1 })
+        }
+    }
+    seen
+}
+
+priv struct Shallows {
+    cuts: std.SecureMap<Key, bool>
+    add: Vec<git.Oid> = []
+    remove: Vec<git.Oid> = []
+    extra: Vec<git.Oid> = []
+}
+
+// With negative revisions Git uses a limited revision walk. A dated-out
+// commit then makes its entire ancestry uninteresting, including any ancestor
+// reached by another, newer route (ordinary --since just prunes at that edge).
+priv fn limit_since(
+    mut store: git.object.Store, mut selected: std.SecureMap<Key, u64>,
+    excluded: std.SecureMap<Key, u64>, key: std.crypto.SipKey,
+) needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    let old: Vec<CommitAt> = []
+    for id in selected.keys_view() {
+        if !selected_commit(selected, id) { old.push(CommitAt { oid: id.oid }) }
+    }
+    let uninteresting = select_commits(mut store, old, 0, .None, excluded, key)?
+    for id in uninteresting.keys_view() {
+        if selected_commit(selected, id) { selected.insert(id, 0) }
+    }
+}
+
+priv fn shallow_plan(
+    mut store: git.object.Store, w: Want, client: std.SecureMap<Key, bool>, key: std.crypto.SipKey,
+) -> Shallows needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    let out = Shallows { cuts: std.SecureMap.with_key(key) }
+    let dated = w.deepen_since is .Some(_) || !w.deepen_not.is_empty()
+    if w.depth == 0 && !dated {
+        for id in client.keys_view() { out.cuts.insert(id, true) }
+        return out
+    }
+    if w.depth != 0 && dated {
+        fail gitd.Error.Refused { msg: "depth cannot be combined with deepen-since or deepen-not" }
+    }
+    let empty: std.SecureMap<Key, u64> = std.SecureMap.with_key(key)
+    let excludes = commit_roots(mut store, w.deepen_not)?
+    let roots = commit_roots(mut store, w.wants)?
+    let excluded = select_commits(mut store, excludes, 0, .None, empty, key)?
+    let selected = select_commits(mut store, roots, w.depth, w.deepen_since, excluded, key)?
+    if w.deepen_since is .Some(_) && !w.deepen_not.is_empty() {
+        limit_since(mut store, mut selected, excluded, key)?
+    }
+    let found = false
+    for id in selected.keys_view() {
+        let .Some(level) = selected.get_cloned(id) else { continue }
+        if level == 0 { continue }
+        found = true
+        let already_shallow = client.contains(id)
+        let limit = level == w.depth || store.is_shallow(id.oid)
+        // Only a date/exclusion walk can omit a parent before the depth
+        // boundary. The depth walk can usually use the level alone.
+        let parents: Vec<git.Oid> = if !limit && (dated || already_shallow) {
+            store.read_commit(id.oid)?.parents
+        } else { [] }
+        let cut = limit || (for p in parents {
+            if !selected_commit(selected, Key { oid: p }) { break true }
+        } else { false })
+        if cut {
+            out.cuts.insert(id, true)
+            if !already_shallow { out.add.push(id.oid) }
+        } else if already_shallow {
+            out.remove.push(id.oid)
+            // These commits are roots for pack generation even when the
+            // boundary commit was already acknowledged as a have.
+            for p in parents {
+                bounded(out.extra.len(), MAX_PENDING)?
+                out.extra.push(p)
+            }
+        }
+    }
+    if dated && !found { fail gitd.Error.Refused { msg: "no commits selected for shallow requests" } }
+    for id in client.keys_view() {
+        if !selected_commit(selected, id) { out.cuts.insert(id, true) }
+    }
+    out
+}
+
+priv fn selected_commit(selected: std.SecureMap<Key, u64>, id: Key) -> bool {
+    selected.get_cloned(id) is .Some(level) && level != 0
+}
+
+priv fn add_tags(
+    repo: git.Repo, mut store: git.object.Store, mut send: Walk, have: Walk,
+) needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    let tags = git.refs.list_tags(repo)?
+    bounded(tags.len(), MAX_INPUTS)?
+    for r in tags {
+        if r.peeled is .Some(target) && !send.seen.contains(Key { oid: target }) { continue }
+        let chain: Vec<git.Oid> = []
+        let oid = match r.target {
+            .Direct { oid } => oid,
+            .Symbolic { .. } => git.refs.resolve_ref_fmt(repo, store.format, r.name)?,
+        }
+        let expected: Option<git.ObjectKind> = .None
+        while true {
+            let h = store.read_header(oid)?
+            expect(h.kind, expected)?
+            if !(h.kind is .Tag) { break }
+            bounded(chain.len(), MAX_TAG_CHAIN)?
+            chain.push(oid)
+            let tag = store.read_tag(oid)?
+            oid = tag.target
+            expected = .Some(tag.target_kind)
+        }
+        if !send.seen.contains(Key { oid }) { continue }
+        for tag in chain {
+            if !have.seen.contains(Key { oid: tag }) && !send.seen.contains(Key { oid: tag }) {
+                send.mark(tag, .Tag)?
+            }
+        }
+    }
+}
+
+/// Computes which objects and shallow updates to send. `include_tag` considers
+/// annotated `refs/tags/*` read through `git.refs` in the supplied repository.
+pub fn plan(repo: git.Repo, mut store: git.object.Store, w: Want) -> Plan
+    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let key = walk_key()?
+    let empty_kinds: std.SecureMap<Key, git.ObjectKind> = std.SecureMap.with_key(key)
+    let empty_ids: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
+    let client = client_boundaries(mut store, w.client_shallow, key)?
+    let shallow = shallow_plan(mut store, w, client, key)?
+
+    let have = Walk { seen: std.SecureMap.with_key(key) }
+    have.roots(w.haves)?
+    for id in client.keys_view() { queue(mut have.pending, Edge { oid: id.oid, kind: .Some(.Commit) })? }
+    // Under blob:none, a have's tree entry does not prove the client has the
+    // blob itself. It may be explicitly requested even when its tree is known.
+    have.run(mut store, client, empty_kinds, empty_ids, .Have, w.blob_none)?
+
+    let send = Walk { seen: std.SecureMap.with_key(key) }
+    send.roots(w.wants)?
+    for oid in shallow.extra { queue(mut send.pending, Edge { oid, kind: .Some(.Commit) })? }
+    send.run(mut store, shallow.cuts, have.seen, empty_ids, .Send, w.blob_none)?
+    if w.include_tag { add_tags(repo, mut store, mut send, have)? }
+
+    let objects: Vec<git.Oid> = Vec.with_capacity(send.seen.len())
+    for id in send.seen.keys_view() { objects.push(id.oid) }
+    for oid in send.shallow { shallow.add.push(oid) }
+    Plan { objects, shallow: shallow.add, unshallow: shallow.remove }
+}
+
+/// Checks new objects without walking past trusted old tips. Returns false for
+/// missing objects, wrong edge types or invalid object data; I/O failures escape.
+pub fn connected(_repo: git.Repo, mut store: git.object.Store, new_tips: Vec<git.Oid>, old_tips: Vec<git.Oid>) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let key = walk_key()?
+    let trusted: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
+    add_ids(mut trusted, old_tips)?
+    let cuts: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
+    let stop: std.SecureMap<Key, git.ObjectKind> = std.SecureMap.with_key(key)
+    let walk = Walk { seen: std.SecureMap.with_key(key) }
+    bounded(new_tips.len(), MAX_INPUTS)?
+    for oid in new_tips {
+        if !oid.is_zero() { queue(mut walk.pending, Edge { oid })? }
+    }
+    try {
+        walk.run(mut store, cuts, stop, trusted, .Check, false)?
+        true
+    } catch {
+        git.Error.ObjectNotFound | git.Error.InvalidOid | git.Error.BadObject { .. } |
+        git.Error.BadPack { .. } | git.Error.BadPackIndex { .. } | git.Error.BadDelta { .. } |
+        git.Error.DeltaCycle | git.Error.DeltaDepthExceeded | git.Error.ObjectTooLarge { .. } |
+        git.Error.ChecksumMismatch | git.Error.DecompressFailed => false,
+        _ => ?,
+    }
+}
