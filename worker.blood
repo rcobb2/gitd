@@ -359,6 +359,30 @@ fn remote_oid(remote: Remote, name: str) -> str {
     ""
 }
 
+// A git that died while holding shallow.lock leaves it, and every later fetch then fails. It is
+// removed only when it is over a minute old and no git process is working under this repo's
+// directory or naming it; where that cannot be told (no /proc) it stays.
+const DROP_STALE_LOCK: str = r#"
+dir=$(cd "$1" && pwd -P) && [ -r /proc/self/comm ] || exit 0
+lock="$dir/store.git/shallow.lock"
+[ -n "$(find "$lock" -mmin +1 2>/dev/null)" ] || exit 0
+for p in /proc/[0-9]*; do
+  read -r name 2>/dev/null < "$p/comm" || continue
+  case $name in git|git-*) ;; *) continue ;; esac
+  case $(readlink "$p/cwd") in "$dir"|"$dir"/*) exit 0 ;; esac
+  tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qF -e "$dir" -e "$1" && exit 0
+done
+rm -f "$lock"
+"#
+
+fn drop_stale_lock(ctx: Ctx, repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("${store_of(ctx, repo)}/shallow.lock")? { return }
+    let cmd = std.sys.command("sh")
+    for a in ["-c", DROP_STALE_LOCK, "sh", repo_dir(ctx, repo)] { std.sys.arg(mut cmd, a) }
+    // A lock that stays is reported by the git that runs into it.
+    let _ = try std.sys.run_bytes(cmd, 0)
+}
+
 fn fetch(ctx: Ctx, repo: str, flags: Vec<str>, specs: Vec<str>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
@@ -370,6 +394,7 @@ fn fetch(ctx: Ctx, repo: str, flags: Vec<str>, specs: Vec<str>)
     args.push("--end-of-options")
     args.push(url_of(ctx, repo))
     for s in specs { args.push(s.clone()) }
+    drop_stale_lock(ctx, repo)?
     let _ = net(store_of(ctx, repo), args)?
     heal_shallow(store_of(ctx, repo))?
 }

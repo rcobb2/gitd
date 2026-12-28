@@ -448,7 +448,19 @@ def written_while_closing():
     assert mark.exists() and not r["removed"] and r["ignored"] == ["late.local"] and (co / "late.local").read_text() == "late\n", r
     wk(A, "close", w["id"], "--discard-ignored")
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing]
+def stale_shallow_lock():
+    C = TMP / "gamma"; C.mkdir(); (C / "config").write_text((A / "config").read_text().replace("alpha", "gamma"))
+    w = start(C, "--task", "lock")["worker"]; co = pathlib.Path(wk(C, "path", w["id"]).out.strip())
+    store = C / "work" / "proj" / "store.git"; lock = store / "shallow.lock"
+    def age(): os.utime(lock, (time.time() - 600,) * 2)
+    lock.write_text(""); r = wk(C, "history", w["id"], code=1); assert lock.exists() and "shallow.lock" in r.err, r.err
+    age(); busy = subprocess.Popen(["git", "cat-file", "--batch"], cwd=co, env=ENV, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL); procs.append(busy)
+    time.sleep(0.2); wk(C, "history", w["id"], code=1); assert lock.exists(), "removed under a running git"
+    busy.stdin.close(); busy.wait(10)
+    assert "6 commits" in wk(C, "history", w["id"]).out and not lock.exists()
+    wk(C, "close", w["id"])
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock]
 passed, failed, skipped = 0, [], []
 try:
     setup()
