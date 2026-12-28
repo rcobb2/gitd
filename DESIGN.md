@@ -94,9 +94,16 @@ associative, idempotent; dominated entries drop. `record(mut s, node, ref, oid)`
 -> view` picks the descendant if one sibling contains the others, else reports a conflict with a deterministic order.
 Text encoding with `encode`/`decode` that rejects malformed input.
 
-### tailnet
-Parses `tailscale status --json`; finds peers by tag (`tag:gitd-keeper`, `tag:gitd`); resolves a caller address
-to a machine; parses the `Tailscale-App-Capabilities` header; `authorize(caller, repo, ref, action) -> bool`.
+### tailnet, config
+`tailnet` turns a request proxied by `tailscale serve` into a `Caller` and answers `may_read` / `may_update`;
+`config` parses `<root>/config`. Rules for whoever wires them to `httpd`:
+
+- Local port: `local_caller()`, and **reject any `Host` that is not localhost/127.0.0.1/[::1]**. Without this a web
+  page using DNS rebinding could act as the local user.
+- Tailnet port: `caller_from_headers`. A repeated `X-Forwarded-For` or `Tailscale-App-Capabilities` header counts
+  as absent. (serve replaces both, so a client cannot supply them; checked in Tailscale 1.104.7 `serve.go`.)
+- Pass repo names without `.git`. Peer URLs use MagicDNS names, because serve routes by `Host`.
+- Answer a repo the caller may not read exactly like one that does not exist.
 
 ### worker, secret, publish, upload, receive, serve, cli
 Built on the above; see the task briefs.
