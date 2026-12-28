@@ -306,7 +306,35 @@ def hidden_work():
     held(co, local="repository inside td"); wk(A, "close", co.name, "--discard-local")
     assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work]
+def removal():
+    """Permissions, an interrupted removal and a vanished checkout neither strand nor lose work."""
+    def fresh():
+        w = start(A)["worker"]; return w, pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    w, co = fresh(); (co / "ro").mkdir(); (co / "ro" / "f").write_text("f"); (co / "ro").chmod(0o555)
+    wk(A, "close", w["id"]); assert not co.exists() and show(saved(w), "ro/f") == "f"
+    w, co = fresh(); (co / "locked").mkdir(); (co / "locked" / "f").write_text("f"); (co / "locked").chmod(0)
+    try:
+        for verb in ("save", "close"):
+            r = wk(A, verb, w["id"], code=1); assert "cannot read part of the checkout" in r.out + r.err, (r.out, r.err)
+    finally: (co / "locked").chmod(0o755)
+    wk(A, "close", w["id"]); assert show(saved(w), "locked/f") == "f"
+    # What a killed `worktree remove` leaves: the record says so and files are gone.
+    w, co = fresh(); (co / "u").write_text("u"); wk(A, "save", w["id"])
+    record = A / "work" / "proj" / f"{w['id']}.json"
+    def interrupted():
+        data = json.loads(record.read_text()); data["state"] = "closing"; record.write_text(json.dumps(data))
+    interrupted(); (co / "u").unlink()
+    r = wk(A, "save", w["id"], code=1); assert "close it to finish" in r.err and show(saved(w), "u") == "u", r.err
+    (co / "later").write_text("later"); wk(A, "close", w["id"]); assert show(saved(w), "later") == "later"
+    w, co = fresh(); (co / "u").write_text("u"); wk(A, "save", w["id"]); record = A / "work" / "proj" / f"{w['id']}.json"
+    interrupted(); (co / "u").unlink()
+    assert "interrupted" in wk(A, "close", w["id"]).out and not co.exists() and show(saved(w), "u") == "u"
+    w, co = fresh(); (co / "only").write_text("only"); stop()
+    try: wk(A, "close", w["id"], code=1)
+    finally: serve()
+    shutil.rmtree(co); wk(A, "close", w["id"]); assert show(saved(w), "only") == "only" and leftovers(A) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal]
 passed, failed, skipped = 0, [], []
 try:
     setup()

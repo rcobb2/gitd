@@ -40,6 +40,18 @@ fn drop_file(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path)
 }
 
+// git only warns about a directory it cannot read, and leaves its files out.
+fn add_all(co: str, index: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["add", "--all"]
+    let done = gitd.gitcmd.exec(co, args, ["GIT_INDEX_FILE=$index"], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    if done.code != 0 { fail gitd.gitcmd.failure(args, done) }
+    if done.stderr.contains("could not open directory") {
+        fail refused("cannot save: git cannot read part of the checkout; fix its permissions or ignore it\n${done.stderr.trim()}")
+    }
+}
+
 /// The staged tree and the tree of every file that is not ignored, built in throwaway indexes
 /// so that the user's index, HEAD, branch and files are never written.
 fn snapshot(co: str) -> Snapshot
@@ -59,7 +71,7 @@ fn snapshot(co: str) -> Snapshot
     let index_tree = index_git(co, staged, ["write-tree"])?
     // A fresh index has no stat cache or assume-unchanged bits, so every file is really read.
     let _ = index_git(co, full, ["read-tree", index_tree.clone()])?
-    let _ = index_git(co, full, ["add", "--all"])?
+    add_all(co, full)?
     check_nested(co, ["GIT_INDEX_FILE=$full"])?
     let work_tree = index_git(co, full, ["write-tree"])?
     let head = rev(co, "HEAD^{commit}")?
@@ -304,6 +316,9 @@ fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Sav
     fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
+    if rec.state == "closing" && cut_short(co, rec)? {
+        fail refused("this worker was being removed and its work is on the keeper: close it to finish")
+    }
     if !std.sys.Fs.exists("$co/.git")? { fail gitd.Error.NotFound { msg: "the checkout $co is missing" } }
     let snap = snapshot(co)?
     upload(ctx, mut rec, move snap, note, Upload { allow_secrets, branch: true })?
