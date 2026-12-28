@@ -88,3 +88,11 @@ test "load reads the file and tolerates its absence" {
         assert failed
     }
 }
+
+test "maintenance is auto unless switched off" {
+    assert parse("")?.maintenance
+    assert parse("maintenance = auto")?.maintenance
+    assert !parse("maintenance = off")?.maintenance
+    let rejected: bool = try { let _ = parse("maintenance = on")?; false } catch { _ => true }
+    assert rejected
+}

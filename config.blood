@@ -27,6 +27,8 @@ pub struct Config {
     pub tailnet_port: u16,
     pub capability: str,
     pub role: Role,
+    /// `maintenance = auto` (the default) lets the server repack its repositories by itself.
+    pub maintenance: bool,
     pub peers: Vec<Peer>,
     pub remote: Vec<Raw>,
 }
@@ -38,6 +40,7 @@ pub fn defaults() -> Config {
         tailnet_port: DEFAULT_TAILNET_PORT,
         capability: DEFAULT_CAPABILITY.clone(),
         role: Role.Worker,
+        maintenance: true,
         peers: Vec.new(),
         remote: Vec.new(),
     }
@@ -121,7 +124,11 @@ priv fn is_list(key: str) -> bool {
 }
 
 priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error } {
-    if key == "node" {
+    if key == "maintenance" {
+        if value == "auto" { c.maintenance = true }
+        else if value == "off" { c.maintenance = false }
+        else { fail bad(line, "maintenance must be auto or off") }
+    } else if key == "node" {
         let name = std.text.ascii_lower_str(value)
         if !valid_node_name(name) { fail bad(line, "invalid node name") }
         c.node = .Some(name)

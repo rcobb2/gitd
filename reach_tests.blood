@@ -337,6 +337,36 @@ test "a wanted commit is sent although the client lists it as a boundary" {
     }
 }
 
+test "deepening counts from the client's boundary" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-deepen")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+        let ids: Vec<git.Oid> = []
+        for step in ["1", "2", "3", "4", "5", "6"] {
+            let args: Vec<str> = ["commit", "-q", "--allow-empty", "-m"]
+            args.push(step.clone())
+            let _ = git_ok(dir, args)?
+            ids.push(git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD"])?)?)
+        }
+        let repo = git.open(dir)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        // The client holds 6 and 5 and asks for two more.
+        let p = plan(repo, mut store, Want {
+            wants: [ids[5]], haves: [ids[5]], client_shallow: [ids[4]], depth: 2, relative: true,
+        })?
+        assert p.unshallow == [ids[4]] && p.shallow == [ids[2]]
+        assert p.objects.contains(ids[3]) && p.objects.contains(ids[2]) && !p.objects.contains(ids[1])
+        // No want reaches the boundary: nothing moves.
+        let none = plan(repo, mut store, Want {
+            wants: [ids[0]], haves: [ids[5]], client_shallow: [ids[4]], depth: 2, relative: true,
+        })?
+        assert none.unshallow.is_empty() && none.shallow.is_empty()
+    }
+}
+
 test "want tags, trees and blobs with blob:none; reject broken push edges" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("reach-objects")?

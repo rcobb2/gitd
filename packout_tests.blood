@@ -111,6 +111,8 @@ test "Git accepts the streamed empty pack" {
     }
 }
 
+// Seconds of work alone, far more when the host is busy and tests run at the lowest priority.
+@timeout(ms: 600000)
 test "100 MiB incompressible blob can be ingested, read and copied to a Git pack" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

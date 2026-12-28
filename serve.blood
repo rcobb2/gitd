@@ -6,6 +6,15 @@ namespace gitd.serve
 @derive(Eq, Copy, Show)
 pub enum Door { Local, Tailnet }
 
+// Each connection holds an acceptor for as long as its transfer lasts. No single caller may hold
+// them all: one tailnet machine gets a share, and the local user (who has no one else to starve on
+// this door) most of them, keeping some free to say "busy". A keeper runs two such pools, and the
+// runtime has about 250 threads.
+priv const ACCEPTORS: u64 = 96
+priv const LOCAL_CALLER_CAP: u64 = 80
+priv const MACHINE_CAP: u64 = 32
+priv const RETRY_AFTER_SECONDS: str = "5"
+
 pub struct Site {
     pub root: str
     pub capability: str
@@ -70,16 +79,40 @@ priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str): gitd.receive.Po
     }
 }
 
-pub layer App(site: Site): gitd.httpd.Handler
+pub layer App(site: Site, gates: std.sync.Shared<gitd.upload.Gates>, stop: std.sync.Shared<std.sync.Atomic<u64>>): gitd.httpd.Handler
     needs { gitd.httpd.Transport, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let seen: std.sync.Mutex<gitd.tailnet.Cache> = std.sync.Mutex.new(gitd.tailnet.Cache.new())
     let last_notice: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let open: std.sync.Mutex<std.BTreeMap<str, u64>> = std.sync.Mutex.new(std.BTreeMap.new())
     fn handle(req: gitd.httpd.Request, exchange: gitd.httpd.Exchange) fails { gitd.Error, std.sys.IoError } {
         provide { gitd.httpd.Input(exchange), gitd.httpd.Output(exchange), gitd.httpd.ResponseControl(exchange) } {
             let caller = identify(site, seen, req)
-            answer(site, caller, req, last_notice)?
+            let (who, cap) = if site.door == .Local { ("", LOCAL_CALLER_CAP) }
+                else { (only(req, "x-forwarded-for") ?? "", MACHINE_CAP) }
+            if !(open.with { mut counts => claim(mut counts, who, cap) }) {
+                gitd.httpd.Response.header("Retry-After", RETRY_AFTER_SECONDS)?
+                plain(503, "too many connections from this caller\n")?
+                return
+            }
+            try { provide { gitd.upload.PackTurns(gates, stop) } { answer(site, caller, req, last_notice)? } } catch {
+                e => { open.with { mut counts => unclaim(mut counts, who) }; fail e }
+            }
+            open.with { mut counts => unclaim(mut counts, who) }
         }
     }
+}
+
+priv fn claim(mut open: std.BTreeMap<str, u64>, who: str, cap: u64) -> bool {
+    let held = open.get_cloned(who) ?? 0
+    if held >= cap { return false }
+    open.insert(who.clone(), held + 1)
+    true
+}
+
+priv fn unclaim(mut open: std.BTreeMap<str, u64>, who: str) {
+    let held = open.get_cloned(who) ?? 0
+    if held <= 1 { let _ = open.remove(who) }
+    else { open.insert(who.clone(), held - 1) }
 }
 
 priv fn identify(site: Site, seen: std.sync.Mutex<gitd.tailnet.Cache>, req: gitd.httpd.Request) -> Option<gitd.tailnet.Caller>
@@ -107,7 +140,7 @@ priv fn missing() needs { gitd.Out, gitd.httpd.Response } fails { std.sys.IoErro
 }
 
 priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.Request, last_notice: std.sync.Atomic<u64>)
-    needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.upload.Turns }
     fails { gitd.Error, std.sys.IoError } {
     let .Some(who) = caller else { plain(403, "forbidden\n")?; return }
     if req.path == "/_gitd/repos" && req.method == "GET" {
@@ -220,6 +253,23 @@ priv fn notify(site: Site, who: gitd.tailnet.Caller, req: gitd.httpd.Request, la
     plain(200, "ok\n")?
 }
 
+// glibc gives each busy thread an arena of its own and keeps in it what was freed there, so peak
+// memory would follow the number of threads that ever made a pack (750 MB, against 390 with two).
+@target(os: "linux", os: "macos")
+pub shareable extern service Glibc {
+    @target(os: "linux") pub fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+}
+
+priv const M_ARENA_MAX: i32 = -8i32
+priv const ARENAS: i32 = 2i32
+
+/// Call before any thread starts.
+pub fn bound_arenas() needs { Glibc } {
+    if std.os.linux() { let _ = Glibc.mallopt(M_ARENA_MAX, ARENAS) }
+}
+
+priv fn options() -> gitd.httpd.Options { gitd.httpd.Options { acceptors: ACCEPTORS } }
+
 priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 256 })?
 }
@@ -228,12 +278,47 @@ pub fn run(root: str, watched: std.sys.SignalWatcher)
     needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { gitd.Error, std.sys.IoError } {
     let cfg = gitd.config.load(root)?
+    recover(root)
     let local = listen(cfg.local_port)?
     defer std.sys.Net.close_quiet(move local)
     let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")
     let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local, keeper: cfg.role == .Keeper }
     if cfg.role == .Keeper { keeper(site, cfg, local, watched)? }
-    else { provide { App(site) } { gitd.httpd.serve_signals(local, .{}, watched)? } }
+    else { plain_server(site, cfg, local, watched)? }
+}
+
+priv fn git_environment() -> Vec<str> needs { std.sys.Env } {
+    gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
+}
+
+priv fn plain_server(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: std.sys.SignalWatcher)
+    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { gitd.Error, std.sys.IoError } {
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move stop)
+    let env = git_environment()
+    let gates = std.sync.Shared.new(gitd.upload.gates())
+    defer std.sync.Shared.release(move gates)
+    scope {
+        let pool = fork { provide { App(site, gates, stop) } { gitd.httpd.serve_until(local, options(), stop)? } }
+        let upkeep = fork { if cfg.maintenance { gitd.maintain.run(site.root, env, stop) } }
+        let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
+        gitd.httpd.request_stop(stop)
+        std.tasks.Task.join_ok(move upkeep)
+        let served = std.tasks.Task.join(move pool)
+        watched_result?
+        served?
+    }
+}
+
+// A killed server leaves its ref locks, which block stock git until gitd writes that ref again.
+// Only locks gitd can prove are its own are removed.
+priv fn recover(root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let names: Vec<str> = try { gitd.repo.list(root)? } catch { _ => [] }
+    for name in names {
+        let done: Option<()> = try { .Some(gitd.refs.recover_locks(gitd.repo.open(root, name)?)?) } catch { _ => .None }
+        if done.is_none() { std.sys.Stdio.eprintln("gitd: $name: cannot check for stale ref locks") }
+    }
 }
 
 priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: std.sys.SignalWatcher)
@@ -249,18 +334,22 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
     let stop = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move stop)
     let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet, keeper: true }
-    let env = gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
+    let env = git_environment()
     std.sys.Stdio.eprintln("tailscale serve --bg --http=9418 --accept-app-caps=${cfg.capability} ${cfg.tailnet_port}")
+    let gates = std.sync.Shared.new(gitd.upload.gates())
+    defer std.sync.Shared.release(move gates)
     scope {
-        let local_pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, .{}, stop)? } }
-        let tail_pool = fork { provide { App(tail_site) } { gitd.httpd.serve_until(tail, .{}, stop)? } }
+        let local_pool = fork { provide { App(site, gates, stop) } { gitd.httpd.serve_until(local, options(), stop)? } }
+        let tail_pool = fork { provide { App(tail_site, gates, stop) } { gitd.httpd.serve_until(tail, options(), stop)? } }
         let scheduler = fork {
             provide { gitd.sync.GitProcess(env, stop), gitd.publish.KeeperCommands(env, stop) } {
                 gitd.sync.run(site.root, node, cfg, stop)
             }
         }
+        let upkeep = fork { if cfg.maintenance { gitd.maintain.run(site.root, env, stop) } }
         let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
         gitd.httpd.request_stop(stop)
+        std.tasks.Task.join_ok(move upkeep)
         std.tasks.Task.cancel(move scheduler)
         let l = std.tasks.Task.join(move local_pool)
         let t = std.tasks.Task.join(move tail_pool)
