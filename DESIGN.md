@@ -135,6 +135,12 @@ track the remote's (for repos that squash-merge pull requests).
 
 ### worker
 Checkouts tied to one task. `Ctx { root, machine, keeper }`: `keeper` is any keeper's URL (localhost on a keeper).
+`machine` is `node` from the config, else the tailnet name; a record keeps the name it was made under. The keeper
+is localhost when `role = keeper`, else the first `peer` that answers for the repo.
+
+- Autosaves are a helper process (`gitd worker autosave`), not a thread; they upload the snapshot, never the branch.
+- A worker is the checkout holding the current directory, else `$GITD_WORKER`.
+- Results are `<commit>/<name>/<worker>.json` on `agent/<machine>/_results`; the machine comes from the branch.
 
 ### secret
 Named values handed to commands as environment variables, never written in the clear. `age` encrypts and
@@ -157,7 +163,7 @@ Named values handed to commands as environment variables, never written in the c
 The signed header holds kind (`live` or `deleted`), scope, name, writer, version, parent digest, time, access
 list, readers and who has had the value; it is repeated inside the ciphertext. A file is believed only if a key
 pinned in `trusted` and not revoked signed it. Approval pins both keys (one fingerprint covers them), is per
-machine, is compared by a person, and is never implied by a tag or by another machine's list. A deletion is a
+machine, is typed by a person from the other machine's screen (`approve` never shows it), and is never implied by a tag or by another machine's list. A deletion is a
 signed version; concurrent edits resolve the same way everywhere (version, then writer name). `data/`
 replicates only through `secret.replicated` and `secret.import`; never merge or copy into it.
 

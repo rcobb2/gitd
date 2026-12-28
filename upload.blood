@@ -79,9 +79,14 @@ priv fn read_request() -> Option<Request> needs { gitd.In } fails { gitd.Error, 
 /// `POST git-upload-pack`: one command per request. Errors the client should read are sent as `ERR`.
 pub fn serve(repo: git.Repo, internal: bool)
     needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    serve_only(repo, internal, gitd.sync.STATE_REF)?
+}
+
+priv fn serve_only(repo: git.Repo, internal: bool, allowed: str)
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
     let .Some(req) = read_request()? else { return }
     match req.command {
-        "ls-refs" => ls_refs(repo, req.args, internal)?,
+        "ls-refs" => ls_refs(repo, req.args, internal, allowed)?,
         "fetch" => fetch(repo, req.args)?,
         _ => fail gitd.Error.Protocol { msg: "unknown command" },
     }
@@ -90,7 +95,12 @@ pub fn serve(repo: git.Repo, internal: bool)
 /// `serve`, with failures turned into a message the user sees.
 pub fn respond(repo: git.Repo, internal: bool)
     needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, std.sys.IoError } {
-    try { serve(repo, internal)? } catch {
+    respond_only(repo, internal, gitd.sync.STATE_REF)?
+}
+
+pub fn respond_only(repo: git.Repo, internal: bool, allowed: str)
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    try { serve_only(repo, internal, allowed)? } catch {
         gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
             | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => gitd.upload.send_error(msg)?,
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
@@ -111,7 +121,7 @@ priv fn wanted(name: str, prefixes: Vec<str>) -> bool {
     false
 }
 
-priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool)
+priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool, allowed: str)
     needs { std.sys.Fs, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
     let peel = false
     let symrefs = false
@@ -123,9 +133,9 @@ priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool)
         else if a == "unborn" { unborn = true }
         else if a.starts_with("ref-prefix ") && prefixes.len() < MAX_PREFIXES { prefixes.push(a[11..a.len()].clone()) }
     }
-    let refs = gitd.refs.list(repo, internal)?
+    let refs = gitd.refs.list(repo, internal)?.filter { r => advertised_ref(r.name, internal, allowed) }
     let out = std.bytes.Bytes.new()
-    if wanted("HEAD", prefixes) { put_head(repo, refs, symrefs, unborn, mut out)? }
+    if allowed != gitd.sync.SECRET_REF && wanted("HEAD", prefixes) { put_head(repo, refs, symrefs, unborn, mut out)? }
     for r in refs {
         if !wanted(r.name, prefixes) { continue }
         let .Direct { oid } = r.target else { continue }
@@ -139,9 +149,17 @@ priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool)
     gitd.Out.write(out.view_of())?
 }
 
+priv fn advertised_ref(name: str, internal: bool, allowed: str) -> bool {
+    if allowed == gitd.sync.SECRET_REF { return internal && name == allowed }
+    let low = std.text.ascii_lower_str(name)
+    if low == "refs/gitd" || low.starts_with("refs/gitd/") { return internal && name == allowed }
+    true
+}
+
 priv fn put_head(repo: git.Repo, refs: Vec<git.refs.Ref>, symrefs: bool, unborn: bool, mut out: std.bytes.Bytes)
     needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
     let .Symbolic { target } = git.refs.read_head(repo)?.target else { return }
+    if !target.starts_with("refs/heads/") { return }
     let suffix = if symrefs { " symref-target:${target}" } else { "" }
     for r in refs {
         if r.name == target && r.target is .Direct { oid } {

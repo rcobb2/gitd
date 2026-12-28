@@ -7,6 +7,8 @@ usage: gitd <command> [--root DIR]
   repos            list repositories
   serve            run the server on this machine
   worker ...       start, resume and close workers and their checkouts
+  result ...       record and read check results for a commit
+  watch <repo>     print ref changes as they happen
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
   publish ...      send finished branches to GitHub or another remote
@@ -37,10 +39,6 @@ priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
     .Some(Args { root, words })
 }
 
-priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 256 })?
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let .Some(a) = parse_args() else { std.sys.Stdio.eprintln(USAGE); return 2 }
@@ -53,19 +51,17 @@ pub fn main() -> u8 {
                     say("created ${a.words[1]}\n")
                 }
                 "repos" => for r in gitd.repo.list(a.root)? { say("${r}\n") },
+                "publish" => return gitd.cli_publish.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "serve" => {
-                    let cfg = gitd.config.load(a.root)?
                     let watched = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
                     defer { let _ = try std.sys.Signals.close(move watched) }
-                    let listener = listen(cfg.local_port)?
-                    defer std.sys.Net.close_quiet(move listener)
-                    say("serving ${a.root} on http://localhost:${cfg.local_port}/\n")
-                    provide {
-                        std.tasks.PoolTasks,
-                        gitd.serve.App(gitd.serve.Site { root: a.root.clone(), capability: cfg.capability.clone(), door: .Local }),
-                    } { gitd.httpd.serve_signals(listener, .{}, watched)? }
+                    provide { std.tasks.PoolTasks } { gitd.serve.run(a.root, watched)? }
                 }
+                "sync" => return gitd.cli_sync.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "worker" => return gitd.cli_worker.command(a.root, a.words.slice(1, a.words.len())),
+                "result" => return gitd.cli_result.command(a.root, a.words.slice(1, a.words.len())),
+                "watch" => return gitd.cli_watch.command(a.root, a.words.slice(1, a.words.len())),
                 _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
             }
             0

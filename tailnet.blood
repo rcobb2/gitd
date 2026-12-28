@@ -6,7 +6,8 @@ namespace gitd.tailnet
 //     tailscale serve --bg --http=9418 --accept-app-caps=<cap> 9419
 // serve overwrites `X-Forwarded-For` with the caller's tailnet address and deletes any client copy of
 // `Tailscale-App-Capabilities` before adding its own (ipn/ipnlocal/serve.go). A local process can
-// forge both, which gains nothing: local users are already fully trusted on the other port.
+// forge both, which gains nothing: local users are already fully trusted on the other port. A web
+// page in a local browser could too, so requests must also name this machine (`is_own_host`).
 
 /// The port peers connect to; serve proxies it to the loopback `tailnet_port`.
 pub const SERVE_PORT: u16 = 9418
@@ -194,6 +195,19 @@ pub fn find_by_ip(machines: Vec<Machine>, ip: str) -> Option<Machine> {
         }
     }
     .None
+}
+
+/// Whether a `Host` header names this machine: its full DNS name or its first label, any port.
+pub fn is_own_host(machines: Vec<Machine>, host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    let colon: Option<u64> = try { .Some(name.find(":")?) } catch { NotFound => .None }
+    if colon is .Some(at) { name = name[0..at].clone() }
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    if name.is_empty() { return false }
+    for m in machines {
+        if m.is_self && (name == m.dns_name || name == m.name) { return true }
+    }
+    false
 }
 
 // ---- cached status ----

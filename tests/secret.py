@@ -44,11 +44,12 @@ def sh(r, script, *names, opts=(), **k):
 
 class Term:
     """gitd on a pseudo-terminal that is its controlling terminal."""
-    def __init__(self, r, *a):
+    def __init__(self, r, *a, piped=False):
         self.m, self.s = pty.openpty(); self.seen = b""; self.at = 0
         args = [GITD, "secret", "--root", str(r), *a]
-        self.p = subprocess.Popen(args, stdin=self.s, stdout=self.s, stderr=self.s, env=ENV, cwd=TMP,
-                                  start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE if piped else self.s, stdout=self.s, stderr=self.s,
+                                  env=ENV, cwd=TMP, start_new_session=True,
+                                  preexec_fn=lambda: fcntl.ioctl(1, termios.TIOCSCTTY, 0))
     def read(self, wait=0.05):
         if select.select([self.m], [], [], wait)[0]: self.seen += os.read(self.m, 65536)
     def expect(self, text):
@@ -104,16 +105,20 @@ def two_machines():
     assert out.count("\n") == 1 and words[0] == "beta" and words[1].startswith("age1") and len(words) == 3
     assert "fingerprint: " in err
     assert "no terminal" in g(A, "approve", *words, code=1)[1]
-    assert "does not match" in g(A, "approve", *words, "--fingerprint", fp(A), code=1)[1]
+    want = fp(B)
+    for flags in ([], ["--fingerprint", fp(A)]):
+        out, err = g(A, "approve", *words, *flags, code=1)
+        assert want not in out + err, err
     assert [m["name"] for m in json.loads(g(A, "machines", "--json")[0])] == ["alpha"]
     g(A, "approve", "beta", "age1nonsense", words[2], code=2)
     out, err = g(A, "approve", *words, "--fingerprint", fp(B).upper())
-    assert "approved beta" in out and fp(B) in err and f"gitd secret approve alpha " in out
+    assert "approved beta" in out and f"gitd secret approve alpha " in out
     # The newcomer confirms by typing: first wrongly, then as shown.
     mine = line(A)
-    t = Term(B, "approve", *mine); t.expect("type it to approve:"); t.send("0000-0000\n")
-    assert "nothing was approved" in t.close(1)
-    t = Term(B, "approve", *mine); t.expect("type it to approve:"); t.send(fp(A) + "\n")
+    want = fp(A)
+    t = Term(B, "approve", *mine); t.expect("type the fingerprint it shows:"); t.send("0000-0000\n")
+    text = t.close(1); assert "nothing was approved" in text and want not in text, text
+    t = Term(B, "approve", *mine); t.expect("type the fingerprint it shows:"); t.send(want.upper() + "\n")
     assert "approved alpha" in t.close()
     status = {m["name"]: m["status"] for m in json.loads(g(B, "machines", "--json")[0])}
     assert status["beta"] == "self" and status["alpha"] == "trusted", status
@@ -137,6 +142,17 @@ def typed_values():
     for key in ("\x03", "\x04"):
         t = Term(A, "set", "TYPED"); t.expect("Value for"); t.send("half-" + key)
         assert "cancelled" in t.close(1)
+    # Several pasted lines are refused whole, and none of them is echoed or kept.
+    for paste in (MULTI.replace("\n", "\r") + "\r", MULTI + "\n", MULTI):
+        t = Term(A, "set", "TYPED"); t.expect("Value for"); t.send(paste + ("" if paste.endswith(("\r", "\n")) else "\r" + "x"))
+        text = t.close(1); assert "more than one line" in text and "FAKE" not in text, text
+    # A trailing CR LF is one line end; backspace removes a whole character.
+    t = Term(A, "set", "TYPED"); t.expect("Value for"); t.send(TYPED + "é\x7f\r\n"); t.expect("Again: "); t.send(TYPED + "\r")
+    t.close()
+    # Told to stop while waiting, gitd restores the terminal (checked by `close`).
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        t = Term(A, "set", "TYPED"); t.expect("Value for"); t.send("half")
+        t.p.send_signal(sig); text = t.close(1); assert "cancelled" in text and "half" not in text, text
     assert sh(A, 'test "$TYPED" = "$(printf tok-FAKE-%s typed-55e0b2)"', "TYPED") == ("", "")
 
 def running():
@@ -179,6 +195,17 @@ def signals():
                  'n=0; trap "n=\\$((n+1))" INT; echo ready; i=0; while [ $i -lt 20 ]; do sleep 0.05; i=$((i+1)); done; echo "count=$n"; exit 5')
         t.expect("ready"); t.send("\x03")
         assert "count=1" in t.close(5)
+    # The same with stdin piped, where the terminal is still the controlling one.
+    for opts in ([], ["--no-mask"]):
+        t = Term(A, "run", *opts, "-s", "TOKEN", "--", "sh", "-c",
+                 'n=0; trap "n=\\$((n+1))" INT; echo ready; i=0; while [ $i -lt 20 ]; do sleep 0.05; i=$((i+1)); done; echo "count=$n"; exit 5',
+                 piped=True)
+        t.expect("ready"); t.send("\x03")
+        assert "count=1" in t.close(5)
+    # A signal sent to gitd alone is passed on when the command has left the foreground group.
+    t = Term(A, "run", "-s", "TOKEN", "--", "setsid", "sh", "-c", 'trap "echo caught; exit 9" INT; echo ready; while :; do sleep 0.05; done')
+    t.expect("ready"); t.p.send_signal(signal.SIGINT)
+    assert "caught" in t.close(9)
     t = Term(A, "run", "--no-mask", "-s", "TOKEN", "--", "sh", "-c", "test -t 0 && test -t 1 && echo tty")
     assert "tty" in t.close()
 

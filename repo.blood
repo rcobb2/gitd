@@ -107,7 +107,18 @@ priv fn holder_of(root: str, name: str) -> str {
 /// Creates the repository under a temporary name and renames it into place, so no other
 /// process ever sees a half-made one.
 pub fn init(root: str, name: str) needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    init_head(root, name, .None)?
+}
+
+/// Publish the initial symbolic HEAD together with a newly discovered bare repository.
+pub fn init_head(root: str, name: str, head: Option<str>)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
     check_name(name)?
+    if head is .Some(target) {
+        if !target.starts_with("refs/heads/") || !gitd.refs.valid_ref_name(target) {
+            fail gitd.Error.Refused { msg: "invalid initial default branch" }
+        }
+    }
     check_parents(root, name)?
     let path = repo_path(root, name)
     let holder = holder_of(root, name)
@@ -116,7 +127,7 @@ pub fn init(root: str, name: str) needs { std.sys.Fs } fails { gitd.Error, git.E
     if kind_of(path)? is .Some(_) { fail exists }
     let tmp = make_temp_dir(holder)?
     let built: Result<(), std.sys.IoError> = try {
-        build_bare(tmp)?
+        build_bare(tmp, head)?
         std.sys.Fs.rename(tmp, path)?
     }
     if built is .Err(e) {
@@ -158,11 +169,12 @@ priv fn make_temp_dir(holder: str) -> str needs { std.sys.Fs } fails { gitd.Erro
     fail gitd.Error.Conflict { msg: "cannot create a temporary directory" }
 }
 
-priv fn build_bare(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn build_bare(dir: str, head: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for sub in REPO_DIRS {
         std.sys.Fs.create_dir("$dir/$sub")?
     }
-    std.sys.Fs.write_durable("$dir/HEAD", HEAD_TEXT, .Stable)?
+    let text = if head is .Some(target) { "ref: $target\n" } else { HEAD_TEXT.clone() }
+    std.sys.Fs.write_durable("$dir/HEAD", text, .Stable)?
     std.sys.Fs.write_durable("$dir/config", CONFIG_TEXT, .Stable)?
     for sub in REPO_DIRS {
         sync_dir("$dir/$sub")?

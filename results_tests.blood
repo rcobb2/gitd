@@ -1,0 +1,44 @@
+namespace gitd.results
+
+test "results from several machines are kept per name, machine and worker" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitd-results-")?
+        let dir = t.keep()
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t; git init -q --bare -b main keeper/proj.git; git init -q -b main seed; cd seed; git commit -q --allow-empty -m one; git push -q ../keeper/proj.git main"]
+        cmd.cwd = dir.clone()
+        assert gitd.gitcmd.exit_code(std.sys.Process.run_status(cmd)?.status) == 0
+        let keeper = "file://$dir/keeper"
+        let a = gitd.worker.Ctx { root: "$dir/alpha", machine: "alpha", keeper: keeper.clone() }
+        let b = gitd.worker.Ctx { root: "$dir/beta", machine: "beta", keeper }
+        let commit = "0123456789012345678901234567890123456789"
+        let base = TestResult { commit: commit.clone(), name: "tests/linux", machine: "", worker: "w-1", status: "fail", note: "boom", time: 0 }
+        let _ = add(a, "proj", base)?
+        let _ = add(a, "proj", TestResult { status: "pass", note: "", ..base.clone() })?
+        let _ = add(a, "proj", TestResult { worker: "w-2", ..base.clone() })?
+        let _ = add(b, "proj", TestResult { machine: "alpha", name: "lint", ..base.clone() })?
+        let found = list(b, "proj", commit)?
+        assert found.len() == 3
+        assert found[0].machine == "alpha" && found[0].worker == "w-1" && found[0].status == "pass"
+        assert found[1].worker == "w-2" && found[1].note == "boom"
+        // The branch decides the machine, whatever the writer claims.
+        assert found[2].machine == "beta" && found[2].name == "lint"
+        assert list(a, "proj", "1111111111111111111111111111111111111111")?.is_empty()
+        for bad in [TestResult { name: "../x", ..base.clone() }, TestResult { status: "ok", ..base.clone() }, TestResult { commit: "HEAD", ..base.clone() }] {
+            let got: Option<TestResult> = try add(a, "proj", bad.clone())
+            assert got.is_none()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "ref patterns may leave out the namespace" {
+    assert ref_matches("main", "refs/heads/main")
+    assert ref_matches("agent/*/_results", "refs/heads/agent/a/_results")
+    assert ref_matches("refs/tags/v*", "refs/tags/v1.0")
+    assert ref_matches("*", "refs/heads/x")
+    assert ref_matches("a*b*c", "a-b-b-c")
+    assert !ref_matches("main", "refs/heads/maint")
+    assert !ref_matches("a*b", "abc")
+    assert valid_name("tests/linux") && !valid_name("tests//x") && !valid_name(".x")
+}

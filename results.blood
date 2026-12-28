@@ -1,0 +1,282 @@
+// Test and check results shared between agents, and waiting for a repository to change. Each
+// machine writes only `refs/heads/agent/<machine>/_results`, so ordinary branch permissions
+// decide who may claim what; a result's machine is taken from the branch, never from the file.
+namespace gitd.results
+
+const MAX_RESULT_BYTES: u64 = 16384
+const MAX_RESULTS: u64 = 10000
+const MAX_NOTE: u64 = 4096
+const PUSH_TRIES: u64 = 5
+const POLL_NS: u64 = 2_000_000_000
+const NAP_NS: i64 = 100_000_000
+
+@derive(std.Json)
+pub struct TestResult {
+    commit: str,
+    name: str,
+    machine: str,
+    worker: str,
+    status: str,
+    note: str,
+    time: i64,
+}
+
+@derive(std.Json)
+pub struct Change { r#ref: str, old: str, new: str }
+
+fn refused(msg: str) -> gitd.Error { gitd.Error.Refused { msg: msg.clone() } }
+
+/// Slash-separated like a ref, so that `tests/linux` and `tests/mac` group together.
+pub fn valid_name(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len() < 1 || parts.len() > 4 || name.len() > 100 { return false }
+    for p in parts {
+        if !gitd.worker.safe_segment(p) { return false }
+    }
+    true
+}
+
+fn branch_of(machine: str) -> str { "refs/heads/agent/$machine/_results" }
+
+fn index_git(store: str, index: str, args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = gitd.gitcmd.run(store, args, ["GIT_INDEX_FILE=$index"], gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    std.sys.decode_utf8_lossy(out).trim()
+}
+
+/// Commits `result` on top of `tip` in the store and returns the new commit.
+fn append(dir: str, result: TestResult, tip: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = "$dir/store.git"
+    let index = "$dir/results.index"
+    let file = "$dir/results.tmp"
+    if std.sys.Fs.exists(index)? { std.sys.Fs.remove(index)? }
+    let _ = index_git(store, index, if tip.is_empty() { ["read-tree", "--empty"] } else { ["read-tree", tip.clone()] })?
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(result)).view_of())?
+    let blob = index_git(store, index, ["hash-object", "-w", "--no-filters", file.clone()])?
+    let path = "${result.commit}/${result.name}/${result.worker}.json"
+    let _ = index_git(store, index, ["update-index", "--add", "--cacheinfo", "100644,$blob,$path"])?
+    let tree = index_git(store, index, ["write-tree"])?
+    let message = "gitd: ${result.status} ${result.name} at ${result.commit}"
+    gitd.worker.commit(store, tree, [tip.clone()], message)?
+}
+
+fn fetch_missing(ctx: gitd.worker.Ctx, repo: str, specs: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if specs.is_empty() { return }
+    std.sys.Fs.with_lock(gitd.worker.store_lock(ctx, repo), std.os.FlockMode.Exclusive) {
+        gitd.worker.fetch(ctx, repo, ["--depth=1"], specs)?
+    }?
+}
+
+fn add_locked(ctx: gitd.worker.Ctx, repo: str, result: TestResult)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let dir = gitd.worker.repo_dir(ctx, repo)
+    let store = gitd.worker.store_of(ctx, repo)
+    let branch = branch_of(result.machine)
+    let why = ""
+    for _ in 0..PUSH_TRIES {
+        let tip = gitd.worker.remote_oid(gitd.worker.ls_remote(ctx, repo, store)?, branch)
+        if !tip.is_empty() && !gitd.worker.has_commit(store, tip)? {
+            fetch_missing(ctx, repo, ["+$branch:refs/gitd/results/${result.machine}"])?
+        }
+        let made = append(dir, result, tip)?
+        let refusal = gitd.worker.push(store, gitd.worker.url_of(ctx, repo), [], "$made:$branch")?
+        let .Some(reason) = refusal else { return }
+        why = reason
+    }
+    fail refused("could not upload the result: $why")
+}
+
+/// Records one outcome for a commit. A second result with the same name, machine and worker
+/// replaces the first.
+pub fn add(ctx: gitd.worker.Ctx, repo: str, result: TestResult) -> TestResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !gitd.worker.valid_oid(result.commit) { fail refused("the commit must be a full object id") }
+    if !valid_name(result.name) { fail refused("invalid result name") }
+    if result.status != "pass" && result.status != "fail" { fail refused("status must be pass or fail") }
+    if !gitd.worker.safe_segment(result.worker) { fail refused("invalid worker id") }
+    let name = gitd.worker.repo_name(repo)?
+    let record = TestResult {
+        machine: gitd.worker.machine_name(ctx),
+        note: gitd.worker.clip(result.note, MAX_NOTE),
+        time: gitd.worker.now_secs(),
+        ..result.clone()
+    }
+    let _ = gitd.worker.prepare_store(ctx, name)?
+    std.sys.Fs.with_lock("${gitd.worker.repo_dir(ctx, name)}/results.lock", std.os.FlockMode.Exclusive) {
+        add_locked(ctx, name, record)?
+    }?
+    record
+}
+
+/// One machine's file as a result, or nothing when it is not one. Only the content the branch
+/// owner is free to choose comes from the file.
+fn read_entry(store: str, oid: str, path: str, machine: str) -> Option<TestResult>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let parts = path.split("/")
+    if parts.len() < 3 || !parts[parts.len() - 1].ends_with(".json") { return .None }
+    let text = gitd.gitcmd.text(store, ["cat-file", "blob", oid.clone()])?
+    let decoded: Option<TestResult> = try std.json.decode<TestResult>(text)
+    let .Some(found) = decoded else { return .None }
+    let last = parts[parts.len() - 1].clone()
+    let names: Vec<str> = Vec.new()
+    for i in 1..parts.len() - 1 { names.push(parts[i].clone()) }
+    let name = std.text.join(names, "/")
+    let worker = last[0..last.len() - 5].clone()
+    let status = found.status.clone()
+    if !valid_name(name) || !gitd.worker.safe_segment(worker) || (status != "pass" && status != "fail") {
+        return .None
+    }
+    .Some(TestResult {
+        commit: parts[0].clone(), name, machine: machine.clone(), worker, status,
+        note: gitd.worker.clip(found.note, MAX_NOTE), time: found.time,
+    })
+}
+
+fn results_of(store: str, tip: str, commit: str, machine: str, mut out: Vec<TestResult>)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let listing = gitd.gitcmd.run(store, ["ls-tree", "-r", "-l", "-z", "--full-tree", tip.clone(), "--", "$commit/"], [], gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    for entry in gitd.gitcmd.records(listing.view_of()) {
+        let halves = entry.split("\t")
+        if halves.len() != 2 || out.len() >= MAX_RESULTS { continue }
+        let words = halves[0].split(" ")
+        let fields: Vec<str> = Vec.new()
+        for w in words {
+            if !w.is_empty() { fields.push(w.clone()) }
+        }
+        if fields.len() != 4 || fields[1] != "blob" { continue }
+        if (std.num.parse_u64(fields[3]) ?? MAX_RESULT_BYTES + 1) > MAX_RESULT_BYTES { continue }
+        if read_entry(store, fields[2], halves[1], machine)? is .Some(found) { out.push(found.clone()) }
+    }
+}
+
+/// Every machine's results for `commit`.
+pub fn list(ctx: gitd.worker.Ctx, repo: str, commit: str) -> Vec<TestResult>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !gitd.worker.valid_oid(commit) { fail refused("the commit must be a full object id") }
+    let name = gitd.worker.repo_name(repo)?
+    let store = gitd.worker.prepare_store(ctx, name)?
+    let remote = gitd.worker.ls_remote(ctx, name, store)?
+    let specs: Vec<str> = Vec.new()
+    let tips: Vec<(str, str)> = Vec.new()
+    for r in remote.refs {
+        let p = r.name.split("/")
+        if p.len() != 5 || p[1] != "heads" || p[2] != "agent" || p[4] != "_results" { continue }
+        tips.push((p[3].clone(), r.oid.clone()))
+        if !gitd.worker.has_commit(store, r.oid)? { specs.push("+${r.name}:refs/gitd/results/${p[3]}") }
+    }
+    fetch_missing(ctx, name, specs)?
+    let out: Vec<TestResult> = Vec.new()
+    for t in tips { results_of(store, t.1, commit, t.0, mut out)? }
+    out
+}
+
+/// `*` matches any run of characters; a pattern may leave out `refs/heads/` or `refs/tags/`.
+pub fn ref_matches(pattern: str, name: str) -> bool {
+    if glob(pattern, name) { return true }
+    for prefix in ["refs/heads/", "refs/tags/"] {
+        if name.starts_with(prefix) && glob(pattern, name[prefix.len()..name.len()].clone()) { return true }
+    }
+    false
+}
+
+fn glob(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    // Where to resume after the last `*` took one character more.
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some(p)
+            mark = t
+            p = p + 1
+        } else if p < pattern.len() && pattern.byte(p) == text.byte(t) {
+            p = p + 1
+            t = t + 1
+        } else if star is .Some(at) {
+            p = at + 1
+            mark = mark + 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p = p + 1 }
+    p == pattern.len()
+}
+
+fn snapshot_of(ctx: gitd.worker.Ctx, repo: str, pattern: str) -> Option<Map<str, str>>
+    needs { std.sys.Env, std.sys.Process }
+{
+    let found: Option<gitd.worker.Remote> = try gitd.worker.ls_remote(ctx, repo, "/")
+    let .Some(remote) = found else { return .None }
+    let refs: Map<str, str> = Map.new()
+    for r in remote.refs {
+        if r.name == "HEAD" || r.name.ends_with("^{}") { continue }
+        if pattern.is_empty() || ref_matches(pattern, r.name) { refs.insert(r.name.clone(), r.oid.clone()) }
+    }
+    .Some(refs)
+}
+
+fn changes(old: Map<str, str>, new: Map<str, str>) -> Vec<Change> {
+    let out: Vec<Change> = Vec.new()
+    for name in new.keys_view() {
+        let was = old.lookup(name.clone()) ?? ""
+        let is = new.lookup(name.clone()) ?? ""
+        if was != is { out.push(Change { r#ref: name.clone(), old: was, new: is }) }
+    }
+    for name in old.keys_view() {
+        if !new.contains(name.clone()) {
+            out.push(Change { r#ref: name.clone(), old: old.lookup(name.clone()) ?? "", new: "" })
+        }
+    }
+    out
+}
+
+fn render_change(c: Change, json: bool) -> str {
+    if json { return "${std.json.encode(c)}\n" }
+    let old = if c.old.is_empty() { "-" } else { c.old.clone() }
+    let new = if c.new.is_empty() { "-" } else { c.new.clone() }
+    "$old $new ${gitd.worker.printable(c.r#ref)}\n"
+}
+
+pub struct Watch {
+    pattern: str = "",
+    /// Seconds; 0 watches until interrupted.
+    timeout: u64 = 0,
+    json: bool = false,
+}
+
+/// Prints one line per ref change on the keeper. Returns 3 when the time is up. An unreachable
+/// keeper is waited out: what changed meanwhile is reported once it answers.
+pub fn watch(ctx: gitd.worker.Ctx, repo: str, opts: Watch) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, gitd.Error }
+{
+    let name = gitd.worker.repo_name(repo)?
+    let began = std.sys.Clock.now()
+    let limit = std.num.min<u64>(opts.timeout, 1_000_000_000) * 1_000_000_000
+    let seen: Option<Map<str, str>> = .None
+    loop {
+        let polled = std.sys.Clock.now()
+        if snapshot_of(ctx, name, opts.pattern) is .Some(now) {
+            if seen is .Some(before) {
+                for c in changes(before, now) { std.sys.Stdio.write_out(render_change(c, opts.json))? }
+            }
+            seen = .Some(now.clone())
+        }
+        while std.sys.Clock.now() - polled < POLL_NS {
+            if limit > 0 && std.sys.Clock.now() - began >= limit { return 3 }
+            std.sys.Clock.sleep(std.time.Duration { ns: NAP_NS })
+        }
+    }
+}

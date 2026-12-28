@@ -35,10 +35,17 @@ pub fn exit_code(status: std.sys.Exit) -> u64 {
 /// This process's environment as `KEY=VALUE`, without git's repository overrides and with
 /// each entry of `extra` replacing any inherited value.
 pub fn environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = Vec.new()
+    let inherited: Vec<str> = []
     for raw in move std.os.environ_bytes() {
-        let entry = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw))
-        if !scrubbed(entry) && !overridden(entry, extra) { out.push(move entry) }
+        inherited.push(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw)))
+    }
+    overlay(inherited, extra)
+}
+
+pub fn overlay(inherited: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in inherited {
+        if !scrubbed(entry) && !overridden(entry, extra) { out.push(entry.clone()) }
     }
     for e in extra { out.push(e.clone()) }
     out
@@ -85,19 +92,96 @@ fn base_args() -> Vec<str> {
 pub fn exec(cwd: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64, limit: u64) -> Finished
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
-    let cmd = std.sys.command("git")
-    cmd.args = base_args()
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.cwd = cwd.clone()
     let fixed: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
     for e in extra { fixed.push(e.clone()) }
-    cmd.env = .Some(environment(fixed))
-    cmd.timeout_ns = timeout_ns
-    let ran = std.sys.run_bytes(cmd, limit)?
+    exec_with_environment(cwd, args, environment(fixed), timeout_ns, limit)?
+}
+
+/// Use an already scrubbed environment snapshot from a parallel worker.
+pub fn exec_with_environment(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64) -> Finished
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let ran = std.sys.run_bytes(command(cwd, args, env, timeout_ns), limit)?
     let truncated = ran.truncated
     let code = exit_code(ran.status)
     let std.sys.BytesOutput { stdout, stderr, .. } = move ran
     Finished { code, stdout, stderr: std.sys.decode_utf8_lossy(stderr), truncated }
+}
+
+priv fn command(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.args = base_args()
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+/// Keeper shutdown uses an explicit stop flag because a blocking native child can outlive
+/// task cancellation in a nested worker pool. Abort kills the Git process group.
+pub fn exec_interruptible(
+    cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command(cwd, args, env, timeout_ns), .{
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    child.close_stdin()
+    let captured = try read_until_exit(mut child, stop, limit, std.sys.Clock.now() + timeout_ns)
+    match move captured {
+        .Ok(.Some((status, stdout, stderr))) => {
+            let _ = child.close_exit()?
+            Finished { code: exit_code(status), stdout, stderr: std.sys.decode_utf8_lossy(stderr), truncated: false }
+        }
+        .Ok(.None) => {
+            child.abort()
+            Finished { code: 137, stdout: [], stderr: "git output exceeded its limit", truncated: true }
+        }
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+}
+
+priv const CHECK_STOP_NS: u64 = 100_000_000
+
+priv fn read_until_exit(mut child: std.sys.IoChild, stop: std.sync.Shared<std.sync.Atomic<u64>>, limit: u64, deadline: u64)
+    -> Option<(std.sys.Exit, Vec<u8>, Vec<u8>)> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let out_done = false
+    let err_done = false
+    while !out_done || !err_done {
+        check_stop(stop, deadline)?
+        if !out_done {
+            let n = child.read_stdout_within(mut stdout, CHECK_STOP_NS) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 1,
+                _ => ?,
+            }
+            out_done = n == 0
+        }
+        if !err_done {
+            let n = child.read_stderr_within(mut stderr, CHECK_STOP_NS) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 1,
+                _ => ?,
+            }
+            err_done = n == 0
+        }
+        if stdout.len() > limit || stderr.len() > limit { return .None }
+    }
+    loop {
+        check_stop(stop, deadline)?
+        if child.wait_within(CHECK_STOP_NS)? is .Some(status) {
+            return .Some((status, std.bytes.Bytes.into_vec(move stdout), std.bytes.Bytes.into_vec(move stderr)))
+        }
+    }
+}
+
+priv fn check_stop(stop: std.sync.Shared<std.sync.Atomic<u64>>, deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if (stop.with { flag => std.sync.Atomic.load(flag, .Acquire) != 0 }) || std.sys.Clock.now() >= deadline {
+        fail std.sys.io(.TimedOut, "keeper Git command")
+    }
 }
 
 /// The git subcommand in `args`, skipping leading `-C dir` and `-c k=v`, for messages.
