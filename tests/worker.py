@@ -192,11 +192,11 @@ def subagents():
     wk(A, "start", "proj", "--task", "lead", "--", "sh", "-c", script)
     assert show(probe.read_text(), "sub.txt") == "s" and leftovers(A) == [] and ps(A) == []
 
-def ctrl_c():
-    probe = TMP / "pty"
+def ctrl_c(extra=(), probe_name="pty"):
+    probe = TMP / probe_name
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--task", "interrupt", "--", "sh", "-c",
+        os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--task", "interrupt", *extra, "--", "sh", "-c",
                          f'echo half > half; printf %s "$GITD_BRANCH" > {probe}; sleep 60; echo not-reached > late'], ENV)
     seen = b""; done = None; sent = False; end = time.time() + 60
     while done is None and time.time() < end:
@@ -241,6 +241,25 @@ def secrets():
     assert run("git", "grep", "-q", value, ref, branch, cwd=REPO, code=None).returncode == 1
     r = wk(A, "start", "proj", "--secret", "TOKEN", "--no-mask", "--", "sh", "-c", 'printf %s "$TOKEN"'); assert r.out == value, "--no-mask"
     r = wk(A, "start", "proj", "--secret", "ABSENT", "--", "true", code=127); assert leftovers(A) == [] and "ABSENT" in r.err, r.err
+
+def secret_ctrl_c():
+    value = "c7rlc-" + os.urandom(12).hex()
+    if not (A / "secret").exists(): run(GITD, "--root", A, "secret", "init")
+    run(GITD, "--root", A, "secret", "set", "HUSH", "--repo", "proj", inp=value.encode())
+    ctrl_c(["--secret", "HUSH", "--autosave", "1"], "pty-secret")
+
+def killed_git():
+    """A git that a signal killed answered nothing: it is run again after a key press, and otherwise
+    keeps the worker."""
+    shim, mark = TMP / "shim", TMP / "shim.mark"; shim.mkdir()
+    (shim / "git").write_text(f'#!/bin/sh\ncase "$*" in *"--end-of-options HEAD^{{commit}}"*) if [ ! -e {mark} ]; then : > {mark}; kill -$SHIM_SIG $$; fi;; esac\nexec {shutil.which("git")} "$@"\n')
+    (shim / "git").chmod(0o755)
+    for signame, code in (("INT", 0), ("TERM", 1)):
+        w = start(A)["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+        (co / "c").write_text("c"); git("add", "c", cwd=co); git("commit", "-qm", "c", cwd=co); head = git("rev-parse", "HEAD", cwd=co)
+        r = wk(A, "close", w["id"], code=code, env={"PATH": f"{shim}:{ENV['PATH']}", "SHIM_SIG": signame}); assert mark.exists(); mark.unlink()
+        if code: assert co.exists() and "was killed" in r.out + r.err, (r.out, r.err); wk(A, "close", w["id"])
+        assert git("rev-parse", f"{saved(w)}^", cwd=REPO) == head, "the snapshot lost the commits"
 
 def results():
     w = start(A, "--task", "checks")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
@@ -354,13 +373,13 @@ def shared_store():
     assert "git push --force-with-lease" in wk(A, "close", w["id"], code=1).out
     git("push", "-q", "--force-with-lease", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git]
 passed, failed, skipped = 0, [], []
 try:
     setup()
     for fn in CASES:
         if ONLY and fn.__name__ not in ONLY: continue
-        if fn is secrets and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
+        if fn in (secrets, secret_ctrl_c) and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
         t = time.time()
         try: fn(); passed += 1; print(f"ok   {fn.__name__} ({time.time()-t:.1f}s)", flush=True)
         except Exception as e:
