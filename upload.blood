@@ -1,0 +1,264 @@
+namespace gitd.upload
+
+// The server side of fetch and clone: Git protocol v2 over stateless HTTP.
+
+priv const MAX_ARGS: u64 = 200_000
+priv const MAX_PREFIXES: u64 = 65_536
+priv const FLUSH_AT: u64 = 60_000
+
+/// Turns pack bytes into side-band channel 1 packets.
+pub layer Band: gitd.Out needs { gitd.Out } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        let framed = std.bytes.Bytes.with_capacity(bytes.len + 64)
+        gitd.pkt.band(mut framed, 1, bytes) catch { _ => fail std.sys.io(.Invalid, "side-band") }
+        gitd.Out.write(framed.view_of())?
+    }
+}
+
+/// `GET info/refs` for a protocol v2 client.
+pub fn advertise() needs { gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    gitd.pkt.put_str(mut out, "version 2\n")?
+    gitd.pkt.put_str(mut out, "agent=gitd/0.1\n")?
+    gitd.pkt.put_str(mut out, "ls-refs=unborn\n")?
+    gitd.pkt.put_str(mut out, "fetch=shallow filter\n")?
+    gitd.pkt.put_str(mut out, "object-format=sha1\n")?
+    gitd.pkt.flush(mut out)
+    gitd.Out.write(out.view_of())?
+}
+
+/// The reply for a client that did not ask for v2, in the framing such a client understands.
+pub fn refuse_old_protocol() needs { gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    gitd.pkt.put_str(mut out, "# service=git-upload-pack\n")?
+    gitd.pkt.flush(mut out)
+    gitd.pkt.put_str(mut out, "ERR gitd needs Git protocol version 2 (git -c protocol.version=2, Git 2.18 or newer)\n")?
+    gitd.Out.write(out.view_of())?
+}
+
+priv struct Request {
+    command: str
+    args: Vec<str> = []
+}
+
+priv fn line_of(bytes: Vec<u8>) -> str fails { gitd.Error } {
+    let n = if bytes.len() > 0 && bytes[bytes.len() - 1] == 10 { bytes.len() - 1 } else { bytes.len() }
+    std.text.from_utf8_slice(bytes.view_of()[0..n]) catch { _ => fail gitd.Error.Protocol { msg: "request line is not UTF-8" } }
+}
+
+priv fn read_request() -> Option<Request> needs { gitd.In } fails { gitd.Error, std.sys.IoError } {
+    let r = gitd.pkt.Reader.new()
+    let command = ""
+    let in_args = false
+    let args: Vec<str> = []
+    while true {
+        match gitd.pkt.Reader.next(mut r)? {
+            .Data { bytes } => {
+                let line = line_of(bytes)?
+                if in_args {
+                    if args.len() >= MAX_ARGS { fail gitd.Error.Refused { msg: "too many request lines" } }
+                    args.push(line)
+                } else if line.starts_with("command=") {
+                    command = line[8..line.len()].clone()
+                } else if line.starts_with("object-format=") && line != "object-format=sha1" {
+                    fail gitd.Error.Refused { msg: "only SHA-1 repositories are supported" }
+                }
+            }
+            .Delim => in_args = true,
+            .Flush => break,
+            .Eof => {
+                if command.is_empty() { return .None }
+                fail gitd.Error.Protocol { msg: "request ended early" }
+            }
+            .ResponseEnd => fail gitd.Error.Protocol { msg: "unexpected packet" },
+        }
+    }
+    if command.is_empty() { .None } else { .Some(Request { command, args }) }
+}
+
+/// `POST git-upload-pack`: one command per request. Errors the client should read are sent as `ERR`.
+pub fn serve(repo: git.Repo, internal: bool)
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let .Some(req) = read_request()? else { return }
+    match req.command {
+        "ls-refs" => ls_refs(repo, req.args, internal)?,
+        "fetch" => fetch(repo, req.args)?,
+        _ => fail gitd.Error.Protocol { msg: "unknown command" },
+    }
+}
+
+/// `serve`, with failures turned into a message the user sees.
+pub fn respond(repo: git.Repo, internal: bool)
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    try { serve(repo, internal)? } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => gitd.upload.send_error(msg)?,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => gitd.upload.send_error("the repository could not be read")?,
+    }
+}
+
+/// Sends `ERR`, which Git prints as `fatal: remote error: ...`.
+pub fn send_error(msg: str) needs { gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    gitd.pkt.put_str(mut out, "ERR ${msg}\n")?
+    gitd.Out.write(out.view_of())?
+}
+
+priv fn wanted(name: str, prefixes: Vec<str>) -> bool {
+    if prefixes.is_empty() { return true }
+    for p in prefixes { if name.starts_with(p) { return true } }
+    false
+}
+
+priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool)
+    needs { std.sys.Fs, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let peel = false
+    let symrefs = false
+    let unborn = false
+    let prefixes: Vec<str> = []
+    for a in args {
+        if a == "peel" { peel = true }
+        else if a == "symrefs" { symrefs = true }
+        else if a == "unborn" { unborn = true }
+        else if a.starts_with("ref-prefix ") && prefixes.len() < MAX_PREFIXES { prefixes.push(a[11..a.len()].clone()) }
+    }
+    let refs = gitd.refs.list(repo, internal)?
+    let out = std.bytes.Bytes.new()
+    if wanted("HEAD", prefixes) { put_head(repo, refs, symrefs, unborn, mut out)? }
+    for r in refs {
+        if !wanted(r.name, prefixes) { continue }
+        let .Direct { oid } = r.target else { continue }
+        let line = "${oid.to_hex()} ${r.name}"
+        if peel && r.peeled is .Some(p) { line.push(" peeled:${p.to_hex()}") }
+        line.push("\n")
+        gitd.pkt.put_str(mut out, line)?
+        if out.len() > FLUSH_AT { gitd.Out.write(out.view_of())?; out.clear() }
+    }
+    gitd.pkt.flush(mut out)
+    gitd.Out.write(out.view_of())?
+}
+
+priv fn put_head(repo: git.Repo, refs: Vec<git.refs.Ref>, symrefs: bool, unborn: bool, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let .Symbolic { target } = git.refs.read_head(repo)?.target else { return }
+    let suffix = if symrefs { " symref-target:${target}" } else { "" }
+    for r in refs {
+        if r.name == target && r.target is .Direct { oid } {
+            gitd.pkt.put_str(mut out, "${oid.to_hex()} HEAD${suffix}\n")?
+            return
+        }
+    }
+    if unborn { gitd.pkt.put_str(mut out, "unborn HEAD${suffix}\n")? }
+}
+
+priv struct Fetch {
+    want: gitd.reach.Want
+    done: bool = false
+    thin: bool = false
+    ofs_delta: bool = false
+    shallow_reply: bool = false
+}
+
+priv fn oid_arg(text: str) -> git.Oid fails { gitd.Error } {
+    let id = git.Oid.parse(text) catch { _ => fail gitd.Error.Protocol { msg: "bad object id" } }
+    if id.format() != git.ObjectFormat.Sha1 { fail gitd.Error.Protocol { msg: "bad object id" } }
+    id
+}
+
+priv fn number_arg(text: str) -> u64 fails { gitd.Error } {
+    std.num.parse_u64(text) catch { _ => fail gitd.Error.Protocol { msg: "bad number" } }
+}
+
+// `deepen-not` names a ref the way a user would type it.
+priv fn ref_arg(refs: Vec<git.refs.Ref>, name: str) -> git.Oid fails { gitd.Error } {
+    for full in [name.clone(), "refs/${name}", "refs/tags/${name}", "refs/heads/${name}"] {
+        for r in refs {
+            if r.name == full && r.target is .Direct { oid } { return r.peeled ?? oid }
+        }
+    }
+    fail gitd.Error.NotFound { msg: "deepen-not names an unknown ref" }
+}
+
+priv fn parse_fetch(repo: git.Repo, args: Vec<str>) -> Fetch
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let f = Fetch { want: gitd.reach.Want { wants: [] } }
+    let refs: Option<Vec<git.refs.Ref>> = .None
+    for a in args {
+        if a.starts_with("want ") { f.want.wants.push(oid_arg(a[5..a.len()])?) }
+        else if a.starts_with("have ") { f.want.haves.push(oid_arg(a[5..a.len()])?) }
+        else if a == "done" { f.done = true }
+        else if a == "thin-pack" { f.thin = true }
+        else if a == "ofs-delta" { f.ofs_delta = true }
+        else if a == "include-tag" { f.want.include_tag = true }
+        else if a == "no-progress" {}
+        else if a.starts_with("shallow ") { f.want.client_shallow.push(oid_arg(a[8..a.len()])?) }
+        else if a.starts_with("deepen ") { f.want.depth = number_arg(a[7..a.len()])?; f.shallow_reply = true }
+        else if a.starts_with("deepen-since ") {
+            f.want.deepen_since = .Some(std.num.min<u64>(number_arg(a[13..a.len()])?, 0x7fff_ffff_ffff).to_i64())
+            f.shallow_reply = true
+        }
+        else if a.starts_with("deepen-not ") {
+            if refs.is_none() { refs = .Some(gitd.refs.list(repo, false)?) }
+            f.want.deepen_not.push(ref_arg(refs ?? [], a[11..a.len()])?)
+            f.shallow_reply = true
+        }
+        else if a == "deepen-relative" { fail gitd.Error.Refused { msg: "--deepen is not supported; use --depth or --unshallow" } }
+        else if a == "filter blob:none" { f.want.blob_none = true }
+        else if a.starts_with("filter ") { fail gitd.Error.Refused { msg: "only --filter=blob:none is supported" } }
+        else { fail gitd.Error.Protocol { msg: "unknown fetch argument" } }
+    }
+    f
+}
+
+priv fn fetch(repo: git.Repo, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let f = parse_fetch(repo, args)?
+    let store = git.object.Store.open(repo)?
+    if f.want.wants.is_empty() { fail gitd.Error.Protocol { msg: "fetch without wants" } }
+    for id in f.want.wants {
+        if !store.exists(id) { fail gitd.Error.NotFound { msg: "not our ref ${id.to_hex()}" } }
+    }
+    let out = std.bytes.Bytes.new()
+    if !f.done {
+        // Never claims "ready": the client keeps offering commits until it runs out, then sends
+        // `done`. That costs a round trip at most and never sends a larger pack than needed.
+        acknowledge(store, f.want.haves, mut out)?
+        gitd.pkt.flush(mut out)
+        gitd.Out.write(out.view_of())?
+        return
+    }
+    // Decide everything that can fail before the first byte, while `ERR` still works.
+    let plan = gitd.reach.plan(repo, mut store, f.want)?
+    if f.shallow_reply {
+        gitd.pkt.put_str(mut out, "shallow-info\n")?
+        for id in plan.shallow { gitd.pkt.put_str(mut out, "shallow ${id.to_hex()}\n")? }
+        for id in plan.unshallow { gitd.pkt.put_str(mut out, "unshallow ${id.to_hex()}\n")? }
+        gitd.pkt.delim(mut out)
+    }
+    gitd.pkt.put_str(mut out, "packfile\n")?
+    gitd.Out.write(out.view_of())?
+    try { provide { Band } { gitd.packout.write(repo, mut store, plan.objects)? } } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => {
+            // Too late for `ERR`: say why on the error channel, then cut the reply short.
+            out.clear()
+            gitd.pkt.band(mut out, 3, "an object in this repository could not be read\n")?
+            gitd.Out.write(out.view_of())?
+            fail std.sys.io(.Invalid, "pack")
+        }
+    }
+    out.clear()
+    gitd.pkt.flush(mut out)
+    gitd.Out.write(out.view_of())?
+}
+
+priv fn acknowledge(store: git.object.Store, haves: Vec<git.Oid>, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { gitd.Error } {
+    gitd.pkt.put_str(mut out, "acknowledgments\n")?
+    let any = false
+    for id in haves {
+        if store.exists(id) { any = true; gitd.pkt.put_str(mut out, "ACK ${id.to_hex()}\n")? }
+    }
+    if !any { gitd.pkt.put_str(mut out, "NAK\n")? }
+}

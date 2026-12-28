@@ -105,8 +105,40 @@ Text encoding with `encode`/`decode` that rejects malformed input.
 - Pass repo names without `.git`. Peer URLs use MagicDNS names, because serve routes by `Host`.
 - Answer a repo the caller may not read exactly like one that does not exist.
 
-### worker, secret, publish, upload, receive, serve, cli
-Built on the above; see the task briefs.
+### upload, receive, serve
+Fetch, push and HTTP routing. `serve.App(Site { root, capability, door })` is one `httpd.Handler` per listener.
+`tests/e2e.py` drives the built binary with stock git; every change must keep it passing.
+
+### Commands
+Each area has `cli_<area>.blood` (namespace `gitd.cli_<area>`) exporting
+`pub fn command(root: str, words: Vec<str>) -> u8 needs {...}`; `words` excludes the verb, keeps `--` and what
+follows, and `help` prints usage. `main.blood` only dispatches. `--json` prints one JSON value on stdout and
+nothing else there; human text and errors go to stderr when `--json` is set. Exit 0 ok, 1 failed, 2 usage.
+
+### sync (keepers)
+- `<root>/node` holds this keeper's name and random incarnation. State per repo is `syncstate.encode` text, stored as
+  a blob under `refs/gitd/state`, so one ordinary `git fetch` carries both history and state.
+- One round for a repo, under a lock: (1) capture: any normal ref that differs from the last view was changed locally
+  (by a push or by stock git), so `record` it; (2) fetch each peer's `refs/heads/*`, `refs/tags/*` and
+  `refs/gitd/state` into `refs/gitd/peers/<peer>/*` with the installed git; (3) `merge`, then `resolve`; (4) apply the view
+  with `refs.apply` (compare-and-swap; a lost race just waits for the next round), keeping overwritten tips;
+  (5) write the new state. Never act on an entry whose object is not present locally and complete.
+- `refs/heads/conflict/<node>/...` for known keepers is derived from state and belongs to sync. Deleting one means
+  "accept ours". `conflict/<remote>/...` belongs to publish and is not replicated.
+- Pushes wake a round and notify peers; a periodic round (30 s) catches everything else.
+
+### publish (keepers)
+Sends chosen branches/tags to an external remote with the installed git, never forcing, only on an explicit command.
+Never sends `agent/*`, `conflict/*` or `refs/gitd/*`. Fetches the remote's branches back: fast-forward updates the
+local branch, divergence becomes `conflict/<remote>/<branch>`. A per-repo mode `follow = remote` makes the keeper's branch
+track the remote's (for repos that squash-merge pull requests).
+
+### worker
+Checkouts tied to one task. `Ctx { root, machine, keeper }`: `keeper` is any keeper's URL (localhost on a keeper).
+
+### secret
+`age` encrypts, `ssh-keygen -Y` signs; both must be installed. `<root>/secret/data` replicates only through
+`secret.replicated` and `secret.import`; never merge or copy into it. Approval is per machine and never implied by a tag.
 
 ## Style
 

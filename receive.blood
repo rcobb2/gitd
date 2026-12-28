@@ -1,0 +1,261 @@
+namespace gitd.receive
+
+// The server side of push: `receive-pack` over stateless HTTP (protocol v0, which every Git uses).
+
+priv const MAX_COMMANDS: u64 = 10_000
+priv const CAPS: str = "report-status delete-refs ofs-delta quiet side-band-64k object-format=sha1 agent=gitd/0.1"
+priv const COPY_BYTES: u64 = 65_536
+
+/// Who may change what. Asked once per ref, before any pack data is read.
+pub service Policy {
+    fn may_update(name: str, is_delete: bool) -> bool
+}
+
+/// `GET info/refs?service=git-receive-pack`.
+pub fn advertise(repo: git.Repo, internal: bool)
+    needs { std.sys.Fs, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    gitd.pkt.put_str(mut out, "# service=git-receive-pack\n")?
+    gitd.pkt.flush(mut out)
+    let first = true
+    for r in gitd.refs.list(repo, internal)? {
+        let .Direct { oid } = r.target else { continue }
+        put_ref(mut out, "${oid.to_hex()} ${r.name}", first)?
+        first = false
+    }
+    if first { put_ref(mut out, "${git.Oid.zero(.Sha1).to_hex()} capabilities^{}", true)? }
+    gitd.pkt.flush(mut out)
+    gitd.Out.write(out.view_of())?
+}
+
+pub fn advertise_or_error(repo: git.Repo, internal: bool) needs { std.sys.Fs, gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    try { advertise(repo, internal)? } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => gitd.upload.send_error(msg)?,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => gitd.upload.send_error("the repository could not be read")?,
+    }
+}
+
+/// `serve`, with failures turned into a message the user sees.
+pub fn respond(repo: git.Repo, now: i64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.In, gitd.Out, Policy } fails { gitd.Error, std.sys.IoError } {
+    try { let _ = serve(repo, now)? } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => gitd.upload.send_error(msg)?,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => gitd.upload.send_error("the repository could not be read")?,
+    }
+}
+
+priv fn put_ref(mut out: std.bytes.Bytes, text: str, with_caps: bool) fails { gitd.Error } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(text)
+    if with_caps { line.push_byte(0); line.push_str(CAPS) }
+    line.push_str("\n")
+    gitd.pkt.put(mut out, line.view_of())?
+}
+
+priv struct Push {
+    updates: Vec<gitd.refs.Update> = []
+    report: bool = false
+    band: bool = false
+}
+
+priv fn parse_command(line: str) -> gitd.refs.Update fails { gitd.Error } {
+    if line.len() < 83 || line.byte(40) != ' ' || line.byte(81) != ' ' {
+        fail gitd.Error.Protocol { msg: "bad push command" }
+    }
+    let bad = "bad object id in push command"
+    let raw = std.bytes.of_str(line)
+    let old = git.Oid.from_hex(raw.view_of()[0..40]) catch { _ => fail gitd.Error.Protocol { msg: bad.clone() } }
+    let new = git.Oid.from_hex(raw.view_of()[41..81]) catch { _ => fail gitd.Error.Protocol { msg: bad.clone() } }
+    let name = std.text.from_utf8_slice(raw.view_of()[82..raw.len()]) catch { _ => fail gitd.Error.Protocol { msg: "ref name is not UTF-8" } }
+    gitd.refs.Update { name, old, new }
+}
+
+priv fn read_commands(mut r: gitd.pkt.Reader) -> Push needs { gitd.In } fails { gitd.Error, std.sys.IoError } {
+    let push = Push {}
+    let first = true
+    while true {
+        let bytes = match gitd.pkt.Reader.next(mut r)? {
+            .Data { bytes } => bytes,
+            .Flush | .Eof => break,
+            _ => fail gitd.Error.Protocol { msg: "unexpected packet in push" },
+        }
+        let n = bytes.len()
+        if n > 0 && bytes[n - 1] == 10 { n -= 1 }
+        let text = std.text.from_utf8_slice(bytes.view_of()[0..n]) catch { _ => fail gitd.Error.Protocol { msg: "push command is not UTF-8" } }
+        // A shallow client lists its boundaries first. The connectivity check covers what they imply.
+        if text.starts_with("shallow ") { continue }
+        if first {
+            first = false
+            let nul = text.find("\0") ?? text.len()
+            if nul < text.len() {
+                let caps = text[nul + 1..text.len()].clone()
+                for cap in caps.split(" ") {
+                    if cap == "report-status" { push.report = true }
+                    if cap == "side-band-64k" { push.band = true }
+                    if cap.starts_with("object-format=") && cap != "object-format=sha1" {
+                        fail gitd.Error.Refused { msg: "only SHA-1 repositories are supported" }
+                    }
+                }
+            }
+            text = text[0..nul].clone()
+        }
+        if push.updates.len() >= MAX_COMMANDS { fail gitd.Error.Refused { msg: "too many refs in one push" } }
+        push.updates.push(parse_command(text)?)
+    }
+    push
+}
+
+/// Handles one push. Returns the refs that changed.
+pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.In, gitd.Out, Policy } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let r = gitd.pkt.Reader.new()
+    let push = read_commands(mut r)?
+    // Git first posts a lone flush to test the connection before sending a large pack.
+    if push.updates.is_empty() { return [] }
+    let verdicts = check(repo, push.updates)?
+    let unpack = "ok"
+    if needs_pack(push.updates) {
+        // The pack is always read, so a refused push gets its report instead of a broken connection.
+        try { take_pack(repo, mut r)? } catch {
+            gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+                | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => unpack = msg.clone(),
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+            _ => unpack = "invalid pack",
+        }
+    }
+    let changed: Vec<str> = []
+    let tips = existing_tips(repo)?
+    let store = git.object.Store.open(repo)?
+    // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
+    let whole = unpack == "ok" && complete(repo, mut store, accepted(push.updates, verdicts), tips)?
+    for i in 0..push.updates.len() {
+        if verdicts[i].is_some() { continue }
+        if unpack != "ok" { verdicts[i] = .Some("unpacker error"); continue }
+        let u = push.updates[i]
+        if !whole && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips)? {
+            verdicts[i] = .Some("missing necessary objects")
+            continue
+        }
+        verdicts[i] = update_one(repo, mut store, u, now)?
+        if verdicts[i].is_none() { changed.push(push.updates[i].name.clone()) }
+    }
+    if push.report { send_report(push, unpack, verdicts)? }
+    changed
+}
+
+priv fn needs_pack(updates: Vec<gitd.refs.Update>) -> bool {
+    for u in updates { if !u.new.is_zero() { return true } }
+    false
+}
+
+// `.Some(reason)` for each refused update.
+priv fn check(repo: git.Repo, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>>
+    needs { std.sys.Fs, Policy } fails { git.Error, std.sys.IoError } {
+    let head = match git.refs.read_head(repo)?.target { .Symbolic { target } => target.clone(), _ => "" }
+    let seen: std.Set<str> = Set.new()
+    let out: Vec<Option<str>> = []
+    for u in updates {
+        let is_delete = u.new.is_zero()
+        let why: Option<str> = if !gitd.refs.valid_ref_name(u.name) { .Some("invalid ref name") }
+            else if !seen.insert(u.name.clone()) { .Some("ref listed twice") }
+            else if !Policy.may_update(u.name, is_delete) { .Some("not allowed for this machine") }
+            else if is_delete && u.name == head { .Some("refusing to delete the default branch") }
+            else { .None }
+        out.push(why)
+    }
+    out
+}
+
+priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader)
+    needs { std.sys.Fs, std.sys.Random, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let dir = gitd.repo.quarantine_dir(repo)
+    std.sys.Fs.make_dir_all(dir)?
+    let tag = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(16) catch { _ => fail std.sys.io(.Invalid, "random") } { tag.push_hex(b.to_u64(), 2, .Lower) }
+    let spool = std.path.join(dir, "push-${tag.to_str() ?? ""}")
+    let fd = std.sys.Fs.open(spool, .CreateNew)?
+    defer { let _ = try std.sys.Fs.remove(spool) }
+    let copied = try { copy_rest(mut r, fd)? }
+    std.sys.Fs.close(move fd)?
+    copied?
+    let staged = gitd.packin.ingest(repo, spool, true)?
+    if staged.count == 0 { let _ = gitd.packin.discard(move staged); return }
+    gitd.packin.install(repo, move staged)?
+}
+
+priv fn copy_rest(mut r: gitd.pkt.Reader, fd: std.os.Fd) needs { std.sys.Fs, gitd.In } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
+    while true {
+        buf.clear()
+        if gitd.pkt.Reader.read_rest(mut r, mut buf, COPY_BYTES)? == 0 { return }
+        std.sys.Fs.write_all(fd, buf.view_of())?
+    }
+}
+
+priv fn existing_tips(repo: git.Repo) -> Vec<git.Oid>
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let tips: Vec<git.Oid> = []
+    for r in gitd.refs.list(repo, true)? { if r.target is .Direct { oid } { tips.push(oid) } }
+    tips
+}
+
+priv fn accepted(updates: Vec<gitd.refs.Update>, verdicts: Vec<Option<str>>) -> Vec<git.Oid> {
+    let out: Vec<git.Oid> = []
+    for i in 0..updates.len() {
+        if verdicts[i].is_none() && !updates[i].new.is_zero() { out.push(updates[i].new) }
+    }
+    out
+}
+
+priv fn complete(repo: git.Repo, mut store: git.object.Store, new: Vec<git.Oid>, tips: Vec<git.Oid>) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    try { gitd.reach.connected(repo, mut store, new, tips)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => false,
+    }
+}
+
+priv fn update_one(repo: git.Repo, mut store: git.object.Store, u: gitd.refs.Update, now: i64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if u.name.starts_with("refs/heads/") && !u.new.is_zero() && !is_commit(mut store, u.new) {
+        return .Some("branch must point at a commit")
+    }
+    let keep = !u.old.is_zero() && (u.new.is_zero() || !is_ancestor(mut store, u.old, u.new))
+    let done = gitd.refs.apply(repo, [u.clone()], keep, now)?
+    match done[0] {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message()),
+    }
+}
+
+priv fn is_commit(mut store: git.object.Store, id: git.Oid) -> bool needs { std.sys.Fs } {
+    try { store.read_header(id)?.kind == git.ObjectKind.Commit } catch { _ => false }
+}
+
+// Any doubt answers "no": the only effect is that the old tip is kept for 30 days.
+priv fn is_ancestor(mut store: git.object.Store, old: git.Oid, new: git.Oid) -> bool needs { std.sys.Fs } {
+    try { git.rev.merge_base(mut store, old, new)? == .Some(old) } catch { _ => false }
+}
+
+priv fn send_report(push: Push, unpack: str, verdicts: Vec<Option<str>>)
+    needs { gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    gitd.pkt.put_str(mut body, "unpack ${unpack}\n")?
+    for i in 0..verdicts.len() {
+        let name = push.updates[i].name
+        match verdicts[i] {
+            .None => gitd.pkt.put_str(mut body, "ok ${name}\n")?,
+            .Some(why) => gitd.pkt.put_str(mut body, "ng ${name} ${why}\n")?,
+        }
+    }
+    gitd.pkt.flush(mut body)
+    if !push.band { gitd.Out.write(body.view_of())?; return }
+    let out = std.bytes.Bytes.new()
+    gitd.pkt.band(mut out, 1, body.view_of())?
+    gitd.pkt.flush(mut out)
+    gitd.Out.write(out.view_of())?
+}

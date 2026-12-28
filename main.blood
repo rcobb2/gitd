@@ -1,8 +1,78 @@
 namespace gitd
 
+priv const USAGE: str = """
+usage: gitd <command> [--root DIR]
+
+  init <repo>      create an empty repository
+  repos            list repositories
+  serve            run the server on this machine
+  worker ...       start, resume and close workers and their checkouts
+  secret ...       store secrets and run commands with them
+  sync ...         keeper-to-keeper replication
+  publish ...      send finished branches to GitHub or another remote
+
+Run `gitd <command> help` for details.
+"""
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+priv struct Args { root: str, words: Vec<str> }
+
+priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
+    let root = std.sys.Env.var("GITD_ROOT") ?? "${std.sys.Env.var("HOME") ?? "."}/.gitd"
+    let words: Vec<str> = []
+    let argv = std.os.args()
+    let i: u64 = 0
+    // Everything after `--` belongs to the command being run, including its own `--root`.
+    let ours = true
+    while i < argv.len() {
+        if argv[i] == "--" { ours = false }
+        if ours && argv[i] == "--root" {
+            if i + 1 >= argv.len() { return .None }
+            root = argv[i + 1].clone()
+            i += 1
+        } else { words.push(argv[i].clone()) }
+        i += 1
+    }
+    .Some(Args { root, words })
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 256 })?
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
-        std.sys.Stdio.eprintln("usage: gitd <command>")
-        2
-    } }
+    provide { std.sys.Host } {
+        let .Some(a) = parse_args() else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let verb = if a.words.len() > 0 { a.words[0].clone() } else { "" }
+        try {
+            match verb {
+                "init" => {
+                    if a.words.len() != 2 { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    gitd.repo.init(a.root, a.words[1])?
+                    say("created ${a.words[1]}\n")
+                }
+                "repos" => for r in gitd.repo.list(a.root)? { say("${r}\n") },
+                "serve" => {
+                    let cfg = gitd.config.load(a.root)?
+                    let watched = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+                    defer { let _ = try std.sys.Signals.close(move watched) }
+                    let listener = listen(cfg.local_port)?
+                    defer std.sys.Net.close_quiet(move listener)
+                    say("serving ${a.root} on http://localhost:${cfg.local_port}/\n")
+                    provide {
+                        std.tasks.PoolTasks,
+                        gitd.serve.App(gitd.serve.Site { root: a.root.clone(), capability: cfg.capability.clone(), door: .Local }),
+                    } { gitd.httpd.serve_signals(listener, .{}, watched)? }
+                }
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+            }
+            0
+        } catch {
+            gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+                | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => { std.sys.Stdio.eprintln("gitd: ${msg}"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("gitd: ${path}: ${kind}"); 1 }
+            _ => { std.sys.Stdio.eprintln("gitd: the repository could not be read"); 1 }
+        }
+    }
 }
