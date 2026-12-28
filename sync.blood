@@ -195,9 +195,12 @@ priv fn verify(repo: git.Repo, state: gitd.syncstate.State)
 priv struct Edge { older: git.Oid, newer: git.Oid }
 
 // A bare git runner checks the exact directed pairs we need. The predicate itself stays pure.
-priv fn ancestry(repo: git.Repo, siblings: Vec<gitd.syncstate.Entry>) -> Vec<Edge>
+priv fn ancestry(repo: git.Repo, name: str, siblings: Vec<gitd.syncstate.Entry>) -> Vec<Edge>
     needs { std.sys.Fs, Git } fails { gitd.Error, std.sys.IoError } {
     let edges: Vec<Edge> = []
+    // Git peels tags before merge-base. Distinct annotations on the same commit must
+    // still be concurrent values, otherwise neither keeper could see the other annotation.
+    if !name.starts_with("refs/heads/") { return edges }
     for x in siblings {
         let .Some(older) = x.oid else { continue }
         for y in siblings {
@@ -220,7 +223,7 @@ priv fn projection(repo: git.Repo, node: gitd.syncstate.Node, state: gitd.syncst
     let out: Vec<Named> = []
     for name in gitd.syncstate.changed_refs(gitd.syncstate.State.new(), state) {
         let siblings = state.siblings(name)
-        let edges = ancestry(repo, siblings)?
+        let edges = ancestry(repo, name, siblings)?
         let resolved = gitd.syncstate.resolve(siblings, node) { a, b => ancestor(edges, a, b) }
         if resolved.primary is .Some(id) { out.push(Named { name: name.clone(), oid: id.to_hex() }) }
         for c in resolved.conflicts {
@@ -278,14 +281,20 @@ priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncs
     for name in gitd.syncstate.changed_refs(gitd.syncstate.State.new(), state) {
         let siblings = state.siblings(name)
         if siblings.len() < 2 { continue }
-        let edges = ancestry(repo, siblings)?
+        let edges = ancestry(repo, name, siblings)?
         let resolved = gitd.syncstate.resolve(siblings, node) { a, b => ancestor(edges, a, b) }
         let .Some(primary) = resolved.primary else { continue }
         for side in resolved.conflicts {
             let label = conflict_name(name, side.label)
             let .Some(id) = side.entry.oid else { continue }
             if lookup(before, label) == id.to_hex() && lookup(actual, label) == ZERO {
-                gitd.syncstate.accept(mut state, node, name, primary, side.entry) { a, b => ancestor(edges, a, b) }?
+                try {
+                    gitd.syncstate.accept(mut state, node, name, primary, side.entry) { a, b => ancestor(edges, a, b) }?
+                } catch {
+                    // Another deletion from the same push may already have resolved this view.
+                    gitd.Error.Conflict { .. } => (),
+                    _ => ?,
+                }
             }
         }
     }

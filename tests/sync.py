@@ -348,6 +348,21 @@ try:
     captured(b, tag, later)
     converged(later, tag)
     section("Git's configured tag pruning cannot modify normal refs")
+    turn(False)
+    git("tag", "-am", "annotation from A", "annotation-a", later, cwd=src)
+    git("tag", "-am", "annotation from B", "annotation-b", later, cwd=src)
+    tag_left = git("rev-parse", "refs/tags/annotation-a", cwd=src)
+    tag_right = git("rev-parse", "refs/tags/annotation-b", cwd=src)
+    tag = "refs/tags/concurrent"
+    a.push(tag_left, tag)
+    b.push(tag_right, tag)
+    captured(a, tag, tag_left)
+    captured(b, tag, tag_right)
+    turn(True)
+    wait(lambda: a.ref("refs/tags/conflict/beta/concurrent") == tag_right and
+         b.ref("refs/tags/conflict/alpha/concurrent") == tag_left)
+    assert a.ref(tag) == tag_left and b.ref(tag) == tag_right
+    section("concurrent annotations on the same commit are retained")
 
     backup = tmp / "backup"
     b.stop()
