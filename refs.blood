@@ -470,7 +470,7 @@ priv fn resolve(all: Vec<git.refs.Ref>, at: git.refs.RefTarget) -> Option<git.Oi
 
 /// The ref value and, for an annotated tag, what it finally points at; `.None` when an object
 /// on the way cannot be read.
-priv fn inspect(mut store: git.object.Store, oid: git.Oid) -> Option<git.refs.Ref> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn inspect(mut store: gitd.objread.Store, oid: git.Oid) -> Option<git.refs.Ref> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     try {
         let bottom = oid
         let depth: u64 = 0
@@ -498,21 +498,15 @@ priv fn inspect(mut store: git.object.Store, oid: git.Oid) -> Option<git.refs.Re
 pub fn list(repo: git.Repo, include_internal: bool) -> Vec<git.refs.Ref>
     needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
     let all = merged(repo)?
-    // Opened after the refs are read, so it sees every pack their objects were written to.
-    let store = git.object.Store.open(repo)?
-    let reopened = false
+    // Opened after the refs are read, so it sees every pack their objects were written to. This
+    // store holds its packs open: a `git repack` that unlinks them cannot make refs disappear.
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
     let out: Vec<git.refs.Ref> = []
     for r in all {
         if !include_internal && r.name.starts_with(INTERNAL_PREFIX) { continue }
         let .Some(oid) = resolve(all, r.target) else { continue }
-        let seen = inspect(mut store, oid)?
-        // A concurrent `git gc` moves objects between packs; look once more before giving up.
-        if seen is .None && !reopened {
-            store = git.object.Store.open(repo)?
-            reopened = true
-            seen = inspect(mut store, oid)?
-        }
-        let .Some(found) = seen else { continue }
+        let .Some(found) = inspect(mut store, oid)? else { continue }
         out.push(git.refs.Ref { name: r.name.clone(), target: found.target.clone(), peeled: found.peeled })
     }
     out
