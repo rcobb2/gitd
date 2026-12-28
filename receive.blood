@@ -5,6 +5,9 @@ namespace gitd.receive
 priv const MAX_COMMANDS: u64 = 10_000
 priv const CAPS: str = "report-status delete-refs ofs-delta quiet side-band-64k object-format=sha1 agent=gitd/0.1"
 priv const COPY_BYTES: u64 = 65_536
+// Every push adds a pack and reads fail beyond `objread.MAX_PACKS`, so pushes stop first. The
+// margin covers pushes that pass the check at the same moment.
+priv const PUSH_PACK_LIMIT: u64 = gitd.objread.MAX_PACKS - 64
 
 /// Who may change what. Asked once per ref, before any pack data is read.
 pub service Policy {
@@ -181,6 +184,10 @@ priv fn check(repo: git.Repo, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>
 // Returns the `.keep` file that protects the installed pack until the refs name its objects.
 priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if !has_room(repo, PUSH_PACK_LIMIT)? {
+        discard_rest(mut r)?
+        fail gitd.Error.Refused { msg: "too many packs in this repository; run git gc in it on the server" }
+    }
     let dir = gitd.repo.quarantine_dir(repo)
     std.sys.Fs.make_dir_all(dir)?
     let tag = std.bytes.Bytes.new()
@@ -194,6 +201,16 @@ priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> Option<str>
     let staged = gitd.packin.ingest(repo, spool, true)?
     if staged.count == 0 { let _ = gitd.packin.discard(move staged); return .None }
     gitd.packin.install_kept(repo, move staged)?
+}
+
+priv fn has_room(repo: git.Repo, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(repo.packs_dir())? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        _ => ?,
+    }
+    let packs: u64 = 0
+    for e in entries { if e.name.ends_with(".pack") { packs += 1 } }
+    packs < limit
 }
 
 priv fn discard_rest(mut r: gitd.pkt.Reader) needs { gitd.In } fails { std.sys.IoError } {

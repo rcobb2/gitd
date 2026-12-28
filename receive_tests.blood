@@ -121,3 +121,19 @@ test "a push whose every ref is refused stores nothing" {
         assert pack_files(repo) == 2
     }
 }
+
+test "pushes stop while the repository can still be read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        gitd.repo.init(tmp.path(), "r")?
+        let repo = gitd.repo.open(tmp.path(), "r")?
+        assert has_room(repo, 1)?
+        assert !has_room(repo, 0)?
+        std.sys.Fs.write_atomic(std.path.join(repo.packs_dir(), "pack-a.pack"), "")?
+        std.sys.Fs.write_atomic(std.path.join(repo.packs_dir(), "pack-a.idx"), "")?
+        assert has_room(repo, 2)?
+        assert !has_room(repo, 1)?
+        assert PUSH_PACK_LIMIT < gitd.objread.MAX_PACKS
+    }
+}
