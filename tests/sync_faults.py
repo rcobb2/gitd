@@ -89,6 +89,7 @@ def name_collisions():
         a.push(w, "refs/heads/other")
         turn(True)
         converged(w, "refs/heads/other")
+        wait(lambda: json.loads(a.cli("sync", "status", "--json"))["held"] == [{"repo": "project", "ref": two}])
         assert a.ref(one) == u and b.ref(two) == v and not a.ref(two)
         assert a.ref(f"refs/gitd/held/{v}") == v
         git("gc", "--quiet", "--prune=now", cwd=a.bare())
@@ -96,6 +97,7 @@ def name_collisions():
         git("push", "-q", a.url(), ":" + one, cwd=src)
         a.now()
         wait(lambda: a.ref(two) == v and b.ref(two) == v and not b.ref(one))
+        assert json.loads(a.cli("sync", "status", "--json"))["held"] == []
         assert not a.ref(f"refs/gitd/held/{v}")
         for node in nodes:
             node.stop()
@@ -160,7 +162,17 @@ def stuck_ref():
     wait(lambda: b.ref("refs/heads/x") == u, 60)
 
 
-SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks, broken_repo_does_not_block_secrets, stuck_ref]
+def stopped_keeper():
+    a, b, base = pair("stopped")
+    assert json.loads(a.cli("sync", "status", "--json"))["running"]
+    a.stop()
+    assert not json.loads(a.cli("sync", "status", "--json"))["running"]
+    refused = subprocess.run([str(binary), "--root", str(a.root), "sync", "now", "--json"], env=env, capture_output=True)
+    assert refused.returncode == 1 and not json.loads(refused.stdout)["ok"], refused
+
+
+SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
+            broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper]
 
 ran = 0
 for test in SECTIONS:
