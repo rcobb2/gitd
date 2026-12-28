@@ -111,6 +111,18 @@ def delta_loop():
         r = http_("POST", "/l/git-receive-pack", {"Content-Type": "application/x-git-receive-pack-request"}, b"%04x" % (len(line) + 4) + line + b"0000" + body)[1]
         assert b"unpack ok" not in r, r
     assert git("cat-file", "blob", victim, cwd=b) == "1\n"; git("fsck", "--strict", cwd=b)
+def maintenance():
+    # Stock git moves objects and refs between files while gitd serves them. The extra ref gets a new
+    # commit every round, so that each repack writes a pack under a new name and unlinks the old one.
+    run(GITD, "init", "mt"); git("clone", "-q", f"{URL}/mt", "mt1"); w = TMP / "mt1"; b = bare("mt"); commit(w, "f", "1\n")
+    git("push", "-q", "origin", "HEAD:main", *[f"HEAD:refs/heads/b{i}" for i in range(40)], cwd=w)
+    stable = lambda: [l for l in git("ls-remote", f"{URL}/mt").splitlines() if "churn" not in l]; want = stable(); stop = TMP / "stop"; assert len(want) == 42
+    loop = subprocess.Popen(["sh", "-c", f"i=0; while [ ! -e {stop} ]; do i=$((i+1)); git update-ref refs/heads/churn $(git commit-tree 'main^{{tree}}' -m $i); git repack -adq; done"], cwd=b, env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for i in range(600):
+            assert stable() == want, "refs changed during maintenance"
+            if i % 100 == 0: git("clone", "-q", "--mirror", f"{URL}/mt", f"mt-{i}"); git("fsck", "--full", cwd=TMP / f"mt-{i}")
+    finally: stop.touch(); loop.wait(120)
 def mirror(src):
     def go():
         n = "m" + str(MIRRORS.index(src)); git("clone", "-q", "--mirror", "--no-local", src, n + ".src"); s = TMP / (n + ".src"); run(GITD, "init", n)
@@ -124,7 +136,7 @@ def mirror(src):
 server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
 try:
     time.sleep(0.5)
-    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push, delta_loop): check(f.__name__, f)
+    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push, delta_loop, maintenance): check(f.__name__, f)
     for m in MIRRORS: check("mirror " + os.path.basename(m), mirror(m))
     assert server.poll() is None, "server died"; print("     peak memory", [l for l in open(f"/proc/{server.pid}/status") if "VmHWM" in l][0].split()[1:])
     server.send_signal(signal.SIGTERM); assert server.wait(10) == 0; passed += 1

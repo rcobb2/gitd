@@ -289,6 +289,37 @@ test "forward REF chains resolve and a base-less chain is rejected" {
     }
 }
 
+test "a delta copy of an object already in the pack or the repository is rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let spool = tmp.join("fixture.pack")?
+
+        // "a" in full, "b" from "a", then "a" again from "b": a lookup of "a" could loop forever.
+        let pack: Vec<u8> = []
+        let header = gitd.packout.pack_header(2, 3)
+        pack.push_bytes(header)
+        put_blob(mut pack, b"a")
+        append_ref(mut pack, b"a", 'b')
+        append_ref(mut pack, b"b", 'a')
+        write_signed(spool, pack.view_of())?
+        expect_corrupt(repo, spool)?
+
+        // The same cycle through a base that only the repository has.
+        std.sys.Fs.write(tmp.join("a")?, b"a")?
+        run(tmp.path(), "git -C \"$1/repo\" hash-object -w \"$1/a\" >/dev/null", [])?
+        let thin: Vec<u8> = []
+        let thin_header = gitd.packout.pack_header(2, 2)
+        thin.push_bytes(thin_header)
+        append_ref(mut thin, b"a", 'b')
+        append_ref(mut thin, b"b", 'a')
+        write_signed(spool, thin.view_of())?
+        expect_corrupt(repo, spool)?
+    }
+}
+
 test "an OFS chain resolves at the depth limit and is rejected one hop past it" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -372,5 +403,38 @@ test "24,000 small objects index identically to Git" {
             git verify-pack objects/pack/*.idx
             git fsck --strict --no-dangling
         ", [])?
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "the sweep removes only old leftovers, and only our own keeps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let packs = repo.packs_dir()
+        let quarantine = path_in(repo.common_dir, "gitd/tmp")
+        std.sys.Fs.make_dir_all(packs)?
+        std.sys.Fs.make_dir_all(path_in(quarantine, "pack-dead"))?
+        let ours = path_in(packs, "pack-a.keep")
+        let theirs = path_in(packs, "pack-b.keep")
+        let by_hand = path_in(packs, "pack-c.keep")
+        let spool = path_in(quarantine, "push-dead")
+        assert create_keep(ours)?
+        std.sys.Fs.write_atomic(theirs, "receive-pack 1 on host\n")?
+        std.sys.Fs.write_atomic(by_hand, "")?
+        std.sys.Fs.write_atomic(spool, "PACK")?
+        let now = std.sys.Fs.stat(ours)?.modified.ns
+
+        sweep_stale(repo, now + STALE_KEEP_NS - 1_000_000_000)
+        assert exists(ours) && exists(spool)
+        sweep_stale(repo, now + STALE_KEEP_NS + 1_000_000_000)
+        assert !exists(ours) && exists(theirs) && exists(by_hand) && exists(spool)
+        sweep_stale(repo, now + STALE_TMP_NS + 1_000_000_000)
+        assert !exists(spool) && !exists(path_in(quarantine, "pack-dead")) && exists(theirs) && exists(by_hand)
     }
 }

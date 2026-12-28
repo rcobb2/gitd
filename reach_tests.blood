@@ -290,6 +290,53 @@ test "randomized depth, since, exclude and deepen match upload-pack" (seed: u64)
     }
 }
 
+test "unshallow gives back boundaries that no want reaches" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-unshallow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+        let commit: Vec<str> = ["commit", "-q", "--allow-empty", "-m"]
+        let ids: Vec<git.Oid> = []
+        for step in ["base", "left", "switch", "right", "tip"] {
+            if step == "switch" { let _ = git_ok(dir, ["checkout", "-q", "-b", "side", "HEAD~1"])?; continue }
+            let args = commit.clone()
+            args.push(step.clone())
+            let _ = git_ok(dir, args)?
+            ids.push(git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD"])?)?)
+        }
+        // base - left (main), base - right - tip (side). The client holds `left` and `tip` alone.
+        let repo = git.open(dir)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        let p = plan(repo, mut store, Want {
+            wants: [ids[3]], haves: [ids[3]], client_shallow: [ids[1], ids[3]], depth: INFINITE_DEPTH,
+        })?
+        assert p.shallow.is_empty()
+        assert p.unshallow.len() == 2 && p.unshallow.contains(ids[1]) && p.unshallow.contains(ids[3])
+        assert p.objects.contains(ids[0]) && p.objects.contains(ids[2])
+        assert !p.objects.contains(ids[1]) && !p.objects.contains(ids[3])
+    }
+}
+
+test "a wanted commit is sent although the client lists it as a boundary" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-boundary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+        let _ = git_ok(dir, ["commit", "-q", "--allow-empty", "-m", "base"])?
+        let _ = git_ok(dir, ["commit", "-q", "--allow-empty", "-m", "tip"])?
+        let tip = git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD"])?)?
+        let tree = git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD^{tree}"])?)?
+        let repo = git.open(dir)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        let p = plan(repo, mut store, Want { wants: [tip], client_shallow: [tip], blob_none: true })?
+        assert p.objects.len() == 2 && p.objects.contains(tip) && p.objects.contains(tree)
+    }
+}
+
 test "want tags, trees and blobs with blob:none; reject broken push edges" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("reach-objects")?

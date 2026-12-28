@@ -5,6 +5,9 @@ namespace gitd.receive
 priv const MAX_COMMANDS: u64 = 10_000
 priv const CAPS: str = "report-status delete-refs ofs-delta quiet side-band-64k object-format=sha1 agent=gitd/0.1"
 priv const COPY_BYTES: u64 = 65_536
+// Every push adds a pack and reads fail beyond `objread.MAX_PACKS`, so pushes stop first. The
+// margin covers pushes that pass the check at the same moment.
+priv const PUSH_PACK_LIMIT: u64 = gitd.objread.MAX_PACKS - 64
 
 /// Who may change what. Asked once per ref, before any pack data is read.
 pub service Policy {
@@ -116,34 +119,40 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
     let push = read_commands(mut r)?
     // Git first posts a lone flush to test the connection before sending a large pack.
     if push.updates.is_empty() { return [] }
+    gitd.packin.sweep_stale(repo, std.sys.Clock.wall().ns)
     let verdicts = check(repo, push.updates)?
     let unpack = "ok"
     let keep: Option<str> = .None
     defer { if keep is .Some(path) { let _ = try std.sys.Fs.remove(path) } }
+    // The pack waits in quarantine until it is known that some ref will use it.
+    let staged: Option<gitd.packin.Ingested> = .None
+    let stage: Option<str> = .None
+    defer { if stage is .Some(dir) { let _ = try std.sys.Fs.remove_tree(dir) } }
     if needs_pack(push.updates) {
         // The pack is always read, so a refused push gets its report instead of a broken connection.
-        try { keep = take_pack(repo, mut r)? } catch {
+        // It is only stored if some ref may use it: a caller who may update nothing adds nothing.
+        try {
+            if accepted(push.updates, verdicts).is_empty() { discard_rest(mut r)? }
+            else { staged = .Some(take_pack(repo, mut r)?) }
+        } catch {
             gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
                 | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => unpack = msg.clone(),
             std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
             _ => unpack = "invalid pack",
         }
     }
+    connect(repo, staged, unpack == "ok", push.updates, mut verdicts, mut stage)?
+    if staged.take() is .Some(pack) {
+        if !accepted(push.updates, verdicts).is_empty() && pack.count != 0 {
+            keep = gitd.packin.install_kept(repo, move pack)?
+        }
+    }
     let changed: Vec<str> = []
-    let tips = existing_tips(repo)?
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
-    // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
-    let whole = unpack == "ok" && complete(repo, mut store, accepted(push.updates, verdicts), tips)?
     for i in 0..push.updates.len() {
         if verdicts[i].is_some() { continue }
-        if unpack != "ok" { verdicts[i] = .Some("unpacker error"); continue }
-        let u = push.updates[i]
-        if !whole && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips)? {
-            verdicts[i] = .Some("missing necessary objects")
-            continue
-        }
-        verdicts[i] = update_one(repo, mut store, u, now)?
+        verdicts[i] = update_one(repo, mut store, push.updates[i], now)?
         if verdicts[i].is_none() { changed.push(push.updates[i].name.clone()) }
     }
     if push.report { send_report(push, unpack, verdicts)? }
@@ -153,6 +162,31 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
 priv fn needs_pack(updates: Vec<gitd.refs.Update>) -> bool {
     for u in updates { if !u.new.is_zero() { return true } }
     false
+}
+
+// Refuses every update whose history would not be complete, reading the staged pack in place.
+priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: bool,
+    updates: Vec<gitd.refs.Update>, mut verdicts: Vec<Option<str>>, mut stage: Option<str>)
+    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if !unpacked {
+        for i in 0..updates.len() { if verdicts[i].is_none() { verdicts[i] = .Some("unpacker error") } }
+        return
+    }
+    let tips = existing_tips(repo)?
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
+    if staged is .Some(pack) {
+        stage = .Some(pack.stage_dir())
+        store.add_staged(pack.idx_path, pack.pack_path)?
+    }
+    // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
+    if complete(repo, mut store, accepted(updates, verdicts), tips)? { return }
+    for i in 0..updates.len() {
+        let u = updates[i]
+        if verdicts[i].is_none() && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips)? {
+            verdicts[i] = .Some("missing necessary objects")
+        }
+    }
 }
 
 // `.Some(reason)` for each refused update.
@@ -173,9 +207,13 @@ priv fn check(repo: git.Repo, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>
     out
 }
 
-// Returns the `.keep` file that protects the installed pack until the refs name its objects.
-priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> Option<str>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
+// Reads the pack into quarantine and checks every object in it.
+priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> gitd.packin.Ingested
+    needs { std.sys.Fs, std.sys.Random, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if !has_room(repo, PUSH_PACK_LIMIT)? {
+        discard_rest(mut r)?
+        fail gitd.Error.Refused { msg: "too many packs in this repository; run git gc in it on the server" }
+    }
     let dir = gitd.repo.quarantine_dir(repo)
     std.sys.Fs.make_dir_all(dir)?
     let tag = std.bytes.Bytes.new()
@@ -186,9 +224,22 @@ priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> Option<str>
     let copied = try { copy_rest(mut r, fd)? }
     std.sys.Fs.close(move fd)?
     copied?
-    let staged = gitd.packin.ingest(repo, spool, true)?
-    if staged.count == 0 { let _ = gitd.packin.discard(move staged); return .None }
-    gitd.packin.install_kept(repo, move staged)?
+    gitd.packin.ingest(repo, spool, true)?
+}
+
+priv fn has_room(repo: git.Repo, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(repo.packs_dir())? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        _ => ?,
+    }
+    let packs: u64 = 0
+    for e in entries { if e.name.ends_with(".pack") { packs += 1 } }
+    packs < limit
+}
+
+priv fn discard_rest(mut r: gitd.pkt.Reader) needs { gitd.In } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
+    while gitd.pkt.Reader.read_rest(mut r, mut buf, COPY_BYTES)? != 0 { buf.clear() }
 }
 
 priv fn copy_rest(mut r: gitd.pkt.Reader, fd: std.os.Fd) needs { std.sys.Fs, gitd.In } fails { std.sys.IoError } {
