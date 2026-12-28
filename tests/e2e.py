@@ -94,6 +94,11 @@ def loose():
     run(GITD, "init", "l"); git("clone", "-q", f"{URL}/l", "l1"); w = TMP / "l1"; commit(w, "f", "1\n"); git("push", "-q", "origin", "HEAD:main", cwd=w)
     b = bare("l"); new = git("commit-tree", "main^{tree}", "-p", "main", "-m", "by stock git", cwd=b).strip(); git("update-ref", "refs/heads/main", new, cwd=b)
     git("fetch", "-q", cwd=w); git("clone", "-q", f"{URL}/l", "l2"); assert git("rev-parse", "HEAD", cwd=TMP / "l2").strip() == new
+def repack_during_push():
+    w = TMP / "l1"; b = bare("l"); tip = commit(w, "k", "kept\n"); lock = b / "refs/heads/rp.lock"; lock.write_text(""); packs = lambda: set((b / "objects/pack").glob("*.pack")); before = packs()
+    p = subprocess.Popen(["git", "push", "-q", "origin", "HEAD:rp"], cwd=w, env=ENV, stderr=subprocess.DEVNULL)
+    while packs() == before and p.poll() is None: time.sleep(0.002)
+    git("repack", "-adq", cwd=b); lock.unlink(); assert p.wait() == 0; git("cat-file", "-e", tip, cwd=b); git("fsck", "--strict", cwd=b); assert not list((b / "objects/pack").glob("*.keep"))
 def mirror(src):
     def go():
         n = "m" + str(MIRRORS.index(src)); git("clone", "-q", "--mirror", "--no-local", src, n + ".src"); s = TMP / (n + ".src"); run(GITD, "init", n)
@@ -107,7 +112,7 @@ def mirror(src):
 server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
 try:
     time.sleep(0.5)
-    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose): check(f.__name__, f)
+    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push): check(f.__name__, f)
     for m in MIRRORS: check("mirror " + os.path.basename(m), mirror(m))
     assert server.poll() is None, "server died"; print("     peak memory", [l for l in open(f"/proc/{server.pid}/status") if "VmHWM" in l][0].split()[1:])
     server.send_signal(signal.SIGTERM); assert server.wait(10) == 0; passed += 1

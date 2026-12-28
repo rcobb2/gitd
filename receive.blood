@@ -118,9 +118,11 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
     if push.updates.is_empty() { return [] }
     let verdicts = check(repo, push.updates)?
     let unpack = "ok"
+    let keep: Option<str> = .None
+    defer { if keep is .Some(path) { let _ = try std.sys.Fs.remove(path) } }
     if needs_pack(push.updates) {
         // The pack is always read, so a refused push gets its report instead of a broken connection.
-        try { take_pack(repo, mut r)? } catch {
+        try { keep = take_pack(repo, mut r)? } catch {
             gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
                 | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => unpack = msg.clone(),
             std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
@@ -171,8 +173,9 @@ priv fn check(repo: git.Repo, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>
     out
 }
 
-priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader)
-    needs { std.sys.Fs, std.sys.Random, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
+// Returns the `.keep` file that protects the installed pack until the refs name its objects.
+priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
     let dir = gitd.repo.quarantine_dir(repo)
     std.sys.Fs.make_dir_all(dir)?
     let tag = std.bytes.Bytes.new()
@@ -184,8 +187,8 @@ priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader)
     std.sys.Fs.close(move fd)?
     copied?
     let staged = gitd.packin.ingest(repo, spool, true)?
-    if staged.count == 0 { let _ = gitd.packin.discard(move staged); return }
-    gitd.packin.install(repo, move staged)?
+    if staged.count == 0 { let _ = gitd.packin.discard(move staged); return .None }
+    gitd.packin.install_kept(repo, move staged)?
 }
 
 priv fn copy_rest(mut r: gitd.pkt.Reader, fd: std.os.Fd) needs { std.sys.Fs, gitd.In } fails { std.sys.IoError } {
