@@ -143,13 +143,65 @@ priv fn without_entry(data: [u8], name: str) -> Option<std.bytes.Bytes> {
 
 // ---- locks ------------------------------------------------------------------------------------
 
-/// Creates `lock` exclusively, waiting up to `LOCK_WAIT_MS` for a holder to finish. The caller
-/// owns the file from here until it renames or removes it.
-priv fn acquire(lock: str, make_parents: bool) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+// A hard link identifies a gitd lock inode even after its contents have been rewritten.
+// Stock Git's locks never have this witness. A kernel lease serializes gitd writers, so
+// inspecting the three bounded slots here cannot race another gitd writer.
+priv fn marker(repo: git.Repo, slot: str) -> str { "${repo.common_dir}/gitd/ref-lock-$slot" }
+
+priv fn ref_lease(repo: git.Repo) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${repo.common_dir}/gitd")?
+    let path = "${repo.common_dir}/gitd/ref-writer"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(fd, .Exclusive)?
+    fd
+}
+
+priv fn id_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
+        _ => ?,
+    }
+    if st.kind is .File { st.file_id() } else { .None }
+}
+
+priv fn recover_slot(repo: git.Repo, slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owned = marker(repo, slot)
+    let .Some(id) = id_at(owned)? else { return }
+    let record = std.sys.Fs.read_regular_bounded_nofollow("$owned.path", MAX_LOOSE_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { std.sys.Fs.remove(owned)?; return },
+        _ => ?,
+    }
+    let rel = record.to_str() ?? ""
+    if rel == "packed-refs.lock" || (rel.ends_with(".lock") && valid_ref_name(rel[0..rel.len() - 5])) {
+        let lock = ref_path(repo, rel)
+        if id_at(lock)? == .Some(id) { std.sys.Fs.remove(lock)? }
+    }
+    std.sys.Fs.remove(owned)?
+}
+
+/// Called before keeper capture; an unrelated stock Git lock is left for its owner.
+pub fn recover_locks(repo: git.Repo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = ref_lease(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    for slot in ["normal", "kept", "packed"] { recover_slot(repo, slot)? }
+}
+
+/// The caller holds the gitd writer lease. Link rather than rename so an existing stock
+/// Git lock cannot be replaced, and the ownership witness exists before the lock does.
+priv fn acquire(repo: git.Repo, slot: str, relative: str, make_parents: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    recover_slot(repo, slot)?
+    let owned = marker(repo, slot)
+    std.sys.Fs.write_durable("$owned.path", relative, .Stable)?
+    std.sys.Fs.close(std.sys.Fs.open(owned, .CreateNew)?)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(owned)))?
+    let lock = ref_path(repo, relative)
     let waited: i64 = 0
     let delay: i64 = 1
     loop {
-        if try_create(lock, make_parents)? { break }
+        if try_create(owned, lock, make_parents)? { break }
         if waited >= LOCK_WAIT_MS { fail gitd.Error.Conflict { msg: "ref is locked by another writer" } }
         std.time.sleep(std.time.millis(delay))
         waited += delay
@@ -158,10 +210,10 @@ priv fn acquire(lock: str, make_parents: bool) needs { std.sys.Fs, std.sys.Clock
 }
 
 /// `false` means try again: the lock is held, or a concurrent cleanup removed the directory.
-priv fn try_create(lock: str, make_parents: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn try_create(owned: str, lock: str, make_parents: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     try {
         if make_parents { std.sys.Fs.make_dir_all(parent_of(lock))? }
-        std.sys.Fs.close(std.sys.Fs.open(lock, .CreateNew)?)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(owned), std.path.OsPath.from_str(lock))?
         true
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => false,
@@ -267,7 +319,8 @@ priv fn record_kept(repo: git.Repo, oid: git.Oid, now: i64) needs { std.sys.Fs, 
     let name = "$KEPT_PREFIX${std.num.max(now, 0)}/$oid"
     let path = ref_path(repo, name)
     let lock = "$path.lock"
-    acquire(lock, true)?
+    acquire(repo, "kept", "$name.lock", true)?
+    defer { let _ = release(marker(repo, "kept")) }
     let done: Result<(), std.sys.IoError> = try { publish(lock, path, "$oid\n")? }
     if done is .Err(e) {
         let _ = release(lock)
@@ -281,7 +334,8 @@ priv fn record_kept(repo: git.Repo, oid: git.Oid, now: i64) needs { std.sys.Fs, 
 /// back into `packed-refs`.
 priv fn delete_ref(repo: git.Repo, name: str) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
     let lock = "${repo.common_dir}/packed-refs.lock"
-    acquire(lock, false)?
+    acquire(repo, "packed", "packed-refs.lock", false)?
+    defer { let _ = release(marker(repo, "packed")) }
     let done: Result<(), std.sys.IoError> = try { delete_both(repo, name)? }
     let _ = release(lock)
     if done is .Err(e) { fail e.clone() }
@@ -338,8 +392,10 @@ priv fn update_one(repo: git.Repo, u: Update, keep_old: bool, now: i64) needs { 
         fail gitd.Error.Refused { msg: "${u.name}: not a SHA-1 object id" }
     }
     let lock = "${ref_path(repo, u.name)}.lock"
+    let lease = ref_lease(repo) catch { e => fail io_failure(u.name, e) }
+    defer std.sys.Fs.close_quiet(move lease)
     try {
-        acquire(lock, true)?
+        acquire(repo, "normal", "${u.name}.lock", true)?
     } catch {
         std.sys.IoError { kind, path } => {
             prune_dirs(repo, u.name)
@@ -347,6 +403,7 @@ priv fn update_one(repo: git.Repo, u: Update, keep_old: bool, now: i64) needs { 
         },
         e => fail e,
     }
+    defer { let _ = release(marker(repo, "normal")) }
     let done: Result<bool, gitd.Error> = try {
         try {
             change_locked(repo, u, keep_old, now)?
@@ -503,7 +560,10 @@ pub fn list(repo: git.Repo, include_internal: bool) -> Vec<git.refs.Ref>
     let reopened = false
     let out: Vec<git.refs.Ref> = []
     for r in all {
-        if !include_internal && r.name.starts_with(INTERNAL_PREFIX) { continue }
+        if !include_internal {
+            let name = std.text.ascii_lower_str(r.name)
+            if name == "refs/gitd" || name.starts_with(INTERNAL_PREFIX) { continue }
+        }
         let .Some(oid) = resolve(all, r.target) else { continue }
         let seen = inspect(mut store, oid)?
         // A concurrent `git gc` moves objects between packs; look once more before giving up.
