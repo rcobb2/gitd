@@ -122,7 +122,11 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
     defer { if keep is .Some(path) { let _ = try std.sys.Fs.remove(path) } }
     if needs_pack(push.updates) {
         // The pack is always read, so a refused push gets its report instead of a broken connection.
-        try { keep = take_pack(repo, mut r)? } catch {
+        // It is only stored if some ref may use it: a caller who may update nothing adds nothing.
+        try {
+            if accepted(push.updates, verdicts).is_empty() { discard_rest(mut r)? }
+            else { keep = take_pack(repo, mut r)? }
+        } catch {
             gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
                 | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => unpack = msg.clone(),
             std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
@@ -189,6 +193,11 @@ priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> Option<str>
     let staged = gitd.packin.ingest(repo, spool, true)?
     if staged.count == 0 { let _ = gitd.packin.discard(move staged); return .None }
     gitd.packin.install_kept(repo, move staged)?
+}
+
+priv fn discard_rest(mut r: gitd.pkt.Reader) needs { gitd.In } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
+    while gitd.pkt.Reader.read_rest(mut r, mut buf, COPY_BYTES)? != 0 { buf.clear() }
 }
 
 priv fn copy_rest(mut r: gitd.pkt.Reader, fd: std.os.Fd) needs { std.sys.Fs, gitd.In } fails { std.sys.IoError } {

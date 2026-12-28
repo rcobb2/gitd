@@ -1,0 +1,123 @@
+namespace gitd.receive
+
+priv layer DenyAll: Policy {
+    fn may_update(name: str, is_delete: bool) -> bool { false }
+}
+
+priv layer AllowAll: Policy {
+    fn may_update(name: str, is_delete: bool) -> bool { true }
+}
+
+priv fn zeros() -> str { "0000000000000000000000000000000000000000" }
+
+// The blob "a", so a pushed pack can carry it and a command can name it.
+priv fn blob_hex() -> str { "2e65efe2a145dda7ee51d1741299f848e5bf752e" }
+
+priv fn rejected(line: str) -> bool {
+    try { let _ = parse_command(line)?; false } catch { gitd.Error.Protocol { .. } => true, _ => false }
+}
+
+test "a push command needs two object ids and a name, each in its place" {
+    let ids = "${zeros()} ${blob_hex()}"
+    assert rejected("")
+    assert rejected("x")
+    assert rejected(ids.clone())
+    // 82 bytes: both ids and the second space, but no name.
+    assert rejected("${ids} ")
+    let shortest = parse_command("${ids} r")?
+    assert shortest.name == "r" && shortest.old.is_zero() && !shortest.new.is_zero()
+    assert rejected("${zeros()}0${blob_hex()} refs/heads/x")
+    assert rejected("${zeros()} ${blob_hex()}0refs/heads/x")
+    assert rejected("${zeros()} zz65efe2a145dda7ee51d1741299f848e5bf752e refs/heads/x")
+}
+
+priv fn command_stream(count: u64) -> std.bytes.Bytes fails { gitd.Error } {
+    let body = std.bytes.Bytes.new()
+    for i in 0..count {
+        gitd.pkt.put_str(mut body, "${zeros()} ${blob_hex()} refs/heads/b${i}\n")?
+    }
+    gitd.pkt.flush(mut body)
+    body
+}
+
+priv fn commands_in(move body: std.bytes.Bytes) -> Option<u64> fails { std.sys.IoError } {
+    try {
+        provide { gitd.In.Memory(move body) } {
+            let r = gitd.pkt.Reader.new()
+            .Some(read_commands(mut r)?.updates.len())
+        }
+    } catch {
+        gitd.Error.Refused { .. } => .None,
+        gitd.Error.Protocol { .. } => .None,
+        _ => .None,
+    }
+}
+
+test "a push may name MAX_COMMANDS refs and not one more" {
+    assert commands_in(command_stream(0)?)? == .Some(0)
+    assert commands_in(command_stream(1)?)? == .Some(1)
+    assert commands_in(command_stream(MAX_COMMANDS)?)? == .Some(MAX_COMMANDS)
+    assert commands_in(command_stream(MAX_COMMANDS + 1)?)? == .None
+}
+
+priv fn blob_push() -> std.bytes.Bytes fails { gitd.Error } {
+    let body = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    line.push_str("${zeros()} ${blob_hex()} refs/tags/one")
+    line.push_byte(0)
+    line.push_str("report-status")
+    gitd.pkt.put(mut body, line.view_of())?
+    gitd.pkt.flush(mut body)
+    let pack: Vec<u8> = []
+    let header = gitd.packout.pack_header(2, 1)
+    pack.push_bytes(header)
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let _ = gitd.packout.encode_entry(mut pack, git.ObjectKind.Blob, b"a", mut scratch)
+    let digest = std.crypto.sha1(pack.view_of())
+    body.push_bytes(pack.view_of())
+    body.push_bytes(digest)
+    body
+}
+
+priv fn has(text: [u8], part: [u8]) -> bool {
+    for i in 0..text.len {
+        if text.len - i >= part.len && std.bytes.eq(text[i..i + part.len], part) { return true }
+    }
+    false
+}
+
+priv fn pack_files(repo: git.Repo) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.list(repo.packs_dir())?.len() } catch { std.sys.IoError { .. } => 0 }
+}
+
+// The refs a push changed, and what the client was told.
+priv fn pushed(repo: git.Repo, move body: std.bytes.Bytes, allow: bool) -> (Vec<str>, std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let sink: std.sync.Mutex<std.bytes.Bytes> = std.sync.Mutex.new(std.bytes.Bytes.new())
+    let changed: Option<Vec<str>> = try {
+        provide { gitd.In.Memory(move body), gitd.Out.Memory(sink) } {
+            if allow { provide { AllowAll } { .Some(serve(repo, 0)?) } }
+            else { provide { DenyAll } { .Some(serve(repo, 0)?) } }
+        }
+    } catch { _ => .None }
+    let report = std.sync.Mutex.into_inner(move sink)
+    let .Some(refs) = changed else { fail std.sys.io(.Invalid, "push failed") }
+    (refs, report)
+}
+
+test "a push whose every ref is refused stores nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        gitd.repo.init(tmp.path(), "r")?
+        let repo = gitd.repo.open(tmp.path(), "r")?
+        let (refused, report) = pushed(repo, blob_push()?, false)?
+        assert refused.is_empty()
+        assert pack_files(repo) == 0
+        assert has(report.view_of(), b"ng refs/tags/one not allowed")
+
+        let (accepted_refs, _) = pushed(repo, blob_push()?, true)?
+        assert accepted_refs.len() == 1
+        assert pack_files(repo) == 2
+    }
+}
