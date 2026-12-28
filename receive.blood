@@ -156,8 +156,15 @@ pub fn serve(repo: git.Repo, now: i64, keeper_lane: Option<str> = .None) -> Vec<
         // and never let it run ahead of an unfinished sync journal.
         let lane = std.sys.Fs.lock_path(path)?
         defer std.sys.Fs.Lock.release(move lane)
-        gitd.sync.check_push_journal(repo)?
-        apply_updates(repo, push.updates, now, mut verdicts)?
+        if gitd.sync.journal_pending(repo)? {
+            // A per-ref report, so the reason reaches a client that asked for side bands.
+            let why = "keeper is recovering this repository; retry the push"
+            if !push.report { fail gitd.Error.Refused { msg: why.clone() } }
+            for i in 0..verdicts.len() {
+                if verdicts[i].is_none() { verdicts.set(i, .Some(why.clone())) catch { _ => fail gitd.Error.Refused { msg: why.clone() } } }
+            }
+            []
+        } else { apply_updates(repo, push.updates, now, mut verdicts)? }
     } else { apply_updates(repo, push.updates, now, mut verdicts)? }
     if push.report { send_report(push, unpack, verdicts)? }
     changed

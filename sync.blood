@@ -72,10 +72,8 @@ pub fn repo_lane(root: str, name: str) -> str {
     "$root/sync-status/$key.repo"
 }
 
-pub fn check_push_journal(repo: git.Repo) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
-    if std.sys.Fs.exists("${sync_dir(repo)}/sync-journal")? {
-        fail refusal("keeper is recovering this repository; retry the push")
-    }
+pub fn journal_pending(repo: git.Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("${sync_dir(repo)}/sync-journal")?
 }
 
 pub fn discover(cfg: gitd.config.Config) -> Vec<gitd.config.Peer> needs { std.sys.Process } {

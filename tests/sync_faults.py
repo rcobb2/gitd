@@ -633,6 +633,24 @@ def push_waits_for_recovery():
     converged("", ref)
 
 
+def push_refused_while_recovery_fails():
+    a, _, base = pair("stuck-journal")
+    lock = a.bare() / "refs/gitd/state.lock"
+    journal = a.bare() / "gitd/sync-journal"
+    lock.write_text("")
+    a.push(commit(base), "refs/heads/one")
+    a.now()
+    wait(lambda: journal.exists())
+    args = ["git", "push", "-q", a.url(), f"{commit(base)}:refs/heads/two"]
+    refused = subprocess.run(args, cwd=src, env=env, capture_output=True, timeout=30)
+    assert refused.returncode != 0 and not a.ref("refs/heads/two")
+    assert b"recovering this repository" in refused.stderr, refused.stderr
+    lock.unlink()
+    a.now()
+    wait(lambda: not journal.exists(), 45)
+    a.push(commit(base), "refs/heads/two")
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
              broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
              one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name,
@@ -640,7 +658,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
-             contact_repairs_collision, contact_repairs_higher_counter, duplicate_keeper_name, push_waits_for_recovery]
+             contact_repairs_collision, contact_repairs_higher_counter, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails]
 
 ran = 0
 for test in SECTIONS:
