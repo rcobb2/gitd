@@ -35,10 +35,17 @@ pub fn exit_code(status: std.sys.Exit) -> u64 {
 /// This process's environment as `KEY=VALUE`, without git's repository overrides and with
 /// each entry of `extra` replacing any inherited value.
 pub fn environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = Vec.new()
+    let inherited: Vec<str> = []
     for raw in move std.os.environ_bytes() {
-        let entry = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw))
-        if !scrubbed(entry) && !overridden(entry, extra) { out.push(move entry) }
+        inherited.push(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw)))
+    }
+    overlay(inherited, extra)
+}
+
+pub fn overlay(inherited: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in inherited {
+        if !scrubbed(entry) && !overridden(entry, extra) { out.push(entry.clone()) }
     }
     for e in extra { out.push(e.clone()) }
     out
