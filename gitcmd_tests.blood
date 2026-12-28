@@ -1,0 +1,41 @@
+namespace gitd.gitcmd
+
+test "environment scrubs repository overrides and applies extras once" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("GIT_DIR", "/elsewhere")
+        std.sys.Env.TestControl.set("GIT_INDEX_FILE", "/elsewhere/index")
+        std.sys.Env.TestControl.set("GIT_CONFIG_KEY_0", "core.hooksPath")
+        std.sys.Env.TestControl.set("GIT_SSH_COMMAND", "ssh -x")
+        std.sys.Env.TestControl.set("LC_ALL", "de_DE.UTF-8")
+        let env = environment(["LC_ALL=C", "GIT_INDEX_FILE=/mine"])
+        assert env.contains("GIT_SSH_COMMAND=ssh -x")
+        assert env.contains("LC_ALL=C")
+        assert !env.contains("LC_ALL=de_DE.UTF-8")
+        assert env.contains("GIT_INDEX_FILE=/mine")
+        assert !env.contains("GIT_INDEX_FILE=/elsewhere/index")
+        assert !env.contains("GIT_DIR=/elsewhere")
+        assert !env.contains("GIT_CONFIG_KEY_0=core.hooksPath")
+    }
+}
+
+test "failures carry the subcommand and git's stderr" {
+    provide { std.sys.Host } {
+        let done = exec("/", ["rev-parse", "--verify", "--end-of-options", "no-such"], [], LOCAL_TIMEOUT_NS, 0)?
+        assert done.code != 0
+        let message = failure(["-C", "/", "rev-parse"], done).message()
+        assert message.starts_with("git rev-parse failed (exit ")
+        assert message.contains("fatal")
+    }
+}
+
+test "arguments are never interpreted by a shell" {
+    provide { std.sys.Host } {
+        let out = text("/", ["-c", "gitd.probe=$$(id); `id`", "config", "--get", "gitd.probe"])?
+        assert out == "$$(id); `id`"
+    }
+}
+
+test "records splits NUL-terminated output" {
+    assert records("a b\0\0c\n\0") == ["a b", "", "c\n"]
+    assert records("").is_empty()
+}
