@@ -4,6 +4,7 @@ Uses the cluster harness of tests/sync.py, one fresh pair of keepers per section
 """
 import os
 import pathlib
+import select
 import subprocess
 import sys
 
@@ -171,8 +172,72 @@ def stopped_keeper():
     assert refused.returncode == 1 and not json.loads(refused.stdout)["ok"], refused
 
 
+def one_round_per_peer():
+    """A peer whose URL changes while its round runs moves to another slot; rounds must not overlap."""
+    hold, busy, peak, lock = threading.Event(), [0], [0], threading.Lock()
+    hold.set()
+
+    class Tailnet(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            host = urlsplit(self.path).netloc
+            if "/_gitd/repos" in self.path:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"one\ntwo\nthree\n" if host.startswith("yy.") else b"")
+                return
+            if host.startswith("yy."):
+                with lock:
+                    busy[0] += 1
+                    peak[0] = max(peak[0], busy[0])
+                # Count a request only while git is still waiting for it.
+                while hold.is_set() and time.monotonic() < deadline:
+                    if select.select([self.connection], [], [], 0.1)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                        break
+                with lock:
+                    busy[0] -= 1
+            self.send_error(503)
+
+    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tailnet)
+    proxy.daemon_threads = True
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    listing = tmp / "overlap-tailnet.json"
+
+    def tailnet(suffix, names):
+        peers = {n: {"DNSName": f"{n}.{suffix}.", "TailscaleIPs": [f"100.0.1.{i + 1}"], "Tags": ["tag:gitd-keeper"]}
+                 for i, n in enumerate(names)}
+        draft = listing.with_suffix(".new")
+        draft.write_text(json.dumps({"Self": {"DNSName": f"test.{suffix}.", "TailscaleIPs": ["100.0.0.1"]},
+                                     "CurrentTailnet": {"MagicDNSSuffix": suffix}, "Peer": peers}))
+        draft.replace(listing)
+
+    fake_tailscale = tools / "tailscale"
+    fake_tailscale.write_text('#!/bin/sh\nexec cat "$TEST_TAILNET"\n')
+    fake_tailscale.chmod(0o755)
+    keeper = Keeper("overlap")
+    nodes.append(keeper)
+    keeper.configure({})
+    env.update(TEST_TAILNET=str(listing), http_proxy=f"http://127.0.0.1:{proxy.server_port}", no_proxy="127.0.0.1")
+    tailnet("old.ts.net", ["xx", "yy"])
+    deadline = time.monotonic() + 100
+    try:
+        keeper.start()
+        wait(lambda: busy[0] >= 1, 90)
+        # xx leaves and yy is renamed: the new yy takes xx's slot while the old round is mid-fetch.
+        time.sleep(35)
+        tailnet("new.ts.net", ["yy"])
+        wait(lambda: time.monotonic() > deadline or peak[0] > 1, 90)
+        assert peak[0] == 1, f"{peak[0]} rounds for one peer ran at once"
+    finally:
+        hold.clear()
+        del env["TEST_TAILNET"], env["http_proxy"], env["no_proxy"]
+        proxy.shutdown()
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
-            broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper]
+            broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
+            one_round_per_peer]
 
 ran = 0
 for test in SECTIONS:

@@ -744,6 +744,18 @@ priv fn participating(peer: gitd.config.Peer, slots: PeerSlots, slot: u64, stop:
     current == peer
 }
 
+// A renamed or rejoining peer can get another slot while the old slot is still mid-round. Both
+// would write refs/gitd/peers/<name>/ and its secret stage, so one name has one round at a time.
+// `.None` means the other slot still has it.
+priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, std.sys.IoError } {
+    let lane = std.sys.Fs.try_lock_path("$root/sync-status/${peer.name}.round")?
+    let .Some(held) = move lane else { return .None }
+    defer std.sys.Fs.Lock.release(move held)
+    .Some(round(root, node, peer, slots, slot, stop)?)
+}
+
 priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, stop: std.sync.Shared<std.sync.Atomic<u64>>,
     slots: PeerSlots, slot: u64)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } {
@@ -769,9 +781,14 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
             push = p
             woke = w
             if !participating(peer, slots, slot, stop) { return }
-            let result: Option<str> = try round(root, node, peer, slots, slot, stop)
+            let result: Option<Option<str>> = try exclusive_round(root, node, peer, slots, slot, stop)
             if !participating(peer, slots, slot, stop) { return }
-            status.error = result ?? "peer is unavailable"
+            if result is .Some(.None) {
+                next = 0
+                wait_tick()
+                continue
+            }
+            status.error = (result ?? .None) ?? "peer is unavailable"
             if status.error.is_empty() {
                 status.last_ok = unix_now()
                 status.failures = 0
