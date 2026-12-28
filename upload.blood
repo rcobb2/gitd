@@ -214,16 +214,17 @@ priv fn parse_fetch(repo: git.Repo, args: Vec<str>) -> Fetch
 priv fn fetch(repo: git.Repo, args: Vec<str>)
     needs { std.sys.Fs, std.sys.Random, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
     let f = parse_fetch(repo, args)?
-    let store = git.object.Store.open(repo)?
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
     if f.want.wants.is_empty() { fail gitd.Error.Protocol { msg: "fetch without wants" } }
     for id in f.want.wants {
-        if !store.exists(id) { fail gitd.Error.NotFound { msg: "not our ref ${id.to_hex()}" } }
+        if store.locate(id)?.is_none() { fail gitd.Error.NotFound { msg: "not our ref ${id.to_hex()}" } }
     }
     let out = std.bytes.Bytes.new()
     if !f.done {
         // Never claims "ready": the client keeps offering commits until it runs out, then sends
         // `done`. That costs a round trip at most and never sends a larger pack than needed.
-        acknowledge(store, f.want.haves, mut out)?
+        acknowledge(mut store, f.want.haves, mut out)?
         gitd.pkt.flush(mut out)
         gitd.Out.write(out.view_of())?
         return
@@ -238,7 +239,7 @@ priv fn fetch(repo: git.Repo, args: Vec<str>)
     }
     gitd.pkt.put_str(mut out, "packfile\n")?
     gitd.Out.write(out.view_of())?
-    try { provide { Band } { gitd.packout.write(repo, mut store, plan.objects)? } } catch {
+    try { provide { Band } { gitd.packout.write(repo, mut store, plan.objects, .{ ofs_delta: f.ofs_delta })? } } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
         _ => {
             // Too late for `ERR`: say why on the error channel, then cut the reply short.
@@ -253,12 +254,12 @@ priv fn fetch(repo: git.Repo, args: Vec<str>)
     gitd.Out.write(out.view_of())?
 }
 
-priv fn acknowledge(store: git.object.Store, haves: Vec<git.Oid>, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs } fails { gitd.Error } {
+priv fn acknowledge(mut store: gitd.objread.Store, haves: Vec<git.Oid>, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
     gitd.pkt.put_str(mut out, "acknowledgments\n")?
     let any = false
     for id in haves {
-        if store.exists(id) { any = true; gitd.pkt.put_str(mut out, "ACK ${id.to_hex()}\n")? }
+        if store.locate(id)?.is_some() { any = true; gitd.pkt.put_str(mut out, "ACK ${id.to_hex()}\n")? }
     }
     if !any { gitd.pkt.put_str(mut out, "NAK\n")? }
 }
