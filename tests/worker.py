@@ -185,6 +185,14 @@ def subagents():
     assert not r["merged"] and r["conflicts"] == ["shared.txt"], r
     assert (git("rev-parse", "HEAD", cwd=pco), git("rev-parse", "HEAD", cwd=cco)) == before and git("status", "--porcelain", cwd=pco) == ""
     wk(A, "close", child["id"]); wk(A, "close", parent["id"])
+    keeper_of = start(A, "--task", "parent")["worker"]; pco = pathlib.Path(wk(A, "path", keeper_of["id"]).out.strip())
+    child = start(A, "--from", keeper_of["id"])["worker"]; cco = pathlib.Path(wk(A, "path", child["id"]).out.strip())
+    (cco / "d").mkdir(); (cco / "d" / "x.o").write_text("child"); (cco / "y.o").write_text("child"); git("add", "-f", "d/x.o", "y.o", cwd=cco); git("commit", "-qm", "objects", cwd=cco)
+    (pco / "d").write_text("parent"); (pco / "y.o").write_text("parent")
+    r = js(wk(A, "finish", "--into-parent", "--json", cwd=cco, code=1))
+    assert not r["merged"] and sorted(r["conflicts"]) == ["d", "y.o"] and (pco / "y.o").read_text() == "parent" and (pco / "d").read_text() == "parent", r
+    (pco / "d").unlink(); (pco / "y.o").unlink(); wk(A, "finish", "--into-parent", cwd=cco); assert (pco / "y.o").read_text() == "child"
+    wk(A, "close", keeper_of["id"])
     # The way an agent does it, from inside its own command: cwd picks the child over GITD_WORKER.
     probe = TMP / "sub"
     script = ('set -e; child=$(gitd worker start proj --from "$GITD_WORKER" --task sub); (cd "$child"; echo s > sub.txt; git add sub.txt; '

@@ -41,6 +41,37 @@ fn conflicting(store: str, ours: str, theirs: str) -> Vec<str>
     out
 }
 
+/// Files in `co` that git does not track and that taking `tip` over `base` would write over.
+/// git merge does that to ignored files without saying anything.
+fn overwritten(co: str, base: str, tip: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let before = if base.is_empty() { EMPTY_TREE } else { base.clone() }
+    let added: Set<str> = Set.new()
+    let parents: Set<str> = Set.new()
+    for path in added_paths(co, before, tip)? {
+        let _ = added.insert(path.clone())
+        for dir in directories(path) { let _ = parents.insert(dir.clone()) }
+    }
+    let found: Vec<str> = Vec.new()
+    if added.is_empty() { return found }
+    for entry in gitd.gitcmd.records(net(co, ["ls-files", "--others", "-z"])?.view_of()) {
+        let path = if entry.ends_with("/") { entry[0..entry.len() - 1].clone() } else { entry.clone() }
+        let inside = for dir in directories(path) { if added.contains(dir) { break true } } else { false }
+        if inside || added.contains(path) || parents.contains(path) { found.push(path) }
+    }
+    found
+}
+
+// `a` and `a/b` for `a/b/c`.
+fn directories(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { out.push(path[0..i].clone()) }
+    }
+    out
+}
+
 fn merge_in_checkout(co: str, tip: str, message: str) -> Merged
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
@@ -93,6 +124,11 @@ fn merge_branches(ctx: Ctx, child: Record, parent: Record) -> Merged
     }
     let message = "Merge worker ${child.id}: ${one_line(child.task)}"
     if current_branch(into)? == "refs/heads/${parent.branch}" {
+        let lost = overwritten(into, base, tip)?
+        if !lost.is_empty() {
+            let reason = "the merge would overwrite files of the parent that are not committed; move them first"
+            return Merged { done: false, reason: reason.clone(), conflicts: lost }
+        }
         return merge_in_checkout(into, tip, message)?
     }
     // The parent has something else checked out, so its branch can move without its files.
