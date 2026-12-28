@@ -1,0 +1,141 @@
+namespace gitd.serve
+
+// Routes HTTP requests to the protocol code and decides who is asking.
+
+/// Which listener a request came in on. It decides how the caller is identified.
+@derive(Eq, Copy, Show)
+pub enum Door { Local, Tailnet }
+
+pub struct Site {
+    pub root: str
+    pub capability: str
+    pub door: Door
+}
+
+priv enum Endpoint { Advertise { push: bool }, Fetch, Push }
+
+priv struct Route { repo: str, endpoint: Endpoint }
+
+priv fn route(req: gitd.httpd.Request) -> Option<Route> {
+    let path = req.path
+    let (tail, endpoint) = if path.ends_with("/info/refs") {
+        if req.method != "GET" { return .None }
+        match req.query {
+            "service=git-upload-pack" => ("/info/refs", Endpoint.Advertise { push: false }),
+            "service=git-receive-pack" => ("/info/refs", Endpoint.Advertise { push: true }),
+            _ => return .None,
+        }
+    } else if path.ends_with("/git-upload-pack") && req.method == "POST" {
+        ("/git-upload-pack", Endpoint.Fetch)
+    } else if path.ends_with("/git-receive-pack") && req.method == "POST" {
+        ("/git-receive-pack", Endpoint.Push)
+    } else { return .None }
+    if path.len() <= tail.len() + 1 { return .None }
+    let repo = path[1..path.len() - tail.len()].clone()
+    if repo.ends_with(".git") { repo = repo[0..repo.len() - 4].clone() }
+    if !gitd.repo.valid_name(repo) { return .None }
+    .Some(Route { repo, endpoint })
+}
+
+// A repeated identity header is treated as absent, so it can never add rights.
+priv fn only(req: gitd.httpd.Request, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..req.headers.len() {
+        if req.headers[i].name != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(req.headers[i].value.clone())
+    }
+    found
+}
+
+// Guards the local door against DNS rebinding: a web page can make a browser connect to
+// 127.0.0.1, but the browser then sends the page's own host name.
+priv fn local_host(req: gitd.httpd.Request) -> bool {
+    let .Some(host) = only(req, "host") else { return false }
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == name || host.starts_with("${name}:") { return true }
+    }
+    false
+}
+
+priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str): gitd.receive.Policy {
+    fn may_update(name: str, is_delete: bool) -> bool {
+        gitd.tailnet.may_update(caller, repo, name, is_delete, true)
+    }
+}
+
+pub layer App(site: Site): gitd.httpd.Handler
+    needs { gitd.httpd.Transport, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let seen: std.sync.Mutex<gitd.tailnet.Cache> = std.sync.Mutex.new(gitd.tailnet.Cache.new())
+    fn handle(req: gitd.httpd.Request, exchange: gitd.httpd.Exchange) fails { gitd.Error, std.sys.IoError } {
+        provide { gitd.httpd.Input(exchange), gitd.httpd.Output(exchange), gitd.httpd.ResponseControl(exchange) } {
+            let caller = identify(site, seen, req)
+            answer(site, caller, req)?
+        }
+    }
+}
+
+priv fn identify(site: Site, seen: std.sync.Mutex<gitd.tailnet.Cache>, req: gitd.httpd.Request) -> Option<gitd.tailnet.Caller>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if site.door == .Local {
+        return if local_host(req) { .Some(gitd.tailnet.local_caller()) } else { .None }
+    }
+    let from = only(req, "x-forwarded-for")
+    let known = gitd.tailnet.machines(seen, from)
+    .Some(gitd.tailnet.caller_from_headers(from, only(req, "tailscale-app-capabilities"), known, site.capability))
+}
+
+priv fn plain(code: u16, text: str) needs { gitd.Out, gitd.httpd.Response } fails { std.sys.IoError } {
+    gitd.httpd.Response.status(code)?
+    gitd.httpd.Response.header("Content-Type", "text/plain; charset=utf-8")?
+    gitd.Out.write(text)?
+}
+
+// One answer for "no such repo" and "you may not see it", so names cannot be probed.
+priv fn missing() needs { gitd.Out, gitd.httpd.Response } fails { std.sys.IoError } {
+    plain(404, "repository not found\n")?
+}
+
+priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.Request)
+    needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { gitd.Error, std.sys.IoError } {
+    let .Some(who) = caller else { plain(403, "forbidden\n")?; return }
+    let .Some(r) = route(req) else { plain(404, "not found\n")?; return }
+    if !gitd.tailnet.may_read(who, r.repo) { missing()?; return }
+    let opened: Option<git.Repo> = try { .Some(gitd.repo.open(site.root, r.repo)?) } catch { _ => .None }
+    let .Some(repo) = opened else { missing()?; return }
+    gitd.httpd.Response.header("Cache-Control", "no-cache")?
+    let internal = who.access == .Keeper && !who.local
+    match r.endpoint {
+        .Advertise { push } => {
+            let kind = if push { "receive" } else { "upload" }
+            gitd.httpd.Response.header("Content-Type", "application/x-git-${kind}-pack-advertisement")?
+            if push { gitd.receive.advertise_or_error(repo, internal)? }
+            else if v2(req) { gitd.upload.advertise()? }
+            else { gitd.upload.refuse_old_protocol()? }
+        }
+        .Fetch => {
+            // Requiring Git's own type means a web page cannot send this without a CORS preflight.
+            if !has_type(req, "upload") { plain(415, "wrong content type\n")?; return }
+            gitd.httpd.Response.header("Content-Type", "application/x-git-upload-pack-result")?
+            gitd.upload.respond(repo, internal)?
+        }
+        .Push => {
+            if !has_type(req, "receive") { plain(415, "wrong content type\n")?; return }
+            gitd.httpd.Response.header("Content-Type", "application/x-git-receive-pack-result")?
+            provide { CallerPolicy(who.clone(), r.repo.clone()) } { gitd.receive.respond(repo, unix_now())? }
+        }
+    }
+}
+
+priv fn v2(req: gitd.httpd.Request) -> bool {
+    let asked = only(req, "git-protocol") ?? ""
+    for part in asked.split(":") { if part == "version=2" { return true } }
+    false
+}
+
+priv fn has_type(req: gitd.httpd.Request, kind: str) -> bool {
+    (only(req, "content-type") ?? "") == "application/x-git-${kind}-pack-request"
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
