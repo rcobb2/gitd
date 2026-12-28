@@ -177,6 +177,8 @@ pub fn finish_into_parent(ctx: Ctx, worker: str, opts: CloseOpts) -> MergeResult
         ignored: Vec.new(),
     }
     if !merged.done { return result }
+    // The child's commits are the parent's now, and so is the need to look for its values.
+    hold_secrets(ctx, parent.id, held_secrets(ctx, child.id)?)?
     let closed = close(ctx, worker, opts)?
     result.closed = closed.removed
     result.reason = closed.reason.clone()

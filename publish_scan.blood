@@ -45,6 +45,50 @@ priv fn marked(text: str) -> bool {
     (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY")) || text.contains("AGE-SECRET-KEY-1")
 }
 
+priv fn upper_or_digit(c: u8) -> bool { (c >= 'A' && c <= 'Z') || digit(c) }
+
+priv fn run_of(text: str, ok: |u8| -> bool) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && ok(text.byte(n)) { n += 1 }
+    n
+}
+
+// `-----BEGIN <words> PRIVATE KEY-----`: capitals and spaces only between, so that source code
+// naming the pattern does not count.
+priv fn key_header(rest: str) -> bool {
+    let n = run_of(rest, { c => upper_or_digit(c) || c == ' ' })
+    let words = rest[0..n]
+    (words.ends_with("PRIVATE KEY") || words.ends_with("PRIVATE KEY BLOCK")) && rest[n..rest.len()].starts_with("-----")
+}
+
+/// Whether one line of a file writes out a private key or an access token.
+pub fn credential_line(line: str) -> bool {
+    if line.trim().starts_with("PuTTY-User-Key-File-") { return true }
+    let keys = line.split("-----BEGIN ")
+    for i in 1..keys.len() {
+        if key_header(keys[i]) { return true }
+    }
+    let ages = line.split("AGE-SECRET-KEY-1")
+    for i in 1..ages.len() {
+        if run_of(ages[i], upper_or_digit) >= 40 { return true }
+    }
+    token_line(line)
+}
+
+/// Whether one line of a file writes out an access token.
+pub fn token_line(line: str) -> bool {
+    for prefix in TOKEN_PREFIXES {
+        let parts = line.split(prefix)
+        for i in 1..parts.len() {
+            let before = parts[i - 1]
+            if !before.is_empty() && alnum(before.byte(before.len() - 1)) { continue }
+            let long = if prefix == "AKIA" { run_of(parts[i], upper_or_digit) } else { run_of(parts[i], host_byte) }
+            if long >= 16 { return true }
+        }
+    }
+    false
+}
+
 // A commit or tag message with a private key, or a known token prefix followed by a token's
 // worth of characters.
 priv fn leaks(message: str) -> bool {

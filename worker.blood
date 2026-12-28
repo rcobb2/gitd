@@ -73,6 +73,8 @@ pub struct Record {
     state: str,
     /// What the last uploaded snapshot held, to tell whether anything changed since.
     last_state: str,
+    /// Names of the secrets a command in this worker was given.
+    secrets: Vec<str> = [],
 }
 
 @derive(std.Json)

@@ -183,6 +183,7 @@ fn key_paths(co: str, tree: str) -> Vec<str>
     found
 }
 
+// New files that hold credentials by name, and keys or tokens written into any changed file.
 fn refuse_secrets(co: str, snap: Snapshot)
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
@@ -190,16 +191,30 @@ fn refuse_secrets(co: str, snap: Snapshot)
     let bad: Vec<str> = Vec.new()
     for tree in [snap.index_tree.clone(), snap.work_tree.clone()] {
         let added = added_paths(co, before, tree)?
-        if added.is_empty() { continue }
-        let keys = key_paths(co, tree)?
+        let keys = if added.is_empty() { Vec.new() } else { key_paths(co, tree)? }
         for p in added {
             if (secret_name(p) || keys.contains(p)) && !bad.contains(p) { bad.push(p.clone()) }
+        }
+        for e in tree_entries(co, before, tree)? {
+            if !bad.contains(e.path) && adds_credential(co, e)? { bad.push(e.path.clone()) }
         }
     }
     if !bad.is_empty() {
         let names = std.text.join(bad, ", ")
         fail refused("these files look like secrets and were not uploaded: $names (ignore them, or allow secrets explicitly)")
     }
+}
+
+// Everything that would leave this machine is looked through before any of it does.
+fn refuse_upload(ctx: Ctx, rec: Record, snap: Snapshot, note: str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, rec)
+    refuse_secrets(co, snap)?
+    let tips: Vec<str> = [snap.head.clone(), rev(store_of(ctx, rec.repo), "refs/heads/${rec.branch}")?]
+    for l in snap.left { tips.push(l.oid.clone()) }
+    let before = if snap.head.is_empty() { EMPTY_TREE } else { snap.head.clone() }
+    refuse_values(co, rec, watched(ctx, rec)?, [snap.index_tree.clone(), snap.work_tree.clone()], before, tips, note)?
 }
 
 fn commit(co: str, tree: str, parents: Vec<str>, message: str) -> str
@@ -343,9 +358,9 @@ fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload
     fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
-    if !how.allow_secrets { refuse_secrets(co, snap)? }
     // A save without a note keeps the handoff note already left.
     let kept_note = if note.is_empty() { rec.note.clone() } else { note.clone() }
+    if !how.allow_secrets { refuse_upload(ctx, rec, snap, kept_note)? }
     let oid = snapshot_commit(co, rec, snap, kept_note)?
     let store = store_of(ctx, rec.repo)
     let _ = git(store, ["update-ref", "refs/gitd/saved/${rec.id}", oid.clone()])?

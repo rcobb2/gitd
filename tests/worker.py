@@ -394,7 +394,30 @@ def detached():
     git("checkout", "-q", "--detach", cwd=co); git("checkout", "-q", "-", cwd=co)
     r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and not any("detached" in n for n in r["notes"]), r
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached]
+def secret_in_files():
+    if not shutil.which("age"): raise Skip
+    value = "s3cr3t-" + os.urandom(12).hex()
+    run(GITD, "--root", A, "secret", "init"); run(GITD, "--root", A, "secret", "set", "LEAK", "--repo", "proj", inp=value.encode())
+    def everywhere(): return git("log", "--all", "-m", "-p", "--format=%B", cwd=REPO)
+    key = "-----BEGIN OPENSSH PRIVATE" + " KEY-----"
+    for name, script in (("new.txt", 'printf %s "$LEAK" > new.txt'), ("shared.txt", 'echo "t=$LEAK" >> shared.txt'),
+                         ("gone.txt", 'echo "$LEAK" > gone.txt; git add gone.txt; git commit -qm add; git rm -q gone.txt; git commit -qm rm'),
+                         ("b64", 'printf %s "$LEAK" | base64 > b64'), ("commit message", 'git commit -q --allow-empty -m "used $LEAK"'),
+                         ("shared.txt", f'echo "{key}" >> shared.txt'), ("notes.md", "printf 'a\\nb\\nc\\nghp_%s\\n' 0123456789abcdef0123 > notes.md")):
+        secret = () if "PRIVATE" in script or "ghp_" in script else ("--secret", "LEAK")
+        r = wk(A, "start", "proj", "--json", *secret, "--", "sh", "-c", script, code=None)
+        kept = js(r)["close"]; wid = kept["worker"]
+        assert not kept["removed"] and name in kept["reason"] and value not in r.out + r.err, (name, kept)
+        co = pathlib.Path(wk(A, "path", wid).out.strip())
+        r = wk(A, "save", wid, code=1); assert name in r.err and value not in r.out + r.err, r.err
+        assert value not in everywhere() and "PRIVATE KEY" not in everywhere(), name
+        git("reset", "-q", "--hard", git("rev-list", "--max-count=1", "--author=t", "origin/main", cwd=co), cwd=co); git("clean", "-qfd", cwd=co)
+        wk(A, "close", wid)
+    w = start(A, "--task", "fixtures")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "shared.txt").write_text(key + "\n"); git("commit", "-qam", "a fixture", cwd=co)
+    (co / "shared.txt").write_text(key + "\nmore\n"); wk(A, "close", w["id"])
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files]
 passed, failed, skipped = 0, [], []
 try:
     setup()

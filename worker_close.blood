@@ -180,6 +180,12 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     if !std.sys.Fs.exists(co)? {
         let pending = upload_pending(ctx, rec)?
         if !pending.is_empty() { return kept(rec, pending) }
+        // The branch may hold commits that were never looked through.
+        let store = store_of(ctx, rec.repo)
+        if !opts.allow_secrets {
+            let tip = rev(store, "refs/heads/${rec.branch}")?
+            refuse_values(store, rec, watched(ctx, rec)?, [], EMPTY_TREE, [tip], rec.note)?
+        }
         let error = push_branch(ctx, rec)?
         if !error.is_empty() { return kept(rec, error) }
         remove_worker(ctx, rec)?
