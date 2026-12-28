@@ -1,0 +1,117 @@
+namespace gitd.sync
+
+priv const CLOCK_JUMP: i64 = 2_000_000_000
+
+priv struct RepoWriter {
+    node: gitd.syncstate.Node
+    generation: gitd.syncstate.Node
+    highest: u64
+    retired: Vec<(gitd.syncstate.Node, u64)>
+}
+
+priv struct WriterMemory {
+    generation: gitd.syncstate.Node
+    offset: i64
+    repos: std.BTreeMap<str, RepoWriter>
+}
+
+pub shareable service Writers {
+    fn current(repo: str, state: gitd.syncstate.State, offset: i64) -> (gitd.syncstate.Node, bool) fails { gitd.Error }
+    fn retired(repo: str) -> Vec<(gitd.syncstate.Node, u64)>
+    fn replace(repo: str, node: gitd.syncstate.Node, affected: Vec<gitd.syncstate.Node>)
+    fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State)
+}
+
+pub fn clock_offset() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
+}
+
+priv fn clock_jumped(previous: i64, now: i64) -> bool {
+    now - previous > CLOCK_JUMP || previous - now > CLOCK_JUMP
+}
+
+priv fn writer_memory(node: gitd.syncstate.Node, offset: i64) -> std.sync.Mutex<WriterMemory> {
+    std.sync.Mutex.new(WriterMemory { generation: node.clone(), offset, repos: std.BTreeMap.new() })
+}
+
+pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers needs { std.sys.Random } {
+    let memory: std.sync.Mutex<WriterMemory> = writer_memory(initial, offset)
+
+    fn current(repo: str, state: gitd.syncstate.State, offset: i64) -> (gitd.syncstate.Node, bool) fails { gitd.Error } {
+        memory.with { mut m =>
+            if clock_jumped(m.offset, offset) {
+                m.generation = fresh_writer(initial.name())?
+                m.offset = offset
+            }
+            let found = m.repos.get_cloned(repo)
+            let entry = if found is .Some(old) { old.clone() }
+                else { RepoWriter { node: m.generation.clone(), generation: m.generation.clone(), highest: 0, retired: [] } }
+            let rewound = state.counter(entry.node) < entry.highest
+            if entry.generation != m.generation {
+                retire(mut entry, m.generation, m.generation)
+            } else if rewound {
+                retire(mut entry, fresh_writer(initial.name())?, m.generation)
+            }
+            entry.highest = state.counter(entry.node)
+            m.repos.insert(repo.clone(), entry.clone())
+            (entry.node.clone(), rewound)
+        }
+    }
+
+    fn retired(repo: str) -> Vec<(gitd.syncstate.Node, u64)> {
+        memory.with { m =>
+            let .Some(entry) = m.repos.get_cloned(repo) else { return [] }
+            entry.retired.clone()
+        }
+    }
+
+    fn replace(repo: str, node: gitd.syncstate.Node, affected: Vec<gitd.syncstate.Node>) {
+        memory.with { mut m =>
+            let .Some(old) = m.repos.get_cloned(repo) else { return }
+            let entry = old.clone()
+            retire(mut entry, node, m.generation)
+            entry.retired = entry.retired.filter { row => !affected.contains(row.0) }
+            m.repos.insert(repo.clone(), move entry)
+        }
+    }
+
+    fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State) {
+        memory.with { mut m =>
+            let .Some(old) = m.repos.get_cloned(repo) else { return }
+            if old.node != node { return }
+            let entry = old.clone()
+            entry.highest = std.num.max(entry.highest, state.counter(node))
+            m.repos.insert(repo.clone(), move entry)
+        }
+    }
+}
+
+priv fn retire(mut entry: RepoWriter, node: gitd.syncstate.Node, generation: gitd.syncstate.Node) {
+    if entry.highest != 0 { entry.retired.push((entry.node.clone(), entry.highest)) }
+    entry.node = node.clone()
+    entry.generation = generation.clone()
+    entry.highest = 0
+}
+
+priv fn fresh_writer(name: str) -> gitd.syncstate.Node needs { std.sys.Random } fails { gitd.Error } {
+    let raw = std.sys.Random.bytes(16) catch { _ => fail refusal("cannot generate keeper incarnation") }
+    let incarnation: [u8; 16] = [0u8; 16]
+    for i in 0..16 { incarnation[i] = raw[i] }
+    gitd.syncstate.Node.new(name, incarnation)?
+}
+
+test "an injected wall-minus-monotonic jump rotates in either direction" {
+    let start: i64 = 1_000_000_000_000
+    let original = gitd.syncstate.Node.new("keeper", [0u8; 16])?
+    let empty = gitd.syncstate.State.new()
+    provide { std.sys.Random.Live, WriterMemoryLayer(original, start) } {
+        assert Writers.current("a", empty, start + 2_000_000_000)?.0 == original
+        assert Writers.current("b", empty, start - 2_000_000_000)?.0 == original
+        let (forward, _) = Writers.current("a", empty, start + 2_000_000_001)?
+        assert forward != original
+        assert Writers.current("b", empty, start + 2_000_000_001)?.0 == forward
+        let (back, _) = Writers.current("b", empty, start)?
+        assert back != forward && back != original
+        assert Writers.current("a", empty, start)?.0 == back
+    }
+}

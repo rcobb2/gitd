@@ -113,7 +113,7 @@ priv fn read_commands(mut r: gitd.pkt.Reader) -> Push needs { gitd.In } fails { 
 }
 
 /// Handles one push. Returns the refs that changed.
-pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
+pub fn serve(repo: git.Repo, now: i64, keeper_lane: Option<str> = .None) -> Vec<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.In, gitd.Out, Policy } fails { gitd.Error, git.Error, std.sys.IoError } {
     let r = gitd.pkt.Reader.new()
     let push = read_commands(mut r)?
@@ -151,15 +151,35 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
             keep = gitd.packin.install_kept(repo, move pack)?
         }
     }
+    let changed = if keeper_lane is .Some(path) {
+        // Pack ingestion can wait on the network. Only lock the ref commit,
+        // and never let it run ahead of an unfinished sync journal.
+        let lane = std.sys.Fs.lock_path(path)?
+        defer std.sys.Fs.Lock.release(move lane)
+        if gitd.sync.journal_pending(repo)? {
+            // A per-ref report, so the reason reaches a client that asked for side bands.
+            let why = "keeper is recovering this repository; retry the push"
+            if !push.report { fail gitd.Error.Refused { msg: why.clone() } }
+            for i in 0..verdicts.len() {
+                if verdicts[i].is_none() { verdicts.set(i, .Some(why.clone())) catch { _ => fail gitd.Error.Refused { msg: why.clone() } } }
+            }
+            []
+        } else { apply_updates(repo, push.updates, now, mut verdicts)? }
+    } else { apply_updates(repo, push.updates, now, mut verdicts)? }
+    if push.report { send_report(push, unpack, verdicts)? }
+    changed
+}
+
+priv fn apply_updates(repo: git.Repo, updates: Vec<gitd.refs.Update>, now: i64, mut verdicts: Vec<Option<str>>)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
     let changed: Vec<str> = []
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
-    for i in 0..push.updates.len() {
+    for i in 0..updates.len() {
         if verdicts[i].is_some() { continue }
-        verdicts[i] = update_one(repo, mut store, push.updates[i], now)?
-        if verdicts[i].is_none() { changed.push(push.updates[i].name.clone()) }
+        verdicts[i] = update_one(repo, mut store, updates[i], now)?
+        if verdicts[i].is_none() { changed.push(updates[i].name.clone()) }
     }
-    if push.report { send_report(push, unpack, verdicts)? }
     changed
 }
 

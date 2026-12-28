@@ -93,11 +93,16 @@ objects are allowed only where stock git may send them). `connected(repo, mut st
 everything reachable from `new_tips` exists. Iterative (no recursion on input depth).
 
 ### sync (pure part) - `syncstate`
-Per-ref version vectors. `struct Entry { oid: Option<git.Oid> (None = deleted), clock: Vec<(str, u64)> (sorted by node) }`,
-`struct State { refs: ref name -> Vec<Entry> (concurrent siblings) }`. `merge(a, b) -> State` is commutative,
-associative, idempotent; dominated entries drop. `record(mut s, node, ref, oid)`; `resolve(siblings, is_ancestor)
--> view` picks the descendant if one sibling contains the others, else reports a conflict with a deterministic order.
-Text encoding with `encode`/`decode` that rejects malformed input.
+An observed-remove map. Each live version is an object ID with a dot `(writer, counter)`. A repository's
+causal context records the highest counter seen for each writer; dots from one writer are contiguous.
+Recording a value removes only the versions the edit replaces and adds the next dot. A delete removes
+the observed versions without adding a dot or a tombstone.
+
+Merge keeps a version present on both sides, or present on one side if the other side's context does
+not cover its dot. The contexts join by pointwise maximum. Covered absence means removal because
+only an explicit edit removes a version from the state. Thus a stale copy cannot revive an observed
+deletion, but a concurrent write has a dot the deletion could not have seen and survives. Merges are
+commutative, associative, and idempotent. No rule depends on age, connectivity, or keeper membership.
 
 ### tailnet, config
 `tailnet` turns a request proxied by `tailscale serve` into a `Caller` and answers `may_read` / `may_update`;
@@ -149,16 +154,48 @@ follows, and `help` prints usage. `main.blood` only dispatches. `--json` prints 
 nothing else there; human text and errors go to stderr when `--json` is set. Exit 0 ok, 1 failed, 2 usage.
 
 ### sync (keepers)
-- `<root>/node` holds this keeper's name and random incarnation. State per repo is `syncstate.encode` text, stored as
-  a blob under `refs/gitd/state`, so one ordinary `git fetch` carries both history and state.
-- One round for a repo, under a lock: (1) capture: any normal ref that differs from the last view was changed locally
-  (by a push or by stock git), so `record` it; (2) fetch each peer's `refs/heads/*`, `refs/tags/*` and
-  `refs/gitd/state` into `refs/gitd/peers/<peer>/*` with the installed git; (3) `merge`, then `resolve`; (4) apply the view
-  with `refs.apply` (compare-and-swap; a lost race just waits for the next round), keeping overwritten tips;
-  (5) write the new state. Never act on an entry whose object is not present locally and complete.
-- `refs/heads/conflict/<node>/...` for known keepers is derived from state and belongs to sync. Deleting one means
-  "accept ours". `conflict/<remote>/...` belongs to publish and is not replicated.
-- Pushes wake a round and notify peers; a periodic round (30 s) catches everything else.
+- Every `serve` start writes a fresh random incarnation to `<root>/node`. A repository adds it to the
+  context on its first new value; idle restarts add nothing. A copied or rolled-back root therefore
+  cannot reuse a previously published dot on a fresh start. While serving, the daemon remembers
+  each repository's durable writer counter and rotates that repository's writer if its disk state
+  goes backwards or disappears. Before capture, a jump of more than two seconds in wall time
+  relative to monotonic time retires the active writers of all repositories. A VM restore that
+  rewinds both memory and disk can still reuse a dot between restoration and clock correction,
+  unless peer evidence has already triggered repair. The v2 wire format indexes a writer table
+  of up to 65,536 entries. Local v1 state is discarded and current refs captured; peer v1 is refused.
+- A peer counter ahead of a writer this process has used, or a conflicting payload at one of our dots,
+  triggers repair. Stopping `serve`, restoring a repository from a backup and starting again is ordinary
+  catch-up instead: later deletions and overwrites on the peers win, and only changes made after the
+  backup and never replicated are lost. A VM rolled back while running and then restarted before it met
+  a peer looks the same, so changes it reused counters for in between can be dropped (kept 30 days).
+  If memory certifies that an incarnation was retired before reusing a counter, delayed counters
+  within that watermark are ordinary stale-state catch-up. Repair rotates the writer and copies the
+  live values of affected incarnations from both states to fresh dots before retiring the old dots.
+  This can leave an additional conflict or recover a deleted branch whose old dot was ambiguous;
+  it does not silently discard a live payload from either input. Other keepers reject inconsistent
+  states until the owner sends its repair. The authenticated keeper list reports the serving display
+  name; peers claiming our own name are reported as a configuration error instead of triggering repair.
+- Fetch stages peer heads, tags, state and keeper-only object anchors (`refs/gitd/tips/<oid>`). In
+  particular, the anchors carry versions hidden by a fast-forward view. Decode and merge whole states
+  or reject the whole incoming state. Missing objects, name collisions, unusable names and versions
+  beyond what the view can show stay in state. `gitd sync status` reports them as `held`; available
+  held tips also have `refs/gitd/held/<oid>` anchors. A local capture limit leaves that edit pending
+  under `blocked` and the rest of the repository keeps syncing.
+- Under the repository lock, capture edits against the last applied view before merging. Anchor complete
+  tips and save a durable journal before changing refs by compare-and-swap, keeping replaced tips under
+  `refs/gitd/kept/`. Replay records racing edits against the pre-merge state. The durable state blob and
+  `refs/gitd/state` publish each counter together with its version; there is no separate counter write.
+  Pushes share the repository lock during the ref commit and wait for journal replay (a push reaching
+  an unfinished journal receives a retry error). The lock lives outside the bare directory so it
+  also serializes operations across repository replacement. Direct stock Git writes do not take this lock.
+- The view picks a common descendant if there is one, otherwise shows the other tips under
+  `refs/heads/conflict/<keeper>/…` (or the tag equivalent). Display does not create dots or drop
+  versions. A push replaces the displayed version and versions incorporated by it. Deleting a
+  conflict ref accepts the displayed primary by removing the rejected dots; deleting a conflicted
+  branch leaves its other side under that name. Publishing owns its separate `conflict/<remote>/…` refs.
+- Pushes and secret changes wake sync; periodic rounds still run every 30 seconds. A repository error
+  backs off that repository on that peer. Push notifications bypass backoff. `sync status` includes
+  `running`, `held`, and pending local captures (`blocked`).
 
 ### publish (keepers)
 Sends chosen branches/tags to an external remote with the installed git, never forcing, only on an explicit command.

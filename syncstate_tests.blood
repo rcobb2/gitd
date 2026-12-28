@@ -1,514 +1,250 @@
 namespace gitd.syncstate
 
-priv const MAIN: str = "refs/heads/main"
-priv const NEXT: str = "refs/heads/next"
-priv const TAG: str = "refs/tags/release"
-priv const OID_HEX: str = "1000000000000000000000000000000000000000"
-priv const ALPHA: str = "alpha@00000000000000000000000000000000"
-priv const BETA: str = "beta@00000000000000000000000000000000"
-
-priv fn tip(index: u64) -> git.Oid {
-    let raw: [u8; 20] = [0u8; 20]
-    raw[0] = (index + 1).to_u8()
-    git.Oid.from_sha1(raw)
-}
-
-priv fn unrelated(_a: git.Oid, _b: git.Oid) -> bool { false }
-
-test "syncstate force pushes and tombstones suppress delayed snapshots" {
-    let a = Node.new("alpha", [0u8; 16])?
-    let b = Node.new("beta", [0u8; 16])?
-    let c = Node.new("gamma", [0u8; 16])?
-    let state = State.new()
-    record(mut state, a, MAIN, .Some(tip(0)))?
-    let stale = state.clone()
-    record(mut state, b, MAIN, .Some(tip(1)))?
-    assert resolve(merge(stale, state)?.siblings(MAIN), a, unrelated).primary == .Some(tip(1))
-    let just_before_delete = state.clone()
-    record(mut state, a, MAIN, .None)?
-    assert merge(stale, state)? == state
-    assert merge(state, just_before_delete)? == state
-    assert resolve(state.siblings(MAIN), b, unrelated).primary.is_none()
-    let remote_push = stale.clone()
-    record(mut remote_push, c, MAIN, .Some(tip(2)))?
-    let conflicted = merge(state, remote_push)?
-    assert conflicted.siblings(MAIN).len() == 2
-    let view = resolve(conflicted.siblings(MAIN), a, unrelated)
-    assert view.primary == .Some(tip(2))
-    assert view.conflicts.is_empty()
-}
-
-test "syncstate fast-forwards are view only and a merge push converges" {
-    let a = Node.new("alpha", [0u8; 16])?
-    let b = Node.new("beta", [0u8; 16])?
+test "two owners can repair their own reused dots without discarding either payload" {
+    let alpha = Node.new("alpha", [0u8; 16])?
+    let beta = Node.new("beta", [0u8; 16])?
+    let next_alpha = Node.new("alpha", [1u8; 16])?
+    let next_beta = Node.new("beta", [1u8; 16])?
     let left = State.new()
     let right = State.new()
-    record(mut left, a, MAIN, .Some(tip(0)))?
-    record(mut right, b, MAIN, .Some(tip(1)))?
-    let cross = merge(left, right)?
-    let forward = resolve(cross.siblings(MAIN), a) { x, y => x == tip(0) && y == tip(1) }
-    let remote_forward = resolve(cross.siblings(MAIN), b) { x, y => x == tip(0) && y == tip(1) }
-    assert forward == remote_forward
-    assert forward.primary == .Some(tip(1))
-    assert forward.conflicts.is_empty()
-    assert cross.siblings(MAIN).len() == 2
-    assert merge(cross, cross)? == cross
-    assert resolve(cross.siblings(MAIN), a, unrelated).primary == .Some(tip(0))
-    assert resolve(cross.siblings(MAIN), b, unrelated).primary == .Some(tip(1))
-    let done = cross.clone()
-    record(mut done, a, MAIN, .Some(tip(2)))?
-    assert merge(done, cross)? == done
-    let view = resolve(done.siblings(MAIN), b, unrelated)
-    assert view.primary == .Some(tip(2))
-    assert view.conflicts.is_empty()
+    let name = "refs/heads/main"
+    record(mut left, alpha, name, .Some(tip(1)?), [])?
+    record(mut left, beta, name, .Some(tip(2)?), [])?
+    record(mut right, alpha, name, .Some(tip(3)?), [])?
+    record(mut right, beta, name, .Some(tip(4)?), [])?
+    assert rollback_writers(left, right, "alpha", next_alpha, []) == [alpha.clone()]
+    let (first, remaining) = repair(left, right, next_alpha, [alpha])?
+    let refused: Option<State> = try merge(first, remaining)
+    assert refused.is_none()
+    let (second, remaining) = repair(right, first, next_beta, [beta])?
+    let joined = merge(second, remaining)?
+    assert merge(first, joined)? == joined
+    let values = joined.siblings(name).map { e => e.oid }
+    assert values.len() == 4
+    for n in 1..=4 { assert values.contains(tip(n)?) }
 }
 
-test "syncstate deleting one conflict side keeps other siblings and rejects stale deletion" {
-    let a = Node.new("alpha", [0u8; 16])?
-    let b = Node.new("beta", [0u8; 16])?
-    let c = Node.new("gamma", [0u8; 16])?
-    let left = State.new()
-    let right = State.new()
-    let third = State.new()
-    record(mut left, a, MAIN, .Some(tip(0)))?
-    record(mut right, b, MAIN, .Some(tip(1)))?
-    record(mut third, c, MAIN, .Some(tip(2)))?
-    let all = merge(merge(left, right)?, third)?
-    let view = resolve(all.siblings(MAIN), a, unrelated)
-    assert view.primary == .Some(tip(0))
-    assert view.conflicts.len() == 2
-    assert view.conflicts[0].label == "beta"
-    assert view.conflicts[0].entry.author == b
-    let kept = all.clone()
-    accept(mut kept, a, MAIN, tip(0), view.conflicts[0].entry, unrelated)?
-    assert merge(kept, all)? == kept
-    assert kept.siblings(MAIN).len() == 2
-    let result = resolve(kept.siblings(MAIN), a, unrelated)
-    assert result.primary == .Some(tip(0))
-    assert result.conflicts.len() == 1
-    assert result.conflicts[0].entry.oid == .Some(tip(2))
-    let before = kept.clone()
-    let stale = try accept(mut kept, a, MAIN, tip(0), view.conflicts[0].entry, unrelated)
-    assert stale.is_err()
-    assert kept == before
-
-    let opposite_view = resolve(all.siblings(MAIN), b, unrelated)
-    let opposite = all.clone()
-    accept(mut opposite, b, MAIN, tip(1), opposite_view.conflicts[0].entry, unrelated)?
-    let both = merge(kept, opposite)?
-    assert both.siblings(MAIN).len() == 3
-    assert resolve(both.siblings(MAIN), b, unrelated).primary == .Some(tip(1))
+test "a peer that is ahead proves reuse only for writers this process has used" {
+    let past = writer(1)?
+    let live = writer(2)?
+    let name = "refs/heads/main"
+    let mine = State.new()
+    record(mut mine, past, name, .Some(tip(1)?), [])?
+    let peer = mine.clone()
+    record(mut peer, past, "refs/heads/later", .Some(tip(2)?), [])?
+    // An ordinary restore: the peer remembers more of an earlier run.
+    assert rollback_writers(mine, peer, "keeper", live, []) == []
+    assert rollback_writers(mine, peer, "keeper", past, []) == [past.clone()]
+    // Retired by this process: at counter 2 the peer is only catching us up, at 1 it has seen a reuse.
+    assert rollback_writers(mine, peer, "keeper", live, [(past.clone(), 2)]) == []
+    assert rollback_writers(mine, peer, "keeper", live, [(past.clone(), 1)]) == [past.clone()]
+    assert rollback_writers(mine, peer, "other", past, []) == []
 }
 
-test "syncstate a write beside a conflict side keeps it and supersedes the rest" {
-    let a = Node.new("alpha", [0u8; 16])?
-    let b = Node.new("beta", [0u8; 16])?
-    let left = State.new()
-    let right = State.new()
-    record(mut left, a, MAIN, .Some(tip(0)))?
-    record(mut right, b, MAIN, .Some(tip(1)))?
-    let both = merge(left, right)?
-    let other = right.siblings(MAIN)
-    record_beside(mut both, a, MAIN, .Some(tip(2)), other)?
-    assert both.siblings(MAIN).len() == 2
-    assert merge(both, left)? == both
-    assert merge(both, right)? == both
-    assert decode(encode(both))? == both
-    let view = resolve(both.siblings(MAIN), a, unrelated)
-    assert view.primary == .Some(tip(2))
-    assert view.conflicts.len() == 1 && view.conflicts[0].entry.oid == .Some(tip(1))
-    // A writer never keeps its own earlier entry beside the new one.
-    let own = both.siblings(MAIN)
-    record_beside(mut both, a, MAIN, .None, own)?
-    assert both.siblings(MAIN).len() == 2
+priv fn writer(n: u64) -> Node fails { gitd.Error } {
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..8 { nonce[7 - i] = ((n >> (i * 8)) & 255).to_u8() }
+    Node.new("keeper", nonce)?
 }
 
-test "syncstate fresh incarnations label divergent writes after restore" {
-    let old = Node.new("alpha", [0u8; 16])?
-    let fresh = Node.new("alpha", [1u8; 16])?
-    let other = Node.new("other", [0u8; 16])?
-    let original = State.new()
-    record(mut original, old, MAIN, .Some(tip(0)))?
-    let backup = original.clone()
-    record(mut original, old, MAIN, .Some(tip(1)))?
-    let restored = backup.clone()
-    record(mut restored, fresh, MAIN, .Some(tip(2)))?
-    let joined = merge(original, restored)?
-    let restarted = resolve(joined.siblings(MAIN), fresh, unrelated)
-    assert restarted.primary == .Some(tip(2))
-    assert restarted.conflicts[0].label == old.id()
-    let elsewhere = resolve(joined.siblings(MAIN), other, unrelated)
-    assert elsewhere.primary == .Some(tip(1))
-    assert elsewhere.conflicts[0].entry.author.name() == "alpha"
-    assert elsewhere.conflicts[0].label == fresh.id()
-    let reused = backup.clone()
-    record(mut reused, old, MAIN, .Some(tip(3)))?
-    let impossible = try merge(original, reused)
-    assert impossible.is_err()
+priv fn tip(n: u64) -> git.Oid fails { gitd.Error } {
+    let text = "123456789012345678901234567890123456789"
+    std.text.push_hex_u64(mut text, n % 16, 1)
+    git.Oid.parse(text) catch { _ => fail malformed() }
 }
 
-test "syncstate canonical wire format and changed ref names" {
-    let a = Node.new("alpha", [0u8; 16])?
-    let b = Node.new("beta", [0u8; 16])?
-    assert a.id() == ALPHA
-    assert b.id() == BETA
+priv fn dots(s: State, name: str) -> Vec<Dot> { s.siblings(name).map { e => e.dot.clone() } }
+
+test "compact causal context remembers one hundred thousand deletions" {
+    let s = State.new()
+    let node = writer(1)?
     let old = State.new()
-    record(mut old, b, TAG, .None)?
-    let state = old.clone()
-    record(mut state, a, MAIN, .Some(git.Oid.parse(OID_HEX)?))?
-    record(mut state, b, NEXT, .None)?
-    let expected = "${HEADER}${MAIN}\t${ALPHA}\t${OID_HEX}\t${ALPHA}=1\n${NEXT}\t${BETA}\t-\t${BETA}=1\n${TAG}\t${BETA}\t-\t${BETA}=1\n"
-    assert encode(state) == expected
-    assert decode(expected)? == state
-    assert digest(state) == digest(decode(expected)?)
-    assert digest(state) != digest(old)
-    assert changed_refs(old, state) == [MAIN, NEXT]
-    assert changed_refs(state, old) == [MAIN, NEXT]
-    assert changed_refs(state, state).is_empty()
-    assert decode(HEADER)? == State.new()
-}
-
-test "syncstate rejects malformed and noncanonical input" {
-    let a = "${MAIN}\t${ALPHA}\t${OID_HEX}\t${ALPHA}=1\n"
-    let b = "${MAIN}\t${BETA}\t-\t${BETA}=1\n"
-    let bad: Vec<str> = [
-        "", "gitd-syncstate 2\n", "gitd-syncstate 1\r\n", "${HEADER}\n", "$HEADER$a\n", "$HEADER$a$a",
-        "$HEADER$b$a", "${HEADER}${NEXT}\t${BETA}\t-\t${BETA}=1\n$a", "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=1",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=1\r\n", "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=01\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=0\n", "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=+1\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=18446744073709551616\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=1,${ALPHA}=2\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${BETA}=1,${ALPHA}=1\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${BETA}=1\n", "${HEADER}${MAIN}\talpha\t-\t${ALPHA}=1\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t0000000000000000000000000000000000000000\t${ALPHA}=1\n",
-        "${HEADER}${MAIN}\t${ALPHA}\tABC0000000000000000000000000000000000000\t${ALPHA}=1\n",
-        "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=1,\n", "${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=1\textra\n",
-        "${HEADER}${a}${MAIN}\t${BETA}\t-\t${ALPHA}=1,${BETA}=1\n",
-        "${HEADER}refs/heads/x.lock/a\t${ALPHA}\t-\t${ALPHA}=1\n",
-        "${HEADER}refs/heads/conflict/a/main\t${ALPHA}\t-\t${ALPHA}=1\n",
-        "${HEADER}refs/heads//a\t${ALPHA}\t-\t${ALPHA}=1\n",
-        "${HEADER}refs/heads/a/\t${ALPHA}\t-\t${ALPHA}=1\n",
-        "${HEADER}refs/heads/café@{x\t${ALPHA}\t-\t${ALPHA}=1\n",
-    ]
-    for text in bad {
-        let invalid = try decode(text)
-        assert invalid.is_err()
+    for n in 0..100_000 {
+        let name = "refs/heads/test-$n"
+        record(mut s, node, name, .Some(tip(n)?), [])?
+        if n == 0 { old = s.clone() }
+        record(mut s, node, name, .None, dots(s, name))?
     }
-    let invalid_utf8 = try decode([255u8])
-    assert invalid_utf8.is_err()
-    let at_limit = decode("${HEADER}${MAIN}\t${ALPHA}\t-\t${ALPHA}=18446744073709551615\n")?
-    let unchanged = at_limit.clone()
-    let a_node = Node.new("alpha", [0u8; 16])?
-    let overflowed = try record(mut at_limit, a_node, MAIN, .Some(tip(0)))
-    assert overflowed.is_err()
-    assert at_limit == unchanged
+    assert s.names().is_empty()
+    assert s.context.len() == 1 && s.context[0].1 == 100_000
+    assert encode(s).len() < 100
+    assert merge(old, decode(encode(s))?)? == s
 }
 
-test "syncstate tombstone ref cap refuses growth without discarding history" {
-    let text = HEADER.clone()
-    for i in 0..MAX_REFS {
-        let ref_suffix = ""
-        std.text.push_hex_u64(mut ref_suffix, i, 8)
-        text.push("refs/heads/${ref_suffix}\t${ALPHA}\t-\t${ALPHA}=1\n")
+test "ten thousand writing restarts use one entry per incarnation" {
+    let s = State.new()
+    let name = "refs/heads/main"
+    for n in 0..10_000 { record(mut s, writer(n)?, name, .Some(tip(n)?), dots(s, name))? }
+    assert s.context.len() == 10_000 && s.siblings(name).len() == 1
+    assert encode(s).len() < 450_000
+    assert decode(encode(s))? == s
+}
+
+test "a full context waits on new dots without truncating replicated state" {
+    let s = State.new()
+    for n in 0..MAX_CONTEXT { append_context(mut s, writer(n)?, 1)? }
+    let name = "refs/heads/main"
+    let rejected: Option<()> = try record(mut s, writer(MAX_CONTEXT)?, name, .Some(tip(1)?), [])
+    assert rejected.is_none()
+    assert s.context.len() == MAX_CONTEXT && s.names().is_empty()
+    record(mut s, writer(0)?, name, .Some(tip(2)?), [])?
+    record(mut s, writer(MAX_CONTEXT)?, name, .None, dots(s, name))?
+    assert s.context.len() == MAX_CONTEXT && s.names().is_empty()
+    assert decode(encode(s))? == s
+}
+
+test "wire rejects partial context and duplicate dots, but round-trips unprojectable names" {
+    let node = writer(1)?
+    let id = tip(1)?.to_hex()
+    let prefix = "${HEADER}${node.id}\t1\n\n"
+    for bad in [
+        "gitd-syncstate 1\n",
+        "${prefix}refs/heads/main\t0\t2\t$id\n",
+        "${prefix}refs/heads/main\t1\t1\t$id\n",
+        "${prefix}a\t0\t1\t$id\nb\t0\t1\t$id\n",
+        "${prefix}a\t0\t1\t$id",
+    ] {
+        let result: Option<State> = try decode(bad)
+        assert result.is_none()
     }
-    let state = decode(text)?
-    let a = Node.new("alpha", [0u8; 16])?
-    let full = try record(mut state, a, MAIN, .None)
-    assert full.is_err()
-    assert encode(state) == text
-    record(mut state, a, "refs/heads/00000000", .Some(tip(0)))?
-    assert changed_refs(decode(text)?, state) == ["refs/heads/00000000"]
+    let hostile = "${prefix}refs/heads/../bad\t0\t1\t$id\n"
+    assert encode(decode(hostile)?) == hostile
 }
 
-priv fn numbered_writer(i: u64) -> Node fails { gitd.Error } {
-    let suffix = ""
-    std.text.push_hex_u64(mut suffix, i, 4)
-    Node.new("writer-$suffix", [0u8; 16])?
-}
-
-test "syncstate sibling and vector caps reject oversized unions and input" {
-    let text = HEADER.clone()
-    for i in 0..MAX_SIBLINGS {
-        let id = numbered_writer(i)?.id()
-        text.push("${MAIN}\t$id\t-\t$id=1\n")
-    }
-    let full = decode(text)?
-    let extra = State.new()
-    let node = numbered_writer(MAX_SIBLINGS)?
-    record(mut extra, node, MAIN, .None)?
-    let too_many_siblings = try merge(full, extra)
-    assert too_many_siblings.is_err()
-    text.push("${MAIN}\t${node.id()}\t-\t${node.id()}=1\n")
-    let wire_too_many_siblings = try decode(text)
-    assert wire_too_many_siblings.is_err()
-
-    let clock = ""
-    for i in 0..MAX_CLOCK {
-        if i != 0 { clock.push(",") }
-        clock.push("${numbered_writer(i)?.id()}=1")
-    }
-    let first = numbered_writer(0)?
-    let at_limit = "${HEADER}${MAIN}\t${first.id()}\t-\t$clock\n"
-    let full_clock = decode(at_limit)?
-    let next = numbered_writer(MAX_CLOCK)?
-    let too_many_writers = try record(mut full_clock, next, MAIN, .None)
-    assert too_many_writers.is_err()
-    assert encode(full_clock) == at_limit
-    let wire_too_many_writers = try decode("${HEADER}${MAIN}\t${first.id()}\t-\t$clock,${next.id()}=1\n")
-    assert wire_too_many_writers.is_err()
-}
-
-test "syncstate arbitrary wire mutations cannot decode noncanonically" (_seed: u64, mut t: std.Tape) {
-    let original = "${HEADER}${MAIN}\t${ALPHA}\t${OID_HEX}\t${ALPHA}=1\n${MAIN}\t${BETA}\t-\t${BETA}=1\n"
-    let bytes = std.bytes.of_str(original)
-    for _ in 0..t.pick(11) {
-        bytes[t.pick(bytes.len())] = t.pick(256).to_u8()
-    }
-    let parsed = try decode(bytes)
-    let valid = match parsed {
-        .Ok(state) => std.bytes.of_str(encode(state)) == bytes,
-        .Err(error) => error is .Protocol { .. } || error is .Refused { .. },
-    }
-    assert valid
-}
-
-priv struct Dag {
-    ancestors: Vec<Vec<bool>>
-}
-
-priv fn random_dag(mut t: std.Tape) -> Dag {
-    let count: u64 = 12 + t.pick(9)
-    let ancestors: Vec<Vec<bool>> = []
-    for i in 0..count {
-        let first = t.pick(i + 2)
-        let second = t.pick(i + 6)
-        let row: Vec<bool> = []
-        for j in 0..i {
-            row.push((first < i && j <= first && ancestors[first][j]) || (second < i && j <= second && ancestors[second][j]))
-        }
-        row.push(true)
-        ancestors.push(move row)
-    }
-    Dag { ancestors }
-}
-
-priv fn ancestor(dag: Dag, before: git.Oid, after: git.Oid) -> bool {
-    let from = before.byte(0).to_u64() - 1
-    let to = after.byte(0).to_u64() - 1
-    from <= to && dag.ancestors[to][from]
-}
+// This model keeps every observed addition and a separate, explicit set of
+// removed dots. Its merge is set union, with no counters or coverage tests.
+@derive(Eq)
+priv struct Event { name: str, entry: Entry }
 
 @derive(Eq)
-priv struct Event {
-    ref_name: str
-    author: Node
-    oid: Option<git.Oid>
-}
+priv struct History { added: Vec<Event>, removed: Vec<Dot> }
 
 priv struct Replica {
     state: State
-    seen: Vec<u64>
-    retired: Vec<u64>
+    history: History
+    node: Node
+    counter: u64
+    isolated: bool
 }
 
-priv struct Message {
-    source: u64
-    target: u64
-    snapshot: Replica
-}
-
-priv fn add_unique(mut ids: Vec<u64>, id: u64) {
-    if !ids.contains(id) { ids.push(id) }
-}
-
-priv fn exchange(mut target: Replica, snapshot: Replica) fails { gitd.Error } {
-    target.state = merge(target.state, snapshot.state)?
-    for id in snapshot.seen { add_unique(mut target.seen, id) }
-    for id in snapshot.retired { add_unique(mut target.retired, id) }
-}
-
-priv fn observe(r: Replica, events: [Event], name: str) -> Vec<u64> {
-    let active: Vec<u64> = []
-    for i in r.seen {
-        if !r.retired.contains(i) && events[i].ref_name == name { active.push(i) }
-    }
-    active
-}
-
-priv fn push_event(mut r: Replica, mut history: Vec<Event>, node: Node, name: str, oid: Option<git.Oid>) fails { gitd.Error } {
-    for i in observe(r, history, name) { add_unique(mut r.retired, i) }
-    record(mut r.state, node, name, oid)?
-    r.seen.push(history.len())
-    history.push(Event { ref_name: name.clone(), author: node.clone(), oid })
-}
-
-priv fn accept_event(
-    mut r: Replica, mut history: Vec<Event>, node: Node, name: str, dag: Dag, mut t: std.Tape,
-) fails { gitd.Error } {
-    let siblings = r.state.siblings(name)
-    let view = resolve(siblings, node) { a, b => ancestor(dag, a, b) }
-    let .Some(primary) = view.primary else { return }
-    if view.conflicts.is_empty() { return }
-    let rejected = view.conflicts[t.pick(view.conflicts.len())].entry
-    let primary_writer = ""
-    for entry in siblings {
-        if entry.oid != .Some(primary) { continue }
-        let shown = false
-        for conflict in view.conflicts {
-            if conflict.entry == entry { shown = true }
-        }
-        if !shown { primary_writer = entry.author.id() }
-    }
-    for i in observe(r, history, name) {
-        let event = history[i]
-        if event.author.id() == primary_writer || event.author == rejected.author || event.author == node {
-            add_unique(mut r.retired, i)
+priv fn check_history(s: State, h: History) {
+    let n: u64 = 0
+    for name in s.names() {
+        for entry in s.siblings(name) {
+            assert h.added.contains(Event { name: name.clone(), entry: entry.clone() })
+            assert !h.removed.contains(entry.dot)
+            n += 1
         }
     }
-    accept(mut r.state, node, name, primary, rejected) { a, b => ancestor(dag, a, b) }?
-    r.seen.push(history.len())
-    history.push(Event { ref_name: name.clone(), author: node.clone(), oid: .Some(primary) })
+    let live = h.added.filter { event => !h.removed.contains(event.entry.dot) }
+    assert live.len() == n
 }
 
-priv fn next_tip(mut t: std.Tape, dag: Dag, primary: Option<git.Oid>) -> git.Oid {
-    let .Some(before) = primary else { return tip(t.pick(dag.ancestors.len())) }
-    let descendants: Vec<git.Oid> = []
-    for i in 0..dag.ancestors.len() {
-        let after = tip(i)
-        if ancestor(dag, before, after) { descendants.push(after) }
+priv fn deliver(mut to: Replica, from: Replica) fails { gitd.Error } {
+    to.state = merge(to.state, from.state)?
+    for event in from.history.added {
+        if !to.history.added.contains(event) { to.history.added.push(event.clone()) }
     }
-    descendants[t.pick(descendants.len())]
+    for dot in from.history.removed {
+        if !to.history.removed.contains(dot) { to.history.removed.push(dot.clone()) }
+    }
+    check_history(to.state, to.history)
 }
 
-priv fn has_view_tip(view: View, oid: git.Oid, dag: Dag) -> bool {
-    if view.primary is .Some(primary) {
-        if ancestor(dag, oid, primary) { return true }
-    }
-    for conflict in view.conflicts {
-        if conflict.entry.oid is .Some(side) {
-            if ancestor(dag, oid, side) { return true }
+priv fn next(mut seed: u64, bound: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed % bound
+}
+
+priv fn edit(mut r: Replica, name: str, value: Option<git.Oid>, mut seed: u64) fails { gitd.Error } {
+    let replaces: Vec<Dot> = []
+    for event in r.history.added {
+        if event.name == name && !r.history.removed.contains(event.entry.dot) && next(mut seed, 4) != 0 {
+            replaces.push(event.entry.dot.clone())
+            r.history.removed.push(event.entry.dot.clone())
         }
     }
-    false
-}
-
-priv fn view_tips(view: View) -> Vec<git.Oid> {
-    let visible: Vec<git.Oid> = []
-    if view.primary is .Some(oid) { visible.push(oid) }
-    for conflict in view.conflicts {
-        if conflict.entry.oid is .Some(oid) { visible.push(oid) }
+    if value is .Some(id) {
+        r.counter += 1
+        let entry = Entry { dot: Dot { writer: r.node.clone(), counter: r.counter }, oid: id }
+        r.history.added.push(Event { name: name.clone(), entry })
     }
-    visible.sort_by { a, b => git.Oid.cmp(a, b) }
-    visible
+    record(mut r.state, r.node, name, value, replaces)?
+    check_history(r.state, r.history)
 }
 
-test "syncstate random snapshot merge obeys the semilattice laws" (_seed: u64, mut t: std.Tape) {
-    let names: Vec<str> = ["alpha", "beta", "gamma"]
-    let refs: Vec<str> = [MAIN, NEXT, TAG]
-    let replicas: Vec<State> = [State.new(), State.new(), State.new()]
-    for _ in 0..(10 + t.pick(20)) {
-        let i = t.pick(3)
-        let node = Node.new(names[i], [0u8; 16])?
-        let j = t.pick(3)
-        if i != j && t.pick(2) == 0 {
-            let joined = merge(replicas[i], replicas[j])?
-            replicas.set(i, move joined)?
-        } else {
-            let oid: Option<git.Oid> = if t.pick(5) == 0 { .None } else { .Some(tip(t.pick(12))) }
-            record(mut replicas[i], node, refs[t.pick(3)], oid)?
-        }
-    }
-    let a = replicas[0]
-    let b = replicas[1]
-    let c = replicas[2]
-    assert merge(a, a)? == a
-    assert merge(a, b)? == merge(b, a)?
-    let ab_c = merge(merge(a, b)?, c)?
-    let a_bc = merge(a, merge(b, c)?)?
-    assert ab_c == a_bc
-    assert merge(a, ab_c)? == ab_c
-    assert merge(b, ab_c)? == ab_c
-    assert merge(c, ab_c)? == ab_c
-    assert decode(encode(ab_c))? == ab_c
-}
-
-test "syncstate partitioned replicas converge without losing live commits" (_seed: u64, mut t: std.Tape) {
-    let count = 2 + t.pick(4)
-    let refs: Vec<str> = [MAIN, NEXT, TAG]
-    let dag = random_dag(mut t)
-    let nodes: Vec<Node> = []
+priv fn schedule(initial: u64) fails { gitd.Error } {
+    let seed = initial
+    let count = 3 + next(mut seed, 3)
     let replicas: Vec<Replica> = []
-    let partitions: Vec<u64> = Vec.filled(count, 0u64)
-    for i in 0..count {
-        nodes.push(Node.new("node-$i", [0u8; 16])?)
-        replicas.push(Replica { state: State.new(), seen: [], retired: [] })
+    let serial: u64 = 0
+    for _ in 0..count {
+        serial += 1
+        replicas.push(Replica { state: State.new(), history: History { added: [], removed: [] },
+            node: writer(serial)?, counter: 0, isolated: false })
     }
-    let history: Vec<Event> = []
-    let queue: Vec<Message> = []
-    for _ in 0..(48 + t.pick(24)) {
-        let i = t.pick(count)
-        let j = (i + 1 + t.pick(count - 1)) % count
-        let name = refs[t.pick(refs.len())]
-        match t.pick(9) {
-            0 => { partitions[i] = t.pick(3) }
-            1 | 2 => {
-                if partitions[i] == partitions[j] {
-                    queue.push(Message { source: i, target: j, snapshot: replicas[i].clone() })
-                }
+    let drafts = replicas.clone()
+    for _ in 0..28 {
+        let at = next(mut seed, count)
+        let source = next(mut seed, count)
+        let kind = next(mut seed, 12)
+        let r = replicas[at].clone()
+        if kind < 5 {
+            let name = "refs/heads/${next(mut seed, 4)}"
+            let value: Option<git.Oid> = if kind == 0 { .None } else { .Some(tip(next(mut seed, 16))?) }
+            edit(mut r, name, value, mut seed)?
+        } else if kind == 5 {
+            r.isolated = !r.isolated
+        } else if kind == 6 || kind == 7 {
+            if kind == 7 {
+                let prior = drafts[next(mut seed, drafts.len())].clone()
+                r.state = prior.state
+                r.history = prior.history
             }
-            3 => {
-                if !queue.is_empty() {
-                    let at = t.pick(queue.len())
-                    let message = queue[at].clone()
-                    if partitions[message.source] == partitions[message.target] {
-                        exchange(mut replicas[message.target], message.snapshot)?
-                        if t.pick(2) == 0 { let _ = queue.remove(at)? }
-                    }
-                }
-            }
-            4 => { accept_event(mut replicas[i], mut history, nodes[i], name, dag, mut t)? }
-            5 => { push_event(mut replicas[i], mut history, nodes[i], name, .None)? }
-            6 => { push_event(mut replicas[i], mut history, nodes[i], name, .Some(tip(t.pick(dag.ancestors.len()))))? }
-            _ => {
-                let view = resolve(replicas[i].state.siblings(name), nodes[i]) { a, b => ancestor(dag, a, b) }
-                let oid = next_tip(mut t, dag, view.primary)
-                push_event(mut replicas[i], mut history, nodes[i], name, .Some(oid))?
-            }
+            serial += 1
+            r.node = writer(serial)?
+            r.counter = 0
+        } else if kind == 8 {
+            drafts.push(r.clone())
+        } else if !r.isolated && !replicas[source].isolated {
+            let from = if kind == 9 { drafts[next(mut seed, drafts.len())].clone() } else { replicas[source].clone() }
+            deliver(mut r, from)?
+            if kind == 9 { deliver(mut r, from)? }
+        }
+        replicas.set(at, move r) catch { _ => fail malformed() }
+    }
+    let a = replicas[0].state
+    let b = replicas[1].state
+    let c = replicas[2].state
+    let ab = merge(a, b)?
+    assert merge(a, a)? == a
+    assert ab == merge(b, a)?
+    assert merge(ab, c)? == merge(a, merge(b, c)?)?
+    assert decode(encode(ab))? == ab
+    let joined = replicas[0].clone()
+    for i in 1..count { deliver(mut joined, replicas[i])? }
+}
+
+test "dotted joins equal explicit tombstones across 20000 random schedules" {
+    for n in 1..=20_000 { schedule(n * 100_003)? }
+}
+
+test "a record refused for size leaves the writer's context where it was" {
+    let s = State.new()
+    let node = writer(1)?
+    let pad = ""
+    for i in 0..999 { pad.push(if i % 200 == 199 { "/" } else { "x" }) }
+    let refused = false
+    for n in 0..20_000 {
+        let added: Option<()> = try record(mut s, node, "refs/heads/$pad-$n", .Some(tip(n)?), [])
+        if added.is_none() {
+            assert s.context[0].1 == n
+            assert s.names().len() == n
+            refused = true
+            break
         }
     }
-    let snapshots = replicas.clone()
-    for i in 0..count {
-        for step in 0..count {
-            exchange(mut replicas[i], snapshots[(step + i) % count])?
-        }
-    }
-    for step in 0..queue.len() {
-        let message = queue[queue.len() - 1 - step]
-        exchange(mut replicas[message.target], message.snapshot)?
-        exchange(mut replicas[message.target], message.snapshot)?
-    }
-    for i in 0..count {
-        assert replicas[i].state == replicas[0].state
-        for name in refs {
-            let entries = replicas[i].state.siblings(name)
-            let active = observe(replicas[i], history, name)
-            assert entries.len() == active.len()
-            let view = resolve(entries, nodes[i]) { a, b => ancestor(dag, a, b) }
-            let baseline = resolve(entries, nodes[0]) { a, b => ancestor(dag, a, b) }
-            assert view_tips(view) == view_tips(baseline)
-            let reversed: Vec<Entry> = []
-            for j in 0..entries.len() { reversed.push(entries[entries.len() - 1 - j].clone()) }
-            let re_view = resolve(reversed, nodes[i]) { a, b => ancestor(dag, a, b) }
-            assert re_view == view
-            for id in active {
-                let event = history[id]
-                let published = false
-                for entry in entries {
-                    if entry.author == event.author && entry.oid == event.oid { published = true }
-                }
-                assert published
-                if event.oid is .Some(oid) { assert has_view_tip(view, oid, dag) }
-            }
-        }
-    }
+    assert refused
 }
