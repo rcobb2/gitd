@@ -235,9 +235,24 @@ def one_round_per_peer():
         del env["TEST_TAILNET"], env["http_proxy"], env["no_proxy"]
         proxy.shutdown()
 
+def wake_skips_backoff():
+    a, b, base = pair("backoff")
+    link = links[a.name, b.name]
+    link.enabled = False
+    # Three failures leave the lane backing off for 16 seconds or more.
+    for attempt in (1, 2, 3):
+        a.now()
+        wait(lambda: a.status(b.name)["failures"] >= attempt, 30)
+    link.enabled = True
+    started = time.monotonic()
+    a.now()
+    wait(lambda: a.status(b.name)["failures"] == 0, 8)
+    assert time.monotonic() - started < 8
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
             broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
-            one_round_per_peer]
+            one_round_per_peer, wake_skips_backoff]
 
 ran = 0
 for test in SECTIONS:

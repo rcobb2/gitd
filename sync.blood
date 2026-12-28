@@ -769,7 +769,8 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         let now = std.sys.Clock.now()
         let p = signal_text(root, "push")
         let w = signal_text(root, "wake")
-        if now >= retry && (now >= next || p != push || w != woke) {
+        // `sync now` and a peer's notify both write the wake mailbox; neither waits out a backoff.
+        if w != woke || (now >= retry && (now >= next || p != push)) {
             if p != push && sent_repo(p) is .Some(name) {
                 let _: Option<()> = try {
                     let repo = gitd.repo.open(root, name)?
