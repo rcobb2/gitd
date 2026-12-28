@@ -228,12 +228,23 @@ pub fn run(root: str, watched: std.sys.SignalWatcher)
     needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { gitd.Error, std.sys.IoError } {
     let cfg = gitd.config.load(root)?
+    recover(root)
     let local = listen(cfg.local_port)?
     defer std.sys.Net.close_quiet(move local)
     let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")
     let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local, keeper: cfg.role == .Keeper }
     if cfg.role == .Keeper { keeper(site, cfg, local, watched)? }
     else { provide { App(site) } { gitd.httpd.serve_signals(local, .{}, watched)? } }
+}
+
+// A killed server leaves its ref locks, which block stock git until gitd writes that ref again.
+// Only locks gitd can prove are its own are removed.
+priv fn recover(root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let names: Vec<str> = try { gitd.repo.list(root)? } catch { _ => [] }
+    for name in names {
+        let done: Option<()> = try { .Some(gitd.refs.recover_locks(gitd.repo.open(root, name)?)?) } catch { _ => .None }
+        if done.is_none() { std.sys.Stdio.eprintln("gitd: $name: cannot check for stale ref locks") }
+    }
 }
 
 priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: std.sys.SignalWatcher)
