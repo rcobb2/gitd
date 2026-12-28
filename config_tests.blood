@@ -1,0 +1,90 @@
+namespace gitd.config
+
+priv fn refusal(text: str) -> str fails { gitd.Error } {
+    try {
+        let _ = parse(text)?
+        ""
+    } catch {
+        gitd.Error.Refused { msg } => msg.clone(),
+        _ => ?,
+    }
+}
+
+test "empty text gives the defaults" {
+    let c = parse("")?
+    assert c.node.is_none()
+    assert c.local_port == 9417
+    assert c.tailnet_port == 9419
+    assert c.capability == "example.com/cap/gitd"
+    assert c.role == Role.Worker
+    assert c.peers.is_empty() && c.remote.is_empty()
+}
+
+test "every key, comments, CRLF and repeats" {
+    let text = "# gitd\r\nnode = Box-One\r\nlocal_port=7001 # trailing\n\n tailnet_port = 7002\ncapability = corp.example/cap/git\nrole = keeper\npeer = Alpha=http://alpha.tail0000.ts.net:9418\npeer = beta = http://[fd7a:115c:a1e0::2]:9418/#x\nremote = git@example.com:a/b\nremote.mirror = one\nremote.mirror = two\n"
+    let c = parse(text)?
+    assert c.node == .Some("box-one")
+    assert c.local_port == 7001 && c.tailnet_port == 7002
+    assert c.capability == "corp.example/cap/git"
+    assert c.role == Role.Keeper
+    assert c.peers.len() == 2
+    assert c.peers[0] == Peer { name: "alpha", url: "http://alpha.tail0000.ts.net:9418" }
+    assert c.peers[1].url == "http://[fd7a:115c:a1e0::2]:9418/#x"
+    assert c.remote.len() == 3
+    assert c.remote[2] == Raw { key: "remote.mirror", value: "two", line: 12 }
+}
+
+test "bad lines are refused with their line number" {
+    let cases: Vec<(str, str)> = [
+        ("nod = a", "config line 1: unknown key `nod`"),
+        ("\n# c\nport = 1", "config line 3: unknown key `port`"),
+        ("role", "config line 1: expected `key = value`"),
+        ("role =", "config line 1: empty value"),
+        ("role = boss", "config line 1: role must be keeper or worker"),
+        ("role = keeper\nrole = worker", "config line 2: key given twice"),
+        ("local_port = 0", "config line 1: port must be 1 to 65535"),
+        ("local_port = 65536", "config line 1: port must be 1 to 65535"),
+        ("local_port = 99999999999999999999999", "config line 1: port must be 1 to 65535"),
+        ("local_port = -1", "config line 1: port must be 1 to 65535"),
+        ("node = a/b", "config line 1: invalid node name"),
+        ("node = ..", "config line 1: invalid node name"),
+        ("node = a.lock", "config line 1: invalid node name"),
+        ("capability = gitd", "config line 1: capability must look like domain/name"),
+        ("capability = a/b\"", "config line 1: capability must look like domain/name"),
+        ("peer = alpha", "config line 1: peer must be name=url"),
+        ("peer = a b=http://x", "config line 1: invalid peer name"),
+        ("peer = a=", "config line 1: invalid peer url"),
+        ("peer = a=--upload-pack=sh", "config line 1: invalid peer url"),
+        ("peer = a=ext::sh -c x", "config line 1: invalid peer url"),
+        ("peer = a=http://x\npeer = A=http://y", "config line 2: peer given twice"),
+        ("local_port = 9419", "config: local_port and tailnet_port must differ"),
+    ]
+    for (text, want) in cases {
+        let got = refusal(text)?
+        assert got == want
+    }
+}
+
+test "an oversized file is refused" {
+    let big = std.bytes.Bytes.new()
+    while big.len() <= MAX_CONFIG_BYTES { big.push_str("# filler filler filler\n") }
+    assert refusal(big.to_str()?)? == "config file is too large"
+}
+
+test "load reads the file and tolerates its absence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        assert load("/r")?.role == Role.Worker
+        std.sys.write_text("/r/config", "role = keeper\n")?
+        assert load("/r")?.role == Role.Keeper
+        std.sys.Fs.write("/r/config", [255u8, 254u8])?
+        let failed = try {
+            let _ = load("/r")?
+            false
+        } catch {
+            gitd.Error.Refused { .. } => true,
+            _ => ?,
+        }
+        assert failed
+    }
+}
