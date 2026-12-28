@@ -149,11 +149,17 @@ priv fn normal(name: str) -> bool {
 }
 
 priv fn conflict_name(name: str, label: str) -> str {
-    if name.starts_with("refs/heads/") {
-        "${HEAD_CONFLICT}${label}/${name[11..name.len()]}"
+    let (prefix, short) = if name.starts_with("refs/heads/") {
+        (HEAD_CONFLICT, name[11..name.len()].clone())
     } else {
-        "${TAG_CONFLICT}${label}/${name[10..name.len()]}"
+        (TAG_CONFLICT, name[10..name.len()].clone())
     }
+    let full = "$prefix$label/$short"
+    if gitd.refs.valid_ref_name(full) { return full }
+    // The prefix can push a long name over Git's limit; failing would stop the whole repository.
+    let digest = ""
+    std.enc.push_hex(mut digest, std.crypto.sha256(name), 8)
+    "$prefix$label/long-$digest"
 }
 
 priv fn ref_id(repo: git.Repo, name: str) -> git.Oid needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
@@ -242,7 +248,6 @@ priv fn projection(repo: git.Repo, node: gitd.syncstate.Node, state: gitd.syncst
         for c in resolved.conflicts {
             let .Some(id) = c.entry.oid else { continue }
             let ref_name = conflict_name(name, c.label)
-            if !gitd.refs.valid_ref_name(ref_name) { fail refusal("conflict ref is too long") }
             out.push(Named { name: ref_name, oid: id.to_hex() })
         }
     }

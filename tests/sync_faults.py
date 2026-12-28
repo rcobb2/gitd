@@ -252,9 +252,26 @@ def wake_skips_backoff():
     assert time.monotonic() - started < 8
 
 
+def conflict_on_a_very_long_name():
+    a, b, base = pair("longname")
+    name = "refs/heads/" + "/".join(["n" * 200] * 5)
+    turn(False)
+    x, y = commit(base), commit(base)
+    a.push(x, name)
+    b.push(y, name)
+    captured(a, name, x)
+    captured(b, name, y)
+    turn(True)
+    later = commit(base)
+    a.push(later, "refs/heads/later")
+    converged(later, "refs/heads/later")
+    wait(lambda: y in git("for-each-ref", "--format=%(objectname)", f"refs/heads/conflict/{b.name}", cwd=a.bare()))
+    assert a.ref(name) == x and b.ref(name) == y
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
-            broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
-            one_round_per_peer, wake_skips_backoff]
+             broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
+             one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name]
 
 ran = 0
 for test in SECTIONS:
