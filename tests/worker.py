@@ -460,7 +460,16 @@ def stale_shallow_lock():
     assert "6 commits" in wk(C, "history", w["id"]).out and not lock.exists()
     wk(C, "close", w["id"])
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock]
+def add_fails():
+    w = start(A, "--task", "big")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "big").write_bytes(os.urandom(2 << 20))
+    r = run("sh", "-c", f'ulimit -f 200; exec "$0" --root "$1" worker save {w["id"]}', GITD, A, code=1)
+    assert "file size limit" in r.err and co.exists(), r.err
+    (co / "big").chmod(0)
+    r = wk(A, "save", w["id"], code=1); assert "permission denied:" in r.err and "big" in r.err, r.err
+    (co / "big").unlink(); wk(A, "close", w["id"])
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails]
 passed, failed, skipped = 0, [], []
 try:
     setup()
