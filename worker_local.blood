@@ -3,14 +3,17 @@
 namespace gitd.worker
 
 struct Stash { oid: str, subject: str, droppable: bool }
-struct Leftovers { branches: Vec<str>, stashes: Vec<Stash> }
+struct Leftovers { branches: Vec<str>, stashes: Vec<Stash>, repos: Vec<str> }
 
-fn Leftovers.is_empty(l: Leftovers) -> bool { l.branches.is_empty() && l.stashes.is_empty() }
+fn Leftovers.is_empty(l: Leftovers) -> bool {
+    l.branches.is_empty() && l.stashes.is_empty() && l.repos.is_empty()
+}
 
 fn Leftovers.lines(l: Leftovers) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for b in l.branches { out.push("branch $b has commits that were not uploaded") }
     for s in l.stashes { out.push("stash ${s.oid[0..12]}: ${s.subject}") }
+    for r in l.repos { out.push("repository inside $r has history that was not uploaded") }
     out
 }
 
@@ -68,8 +71,26 @@ fn own_stashes(co: str, h: History, others: Vec<str>) -> Vec<Stash>
     out
 }
 
+// A `.git` inside a tracked directory: git saves the files and silently leaves the history.
+fn hidden_repos(co: str, rel: str, known: Vec<str>, mut found: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for e in std.sys.Fs.list("$co/$rel")? {
+        if !(e.kind is .Dir) || e.name == ".git" { continue }
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        // Submodules are checked on their own; ignored and build directories are reported or
+        // discarded as a whole.
+        if known.contains(path) || known.contains("$path/") || build_output("$path/") { continue }
+        if std.sys.Fs.exists("$co/$path/.git")? {
+            found.push(path)
+        } else {
+            hidden_repos(co, path, known, mut found)?
+        }
+    }
+}
+
 /// What this worker made that neither the snapshot nor any keeper branch contains.
-fn leftovers(ctx: Ctx, rec: Record, head: str) -> Leftovers
+fn leftovers(ctx: Ctx, rec: Record, head: str, ignored: Vec<str>) -> Leftovers
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
@@ -96,7 +117,11 @@ fn leftovers(ctx: Ctx, rec: Record, head: str) -> Leftovers
         for p in published { args.push(p.clone()) }
         if !git(store, args)?.is_empty() { branches.push(name) }
     }
-    Leftovers { branches, stashes: own_stashes(co, h, others)? }
+    let known = ignored.clone()
+    for link in gitlinks(co, [])? { known.push(link.path.clone()) }
+    let repos: Vec<str> = Vec.new()
+    hidden_repos(co, "", known, mut repos)?
+    Leftovers { branches, stashes: own_stashes(co, h, others)?, repos }
 }
 
 fn drop_stashes(co: str, left: Leftovers)

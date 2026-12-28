@@ -273,7 +273,40 @@ def opened():
     assert "looks like a secret" in r.err and "branch side" in r.err and "discard" in r.err, r.err
     w = ps(A)[0]; wk(A, "close", w["id"], code=1); wk(A, "close", w["id"], "--discard-local"); assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened]
+def held(co, root=A, **expect):
+    r = js(wk(root, "close", co.name, "--json", code=1))
+    assert not r["removed"] and co.exists(), r
+    for key, part in expect.items(): assert part in (r[key] if key == "reason" else " ".join(r[key])), (key, part, r)
+    return r
+
+def hidden_work():
+    """Work that a snapshot cannot carry keeps the checkout and says where it is."""
+    lib, seed = TMP / "lib", TMP / "seed"; git("init", "-q", "-b", "main", lib); (lib / "l").write_text("l\n"); git("add", "l", cwd=lib); git("commit", "-qm", "l", cwd=lib)
+    allow = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+    git("checkout", "-q", "-B", "withsub", "origin/main", cwd=seed); git("submodule", "add", "-q", lib, "sub", cwd=seed, env=allow)
+    git("commit", "-qm", "sub", cwd=seed); git("push", "-q", "origin", "withsub", cwd=seed); git("checkout", "-q", "-f", "main", cwd=seed)
+    def fresh():
+        w = start(A, "--base", "withsub")["worker"]; return pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    def repo(path):
+        git("init", "-q", path); (path / "n").write_text("n\n"); git("add", "n", cwd=path); git("commit", "-qm", "n", cwd=path)
+    co = fresh(); (co / "new").mkdir(); (co / "new" / "a").write_text("a"); (co / "new" / "run.o").write_text("o")
+    (co / "kept.log").mkdir(); (co / "new" / ".gitignore").write_text("*.log\n"); (co / "new" / "x.log").write_text("precious")
+    assert held(co, reason="ignored files")["ignored"] == ["new/x.log"]; (co / "new" / "x.log").unlink(); wk(A, "close", co.name)
+    co = fresh(); (co / "sub" / "notes").write_text("n"); held(co, reason="not initialised"); (co / "sub" / "notes").unlink(); wk(A, "close", co.name)
+    co = fresh(); git("submodule", "update", "--init", "-q", cwd=co, env=allow)
+    (TMP / ".gitconfig").write_text("[status]\n\tshowUntrackedFiles = no\n")
+    try: (co / "sub" / "new").write_text("n"); held(co, reason="nested git repository sub")
+    finally: (TMP / ".gitconfig").unlink()
+    (co / "sub" / "new").unlink()
+    exclude = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co / "sub")) / "info" / "exclude"; exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text("*.data\n"); (co / "sub" / "r.data").write_text("r"); held(co, ignored="sub/r.data"); wk(A, "close", co.name, "--discard-ignored")
+    for name in ("a\tb", os.fsdecode(b"a\xffb")):
+        co = fresh(); repo(co / name); held(co, reason="nested git repository"); shutil.rmtree(co / name); wk(A, "close", co.name)
+    co = fresh(); (co / "td").mkdir(); (co / "td" / "f").write_text("f"); git("add", "td", cwd=co); git("commit", "-qm", "td", cwd=co); repo(co / "td")
+    held(co, local="repository inside td"); wk(A, "close", co.name, "--discard-local")
+    assert leftovers(A) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work]
 passed, failed, skipped = 0, [], []
 try:
     setup()

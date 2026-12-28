@@ -60,32 +60,61 @@ fn snapshot(co: str) -> Snapshot
     // A fresh index has no stat cache or assume-unchanged bits, so every file is really read.
     let _ = index_git(co, full, ["read-tree", index_tree.clone()])?
     let _ = index_git(co, full, ["add", "--all"])?
-    check_nested(co, full)?
+    check_nested(co, ["GIT_INDEX_FILE=$full"])?
     let work_tree = index_git(co, full, ["write-tree"])?
     let head = rev(co, "HEAD^{commit}")?
     let head_ref = gitd.gitcmd.probe(co, ["symbolic-ref", "-q", "HEAD"])? ?? ""
     Snapshot { head, head_ref, index_tree, work_tree }
 }
 
+struct Gitlink { oid: str, path: str }
+
+/// The submodule and embedded-repository entries of an index.
+fn gitlinks(co: str, env: Vec<str>) -> Vec<Gitlink>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = gitd.gitcmd.run(co, ["ls-files", "--stage", "-z"], env, gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    let found: Vec<Gitlink> = Vec.new()
+    for entry in gitd.gitcmd.records(out.view_of()) {
+        // `160000 <oid> <stage>\t<path>`; the path may itself hold tabs.
+        if !entry.starts_with("160000 ") || entry.len() <= 50 { continue }
+        found.push(Gitlink { oid: entry[7..47].clone(), path: entry[50..entry.len()].clone() })
+    }
+    found
+}
+
+// Names that are not UTF-8 count too: they are files all the same.
+fn holds_files(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() { return true }
+    for e in listing.entries {
+        if !(e.kind is .Dir) || holds_files("$dir/${e.name}")? { return true }
+    }
+    false
+}
+
 // A nested repository is recorded as a bare commit id, so its content would be lost: only a
 // submodule with nothing of its own to lose is acceptable.
-fn check_nested(co: str, index: str)
+fn check_nested(co: str, env: Vec<str>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    let out = gitd.gitcmd.run(co, ["ls-files", "--stage", "-z"], ["GIT_INDEX_FILE=$index"], gitd.gitcmd.LOCAL_TIMEOUT_NS)?
-    for entry in gitd.gitcmd.records(out.view_of()) {
-        if !entry.starts_with("160000 ") { continue }
-        let halves = entry.split("\t")
-        if halves.len() != 2 { continue }
-        let path = halves[1].clone()
+    for link in gitlinks(co, env)? {
+        let path = link.path.clone()
         let sub = "$co/$path"
-        if !std.sys.Fs.exists("$sub/.git")? { continue }
-        let oid = entry[7..47].clone()
+        // A name that is not UTF-8 does not survive decoding, so it cannot be looked at.
+        if !std.sys.Fs.exists(sub)? { fail refused("cannot examine the nested git repository $path") }
+        if !std.sys.Fs.exists("$sub/.git")? {
+            if holds_files(sub)? {
+                fail refused("$path is a submodule that is not initialised, so the files in it cannot be saved: move them out")
+            }
+            continue
+        }
         let committed = gitd.gitcmd.probe(co, ["rev-parse", "-q", "--verify", "HEAD:$path"])? ?? ""
-        let clean = committed == oid && rev(sub, "HEAD")? == oid
-            && git(sub, ["status", "--porcelain"])?.is_empty()
+        let clean = committed == link.oid && rev(sub, "HEAD")? == link.oid
+            && git(sub, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty()
             && git(sub, ["rev-list", "-n1", "--all", "--not", "--remotes"])?.is_empty()
         if !clean { fail refused("nested git repository $path holds work that cannot be saved") }
+        check_nested(sub, [])?
     }
 }
 

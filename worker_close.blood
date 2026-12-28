@@ -21,16 +21,30 @@ pub fn build_output(path: str) -> bool {
     false
 }
 
-fn precious_ignored(co: str) -> Vec<str>
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+// Everything ignored that is not build output, in the checkout and in its submodules.
+// `status` rather than `ls-files --directory --no-empty-directory`, which leaves out ignored
+// files inside untracked directories.
+fn precious_ignored(co: str, under: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let out = net(co, [
-        "ls-files", "--others", "--ignored", "--exclude-standard", "--directory",
-        "--no-empty-directory", "-z",
+        "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--ignored=matching",
+        "--untracked-files=all", "--ignore-submodules=all",
     ])?
     let found: Vec<str> = Vec.new()
-    for p in gitd.gitcmd.records(out.view_of()) {
-        if !build_output(p) { found.push(p.clone()) }
+    for entry in gitd.gitcmd.records(out.view_of()) {
+        if !entry.starts_with("!! ") { continue }
+        let path = entry[3..entry.len()].clone()
+        if build_output(path) { continue }
+        // An ignored directory with nothing in it loses nothing.
+        let dir = "$co/$path"
+        if path.ends_with("/") && std.sys.Fs.exists(dir)? && !holds_files(dir)? { continue }
+        found.push("$under$path")
+    }
+    for link in gitlinks(co, [])? {
+        let sub = "$co/${link.path}"
+        if !std.sys.Fs.exists("$sub/.git")? { continue }
+        for p in precious_ignored(sub, "$under${link.path}/")? { found.push(p.clone()) }
     }
     found
 }
@@ -114,15 +128,15 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     if !done.result.branch_error.is_empty() { return kept(rec, done.result.branch_error) }
     let missing = keeper_has(ctx, rec, done.result.saved)?
     if !missing.is_empty() { return kept(rec, missing) }
-    let ignored = precious_ignored(co)?
+    let ignored = precious_ignored(co, "")?
     if !ignored.is_empty() && !opts.discard_ignored {
         let result = kept(rec, "ignored files would be deleted; move them or discard them explicitly")
         result.ignored = move ignored
         return result
     }
-    let left = leftovers(ctx, rec, done.snap.head)?
+    let left = leftovers(ctx, rec, done.snap.head, ignored)?
     if !left.is_empty() && !opts.discard_local {
-        let result = kept(rec, "stashes or side branches made here were never uploaded; push them, or discard them explicitly")
+        let result = kept(rec, "stashes, side branches or nested repositories here were never uploaded; push them, or discard them explicitly")
         result.local = left.lines()
         result.notes = done.result.warnings.clone()
         return result
