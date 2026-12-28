@@ -222,7 +222,25 @@ fn tail(text: str) -> str {
 pub fn failure(args: Vec<str>, done: Finished) -> gitd.Error {
     let name = verb(args)
     let why = tail(done.stderr)
-    gitd.Error.Refused { msg: "git $name failed (exit ${done.code}): $why" }
+    let cause = cause_of(name, done)
+    gitd.Error.Refused { msg: "git $name failed (exit ${done.code}): $cause$why" }
+}
+
+// What a local git's failure comes down to, where git says it badly or not at all.
+fn cause_of(name: str, done: Finished) -> str {
+    // The same words from a remote would be about ssh keys, not about files here.
+    if name == "fetch" || name == "push" || name == "ls-remote" || name == "clone" { return "" }
+    let said = done.stderr
+    // 128 + SIGXFSZ, which leaves no message.
+    if done.code == 153 || said.contains("File too large") {
+        "a file is larger than the file size limit (ulimit -f) or the filesystem allows. "
+    } else if said.contains("No space left on device") || said.contains("Disk quota exceeded") {
+        "the disk is full or the quota is used up: free some space and try again. "
+    } else if said.contains("Permission denied") {
+        "permission denied: check the permissions of the file named below. "
+    } else {
+        ""
+    }
 }
 
 /// Stdout of a git run that must succeed.

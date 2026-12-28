@@ -197,6 +197,14 @@ fn run_with_secrets(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, arg
     ]
     for a in argv { wrapped.push(a.clone()) }
     let secrets = gitd.secret.Ctx.load(ctx.root, std.sys.Clock.wall().ns / 1_000_000_000)?
+    // When one of them cannot be read the command is not run at all, and nothing is held.
+    let readable: Result<Vec<Vec<u8>>, gitd.Error> = try {
+        try { gitd.secret.values(secrets, rec.repo, w.secrets)? } catch {
+            std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: "${std.sys.io(kind, path)}" },
+            e => fail e,
+        }
+    }
+    if readable is .Ok(_) { gitd.worker.hold_secrets(ctx, rec.id, w.secrets)? }
     let helper = autosave_helper(ctx, rec.id, how.seconds)?
     let outer = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     let ran: Option<u64> = .None
@@ -268,6 +276,10 @@ fn create(root: str, words: Vec<str>, opening: bool) -> u8
         task: w.value("--task"), base: w.value("--base"), name: w.value("--name"), from_worker: from,
         open: if opening { w.args[1].clone() } else { "" }, history,
     })?
+    // Started from inside another worker's command: that command's values are in our environment.
+    if std.sys.Env.var("GITD_WORKER") is .Some(parent) {
+        gitd.worker.hold_secrets(ctx, rec.id, gitd.worker.held_secrets(ctx, parent)?)?
+    }
     if !w.run.is_empty() { return launch(ctx, rec, w, how)? }
     let dir = gitd.worker.checkout_path(ctx, rec)
     if w.has("--json") {
@@ -426,7 +438,7 @@ fn sweep(root: str, words: Vec<str>) -> u8
 
 // The two commands gitd runs itself while a worker's command is running.
 fn helper(root: str, verb: str, words: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, gitd.Error }
 {
     let .Some(w) = parse(words, Spec { values: ["--every", "--runner", "--pid"] }) else { return 2 }

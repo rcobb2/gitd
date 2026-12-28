@@ -1,0 +1,268 @@
+// What a snapshot would upload that it must not, or would leave behind that it must not.
+namespace gitd.worker
+
+const MAX_REFLOG: str = "10000"
+const MAX_LEFT: u64 = 64
+/// Files larger than this are not searched for keys and tokens.
+const MAX_PATTERN_BYTES: u64 = 4_194_304
+/// A file of a worker holding secrets that is larger than this cannot be cleared, so it blocks.
+const MAX_VALUE_SCAN_BYTES: u64 = 67_108_864
+/// Shorter values would match ordinary text in half the files of a repository.
+const MIN_VALUE: u64 = 6
+const MIN_VALUE_PART: u64 = 12
+
+struct Left { oid: str, subject: str }
+
+// ---------------------------------------------------------------------------
+// Commits left on a detached HEAD
+
+/// The commits HEAD was moved away from while detached that no branch or keeper ref holds: git
+/// names them in the reflog, which goes away with the checkout.
+fn left_behind(co: str, rec: Record, head: str) -> Vec<Left>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let log = gitd.gitcmd.probe(co, ["log", "-g", "-n", MAX_REFLOG, "--format=%gs", "HEAD"])? ?? ""
+    let seen: Set<str> = Set.new()
+    let found: Vec<Left> = Vec.new()
+    for line in log.lines() {
+        if !line.starts_with("checkout: moving from ") { continue }
+        let words = line.split(" ")
+        // Only a detached HEAD is written as a full id.
+        if words.len() != 6 || !valid_oid(words[3]) || !seen.insert(words[3].clone()) { continue }
+        let oid = words[3].clone()
+        let args: Vec<str> = ["rev-list", "-n1", "--ignore-missing", oid.clone(), "--not", "--branches", "--remotes", "--tags"]
+        if !head.is_empty() { args.push(head.clone()) }
+        if !rec.base_oid.is_empty() { args.push(rec.base_oid.clone()) }
+        if git(co, args)?.is_empty() { continue }
+        if found.len() >= MAX_LEFT {
+            fail refused("too many commits were left on a detached HEAD to save: put them on branches and push those")
+        }
+        found.push(Left { subject: git(co, ["log", "-n1", "--format=%s", oid.clone()])?, oid })
+    }
+    found
+}
+
+fn left_warnings(rec: Record, left: Vec<Left>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for l in left {
+        out.push("commit ${oid_short(l.oid)} left on a detached HEAD is saved under ${saved_ref(rec)}: ${l.subject}")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Changed files
+
+struct Entry { path: str, old: str, new: str }
+
+/// The files `--raw -z` output adds or changes, submodules aside.
+fn raw_entries(bytes: [u8]) -> Vec<Entry> {
+    let records = gitd.gitcmd.records(bytes)
+    let out: Vec<Entry> = Vec.new()
+    let i: u64 = 0
+    while i < records.len() {
+        let head = records[i].trim()
+        i += 1
+        if !head.starts_with(":") || i >= records.len() { continue }
+        let fields = head.split(" ")
+        let path = records[i].clone()
+        i += 1
+        if fields.len() < 5 || fields[1] == "160000" || fields[4].starts_with("D") { continue }
+        out.push(Entry { path, old: fields[2].clone(), new: fields[3].clone() })
+    }
+    out
+}
+
+fn tree_entries(dir: str, before: str, tree: str) -> Vec<Entry>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    raw_entries(net(dir, ["diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", before.clone(), tree.clone()])?.view_of())
+}
+
+/// A blob's bytes, or nothing when it is larger than `limit`.
+fn blob_bytes(dir: str, oid: str, limit: u64) -> Option<Vec<u8>>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["cat-file", "blob", oid.clone()]
+    let done = gitd.gitcmd.exec(dir, args, [], gitd.gitcmd.LOCAL_TIMEOUT_NS, limit)?
+    if done.truncated { return .None }
+    if done.code != 0 { fail gitd.gitcmd.failure(args, done) }
+    let gitd.gitcmd.Finished { stdout, .. } = move done
+    .Some(stdout)
+}
+
+fn credential_lines(dir: str, oid: str, new_file: bool) -> Set<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let found: Set<str> = Set.new()
+    // An absent side of a change is written as zeros.
+    if oid.starts_with("00000000") { return found }
+    let .Some(bytes) = blob_bytes(dir, oid, MAX_PATTERN_BYTES)? else { return found }
+    for line in std.sys.decode_utf8_lossy(bytes).lines() {
+        if if new_file { gitd.publish.token_line(line) } else { gitd.publish.credential_line(line) } { let _ = found.insert(line.trim().clone()) }
+    }
+    found
+}
+
+/// Whether the change from `old` to `new` writes a key or token that was not there before.
+/// A new file is only searched for tokens here: keys in new files are judged by where they are.
+fn adds_credential(dir: str, e: Entry) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let new_file = e.old.starts_with("00000000")
+    let now = credential_lines(dir, e.new, new_file)?
+    if now.is_empty() { return false }
+    let before = credential_lines(dir, e.old, new_file)?
+    for line in now.items_view() {
+        if !before.contains(line) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Values of the secrets a worker was given
+
+struct Watched { name: str, patterns: Vec<Vec<u8>> }
+
+fn copy_of(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+    out
+}
+
+/// The value without its trailing newline, its base64 spellings and its longer lines.
+fn value_patterns(value: [u8]) -> Vec<Vec<u8>> {
+    let end = value.len()
+    while end > 0 && (value[end - 1] == '\n' || value[end - 1] == '\r') { end -= 1 }
+    let out: Vec<Vec<u8>> = Vec.new()
+    if end < MIN_VALUE { return out }
+    out.push(copy_of(value[0..end]))
+    let more: Vec<Vec<u8>> = Vec.new()
+    gitd.secret.mask_patterns(value[0..end], mut more)
+    for p in more {
+        if p.len() >= MIN_VALUE_PART { out.push(copy_of(p.view_of())) }
+    }
+    out
+}
+
+fn watched(ctx: Ctx, rec: Record) -> Vec<Watched>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out: Vec<Watched> = Vec.new()
+    if rec.secrets.is_empty() { return out }
+    let store = gitd.secret.Ctx.load(ctx.root, now_secs())?
+    for name in rec.secrets {
+        let values: Vec<Vec<u8>> = try { gitd.secret.values(store, rec.repo, [name.clone()])? } catch {
+            gitd.Error.Refused { msg } | gitd.Error.NotFound { msg } | gitd.Error.Corrupt { msg } => fail refused(
+                "cannot check the checkout for the value of secret $name ($msg): fix that, or allow secrets explicitly",
+            ),
+            _ => ?,
+        }
+        for v in values { out.push(Watched { name: name.clone(), patterns: value_patterns(v.view_of()) }) }
+    }
+    out
+}
+
+/// The name of the first secret whose value is in `bytes`.
+fn value_in(secrets: Vec<Watched>, bytes: [u8]) -> Option<str> {
+    for s in secrets {
+        for p in s.patterns {
+            if contains_bytes(bytes, p.view_of()) { return .Some(s.name.clone()) }
+        }
+    }
+    .None
+}
+
+fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || needle.len() > hay.len() { return false }
+    let first = needle[0]
+    for at in 0..hay.len() - needle.len() + 1 {
+        if hay[at] != first { continue }
+        if std.slice.eq(hay[at..at + needle.len()], needle) { return true }
+    }
+    false
+}
+
+fn blob_holding(dir: str, e: Entry, secrets: Vec<Watched>) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    // A name can carry the value too, and must not be repeated then.
+    if value_in(secrets, std.bytes.of_str(e.path).view_of()) is .Some(name) {
+        return .Some("a file whose name holds the value of $name")
+    }
+    let .Some(bytes) = blob_bytes(dir, e.new, MAX_VALUE_SCAN_BYTES)? else {
+        return .Some("${e.path} (too large to check)")
+    }
+    match value_in(secrets, bytes.view_of()) {
+        .Some(name) => .Some("${e.path} ($name)"),
+        .None => .None,
+    }
+}
+
+/// Refuses when a value the worker was given is in anything that would be uploaded: the given
+/// trees, or a commit under `tips` that the keeper does not have yet.
+fn refuse_values(dir: str, rec: Record, secrets: Vec<Watched>, trees: Vec<str>, before: str, tips: Vec<str>, note: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if secrets.is_empty() { return }
+    let bad: Vec<str> = Vec.new()
+    if value_in(secrets, std.bytes.of_str("$note\n${rec.task}").view_of()) is .Some(name) {
+        bad.push("the note or task ($name)")
+    }
+    let entries: Vec<Entry> = Vec.new()
+    for tree in trees {
+        for e in move tree_entries(dir, before, tree)? { entries.push(move e) }
+    }
+    let range: Vec<str> = Vec.new()
+    for t in tips {
+        if !t.is_empty() { range.push(t.clone()) }
+    }
+    if !range.is_empty() {
+        range.push("--not")
+        range.push("--remotes")
+        if !rec.base_oid.is_empty() && has_commit(dir, rec.base_oid)? { range.push(rec.base_oid.clone()) }
+        let log: Vec<str> = [
+            "log", "-z", "--raw", "--no-abbrev", "--no-renames", "--root", "--diff-merges=first-parent",
+            "--no-show-signature", "--format=%x01",
+        ]
+        for r in range { log.push(r.clone()) }
+        log.push("--")
+        for e in move raw_entries(net(dir, log)?.view_of()) { entries.push(move e) }
+        let messages: Vec<str> = ["log", "--no-show-signature", "--format=%B"]
+        for r in range { messages.push(r.clone()) }
+        messages.push("--")
+        if value_in(secrets, net(dir, messages)?.view_of()) is .Some(name) { bad.push("a commit message ($name)") }
+    }
+    let done: Set<str> = Set.new()
+    for e in entries {
+        if !done.insert("${e.new} ${e.path}") { continue }
+        if blob_holding(dir, e, secrets)? is .Some(found) && !bad.contains(found) { bad.push(found.clone()) }
+    }
+    if !bad.is_empty() {
+        let names = std.text.join(bad, ", ")
+        fail refused("the value of a secret this worker was given is in: $names. Nothing was uploaded; remove it from the files and commits, or allow secrets explicitly")
+    }
+}
+
+/// Remembers which secrets a worker's command was given, so that snapshots are searched for them.
+pub fn hold_secrets(ctx: Ctx, worker: str, names: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error }
+{
+    if names.is_empty() { return }
+    let found = find(ctx, worker)?
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        for n in names {
+            if !rec.secrets.contains(n) { rec.secrets.push(n.clone()) }
+        }
+        write_record(ctx, rec)?
+    }?
+}
+
+/// The names a worker holds; none when this machine has no such worker.
+pub fn held_secrets(ctx: Ctx, worker: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+    try { find(ctx, worker)?.secrets.clone() } catch {
+        gitd.Error.NotFound { .. } | gitd.Error.Refused { .. } => Vec.new(),
+        _ => ?,
+    }
+}

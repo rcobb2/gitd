@@ -3,11 +3,19 @@
 usage: python3 -I tests/worker.py GITD_BINARY [CASE ...]
 The secrets case needs age and age-keygen on PATH, and is reported as skipped without them.
 """
-import json, os, pathlib, pty, random, select, shutil, signal, subprocess, sys, tempfile, time
+import json, os, pathlib, pty, random, select, shutil, signal, socket, subprocess, sys, tempfile, time
 
 GITD = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2:]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-workers-")); BIN = TMP / "bin"; BIN.mkdir(); (BIN / "gitd").symlink_to(GITD)
-PORT = random.randint(20000, 40000)
+def free_ports():
+    while True:
+        p = random.randint(20000, 40000)
+        try:
+            for q in (p, p + 1):
+                with socket.socket() as s: s.bind(("127.0.0.1", q))
+            return p
+        except OSError: pass
+PORT = free_ports()
 ENV = {"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(TMP), "TMPDIR": str(TMP), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
        **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 KEEPER, A, B = TMP / "keeper", TMP / "alpha", TMP / "beta"
@@ -382,7 +390,103 @@ def shared_store():
     wk(A, "note", w["id"], "--set", "amended", code=1)
     git("push", "-q", "--force-with-lease", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git]
+def detached():
+    w = start(A, "--task", "detached")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    branch = git("branch", "--show-current", cwd=co)
+    git("checkout", "-q", "--detach", cwd=co); (co / "d").write_text("d\n"); git("add", "d", cwd=co); git("commit", "-qm", "only-detached", cwd=co)
+    oid = git("rev-parse", "HEAD", cwd=co); git("checkout", "-q", branch, cwd=co)
+    r = js(wk(A, "close", w["id"], "--json"))
+    assert r["removed"] and any("only-detached" in n and saved(w) in n for n in r["notes"]), r
+    assert run("git", "merge-base", "--is-ancestor", oid, saved(w), cwd=REPO, code=None).returncode == 0, "the commit is not on the keeper"
+    w = start(A, "--from", w["id"])["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    git("checkout", "-q", "--detach", cwd=co); git("checkout", "-q", "-", cwd=co)
+    r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and not any("detached" in n for n in r["notes"]), r
+
+def secret_in_files():
+    if not shutil.which("age"): raise Skip
+    value = "s3cr3t-" + os.urandom(12).hex()
+    run(GITD, "--root", A, "secret", "init"); run(GITD, "--root", A, "secret", "set", "LEAK", "--repo", "proj", inp=value.encode())
+    def everywhere(): return git("log", "--all", "-m", "-p", "--format=%B", cwd=REPO)
+    key = "-----BEGIN OPENSSH PRIVATE" + " KEY-----"
+    for name, script in (("new.txt", 'printf %s "$LEAK" > new.txt'), ("shared.txt", 'echo "t=$LEAK" >> shared.txt'),
+                         ("gone.txt", 'echo "$LEAK" > gone.txt; git add gone.txt; git commit -qm add; git rm -q gone.txt; git commit -qm rm'),
+                         ("b64", 'printf %s "$LEAK" | base64 > b64'), ("commit message", 'git commit -q --allow-empty -m "used $LEAK"'),
+                         ("shared.txt", f'echo "{key}" >> shared.txt'), ("notes.md", "printf 'a\\nb\\nc\\nghp_%s\\n' 0123456789abcdef0123 > notes.md")):
+        secret = () if "PRIVATE" in script or "ghp_" in script else ("--secret", "LEAK")
+        r = wk(A, "start", "proj", "--json", *secret, "--", "sh", "-c", script, code=None)
+        kept = js(r)["close"]; wid = kept["worker"]
+        assert not kept["removed"] and name in kept["reason"] and value not in r.out + r.err, (name, kept)
+        co = pathlib.Path(wk(A, "path", wid).out.strip())
+        r = wk(A, "save", wid, code=1); assert name in r.err and value not in r.out + r.err, r.err
+        assert value not in everywhere() and "PRIVATE KEY" not in everywhere(), name
+        git("reset", "-q", "--hard", git("rev-list", "--max-count=1", "--author=t", "origin/main", cwd=co), cwd=co); git("clean", "-qfd", cwd=co)
+        wk(A, "close", wid)
+    w = start(A, "--task", "fixtures")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "shared.txt").write_text(key + "\n"); git("commit", "-qam", "a fixture", cwd=co)
+    (co / "shared.txt").write_text(key + "\nmore\n"); wk(A, "close", w["id"])
+
+def stopped_autosave():
+    probe, one, two = TMP / "stop", TMP / "stop.1", TMP / "stop.2"
+    script = (f'git init -q nested; echo x > nested/x; printf %s "$GITD_WORKER" > {probe}; while [ ! -e {one} ]; do sleep 0.1; done; '
+              f'rm -rf nested; while [ ! -e {two} ]; do sleep 0.1; done')
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--autosave", "1", "--", "sh", "-c", script)
+    wid = until("the command", lambda: probe.exists() and probe.read_text())
+    why = until("ps to say so", lambda: ps(A)[0]["autosave_error"]); assert "nested" in why, why
+    assert "NOT autosaving" in wk(A, "ps").out
+    time.sleep(2.5); one.write_text("")
+    until("saving to resume", lambda: not ps(A)[0]["autosave_error"])
+    two.write_text(""); out, err = p.communicate(timeout=60)
+    assert p.returncode == 0 and err.decode().count("not saving automatically") == 1, err.decode()
+
+def build_note():
+    w = start(A, "--task", "build")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / ".gitignore").write_text("*.o\nbuild/\nnode_modules/\n"); (co / "build").mkdir(); (co / "build" / "big").write_bytes(os.urandom(3 << 20))
+    (co / "node_modules").mkdir(); (co / "node_modules" / "m.js").write_text("x"); (co / "a.o").write_text("o")
+    r = js(wk(A, "close", w["id"], "--json")); assert r["removed"], r
+    line = [n for n in r["notes"] if n.startswith("discarded build output")]
+    assert len(line) == 1 and "MiB" in line[0] and all(n in line[0] for n in ("build/", "node_modules/", "a.o")), r
+
+def written_while_closing():
+    w = start(A, "--task", "late")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / ".gitignore").write_text("*.o\n*.local\n"); git("commit", "-qam", "ignore local", cwd=co)
+    fake, mark = TMP / "late-git", TMP / "late.mark"; fake.mkdir()
+    (fake / "git").write_text(f'#!/bin/sh\n{shutil.which("git")} "$@"; rc=$?\ncase "$*" in *--ignored=matching*) [ -e {mark} ] || {{ : > {mark}; echo late > {co}/late.local; }};; esac\nexit $rc\n')
+    (fake / "git").chmod(0o755)
+    r = js(wk(A, "close", w["id"], "--json", code=1, env={"PATH": f"{fake}:{ENV['PATH']}"}))
+    assert mark.exists() and not r["removed"] and r["ignored"] == ["late.local"] and (co / "late.local").read_text() == "late\n", r
+    wk(A, "close", w["id"], "--discard-ignored")
+
+def stale_shallow_lock():
+    C = TMP / "lockroot"; C.mkdir(); (C / "config").write_text((A / "config").read_text().replace("alpha", "lockroot"))
+    w = start(C, "--task", "lock")["worker"]; co = pathlib.Path(wk(C, "path", w["id"]).out.strip())
+    store = C / "work" / "proj" / "store.git"; lock = store / "shallow.lock"
+    def age(): os.utime(lock, (time.time() - 600,) * 2)
+    lock.write_text(""); r = wk(C, "history", w["id"], code=1); assert lock.exists() and "shallow.lock" in r.err, r.err
+    age(); busy = subprocess.Popen(["git", "cat-file", "--batch"], cwd=co, env=ENV, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL); procs.append(busy)
+    time.sleep(0.2); wk(C, "history", w["id"], code=1); assert lock.exists(), "removed under a running git"
+    busy.stdin.close(); busy.wait(10)
+    assert "6 commits" in wk(C, "history", w["id"]).out and not lock.exists()
+    wk(C, "close", w["id"])
+
+def add_fails():
+    w = start(A, "--task", "big")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "big").write_bytes(os.urandom(2 << 20))
+    r = run("sh", "-c", f'ulimit -f 200; exec "$0" --root "$1" worker save {w["id"]}', GITD, A, code=1)
+    assert "file size limit" in r.err and co.exists(), r.err
+    (co / "big").chmod(0)
+    r = wk(A, "save", w["id"], code=1); assert "permission denied:" in r.err and "big" in r.err, r.err
+    (co / "big").unlink(); wk(A, "close", w["id"])
+
+def close_together():
+    root = TMP / "crowd"; root.mkdir(); (root / "config").write_text(f"node = crowd\npeer = k=http://localhost:{PORT}\n")
+    for _ in range(4):
+        ids = [start(root, "--task", f"c{i}")["worker"]["id"] for i in range(12)]
+        ps_ = [spawn(GITD, "--root", root, "worker", "close", i) for i in ids]
+        for p in ps_:
+            out, err = p.communicate(timeout=180); assert p.returncode == 0, (out + err).decode()
+    assert leftovers(root) == [] and ps(root) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
 passed, failed, skipped = 0, [], []
 try:
     setup()

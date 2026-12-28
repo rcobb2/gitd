@@ -120,8 +120,12 @@ fn leftovers(ctx: Ctx, rec: Record, head: str, ignored: Vec<str>) -> Leftovers
         if r.id == rec.id { continue }
         others.push(r.branch.clone())
         let other = checkout_path(ctx, r)
-        if std.sys.Fs.exists("$other/.git")? {
-            for b in head_history(other, r)?.visited { theirs.push(b.clone()) }
+        if !std.sys.Fs.exists("$other/.git")? { continue }
+        // Closing takes only the worker's own lock, so this one may be deleted as we look.
+        let seen: Result<History, std.sys.IoError> = try head_history(other, r)
+        match seen {
+            .Ok(found) => for b in found.visited { theirs.push(b.clone()) },
+            .Err(e) => if std.sys.Fs.exists(other)? { fail e.clone() },
         }
     }
     let published: Vec<str> = Vec.new()

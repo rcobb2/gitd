@@ -27,10 +27,36 @@ fn empty_directory(dir: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-// Everything ignored that is not build output, in the checkout and in its submodules.
+// One line on the build output that goes with the checkout: what it was and how much.
+fn build_note(co: str, dropped: Vec<str>) -> str needs { std.sys.Process } {
+    let kib: u64 = 0
+    let at: u64 = 0
+    while at < dropped.len() {
+        let cmd = std.sys.command("du")
+        for a in ["-sk", "--"] { std.sys.arg(mut cmd, a) }
+        let end = if at + 256 < dropped.len() { at + 256 } else { dropped.len() }
+        for i in at..end { std.sys.arg(mut cmd, "$co/${dropped[i]}") }
+        at = end
+        let ran = try std.sys.run_bytes(cmd, 0)
+        if ran is .Ok(done) {
+            for line in std.sys.decode_utf8_lossy(done.stdout).lines() {
+                let parsed: Option<u64> = try std.num.parse_u64(line.split("\t")[0])
+                if parsed is .Some(n) { kib = kib + n }
+            }
+        }
+    }
+    let size = if kib < 1024 { "$kib KiB" } else if kib < 1_048_576 { "${kib / 1024} MiB" } else { "${kib / 1_048_576} GiB" }
+    let shown: Vec<str> = Vec.new()
+    for i in 0..(if dropped.len() < 4 { dropped.len() } else { 4 }) { shown.push(printable(dropped[i])) }
+    let more = if dropped.len() > shown.len() { " and ${dropped.len() - shown.len()} more" } else { "" }
+    "discarded build output, $size: ${std.text.join(shown, ", ")}$more"
+}
+
+// Everything ignored that is not build output, in the checkout and in its submodules; what
+// counts as build output goes into `dropped`.
 // `status` rather than `ls-files --directory --no-empty-directory`, which leaves out ignored
 // files inside untracked directories.
-fn precious_ignored(co: str, under: str) -> Vec<str>
+fn precious_ignored(co: str, under: str, mut dropped: Vec<str>) -> Vec<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let out = net(co, [
@@ -41,7 +67,10 @@ fn precious_ignored(co: str, under: str) -> Vec<str>
     for entry in gitd.gitcmd.records(out.view_of()) {
         if !entry.starts_with("!! ") { continue }
         let path = entry[3..entry.len()].clone()
-        if build_output(path) { continue }
+        if build_output(path) {
+            dropped.push("$under$path")
+            continue
+        }
         // An ignored directory with nothing in it loses nothing.
         let dir = "$co/$path"
         if path.ends_with("/") && empty_directory(dir) { continue }
@@ -50,7 +79,7 @@ fn precious_ignored(co: str, under: str) -> Vec<str>
     for link in gitlinks(co, [])? {
         let sub = "$co/${link.path}"
         if !std.sys.Fs.exists("$sub/.git")? { continue }
-        for p in precious_ignored(sub, "$under${link.path}/")? { found.push(p.clone()) }
+        for p in precious_ignored(sub, "$under${link.path}/", mut dropped)? { found.push(p.clone()) }
     }
     found
 }
@@ -88,7 +117,7 @@ fn cut_short(co: str, rec: Record) -> bool
         return true
     }
     let parts = rec.last_state.split(" ")
-    if parts.len() != 4 { return false }
+    if parts.len() < 4 { return false }
     let now = snapshot(co)?
     if now.head != parts[0] { return false }
     let gone = net(co, ["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", parts[3].clone(), now.work_tree.clone()])?
@@ -180,6 +209,12 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     if !std.sys.Fs.exists(co)? {
         let pending = upload_pending(ctx, rec)?
         if !pending.is_empty() { return kept(rec, pending) }
+        // The branch may hold commits that were never looked through.
+        let store = store_of(ctx, rec.repo)
+        if !opts.allow_secrets {
+            let tip = rev(store, "refs/heads/${rec.branch}")?
+            refuse_values(store, rec, watched(ctx, rec)?, [], EMPTY_TREE, [tip], rec.note)?
+        }
         let error = push_branch(ctx, rec)?
         if !error.is_empty() { return kept(rec, error) }
         remove_worker(ctx, rec)?
@@ -198,7 +233,8 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     if !done.result.branch_error.is_empty() { return kept(rec, done.result.branch_error) }
     let missing = keeper_has(ctx, rec, done.result.saved)?
     if !missing.is_empty() { return kept(rec, missing) }
-    let ignored = precious_ignored(co, "")?
+    let dropped: Vec<str> = Vec.new()
+    let ignored = precious_ignored(co, "", mut dropped)?
     if !ignored.is_empty() && !opts.discard_ignored {
         let result = kept(rec, "ignored files would be deleted; move them or discard them explicitly")
         result.ignored = move ignored
@@ -216,8 +252,19 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     if now.head != done.snap.head || now.index_tree != done.snap.index_tree || now.work_tree != done.snap.work_tree {
         return kept(rec, "the checkout changed while it was being saved")
     }
+    // Something still running here may have written one since the first look.
+    if !opts.discard_ignored {
+        let again: Vec<str> = Vec.new()
+        let late = precious_ignored(co, "", mut again)?
+        if !late.is_empty() {
+            let result = kept(rec, "ignored files appeared while closing; move them or discard them explicitly")
+            result.ignored = move late
+            return result
+        }
+    }
     let notes = done.result.warnings.clone()
     for line in left.staying() { notes.push(line.clone()) }
+    if !dropped.is_empty() { notes.push(build_note(co, dropped)) }
     drop_stashes(co, left)?
     // From here on the keeper is known to hold everything, so a removal cut short may be finished.
     rec.state = "closing"

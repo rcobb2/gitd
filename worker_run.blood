@@ -114,7 +114,8 @@ pub fn start_autosave(argv: Vec<str>) -> Option<std.sys.IoChild>
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
     .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+        // Its stderr is ours, so that it can say when saving has stopped.
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true,
     })?)
 }
 
@@ -139,13 +140,14 @@ pub fn stop_autosave(ctx: Ctx, rec: Record, move helper: Option<std.sys.IoChild>
 
 /// The helper's body: saves every `every` seconds while the runner or the command lives.
 pub fn autosave_loop(ctx: Ctx, worker: str, every: u64, runner: u64)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, gitd.Error }
 {
     if every == 0 { return }
     let runner_start = process_start(runner)
     let rec = find(ctx, worker)?
     let waited: u64 = 0
+    let said = ""
     while std.sys.Fs.exists(record_path(ctx, rec.repo, rec.id))? {
         let current = read_record(record_path(ctx, rec.repo, rec.id))?
         let working = (runner_start != 0 && process_start(runner) == runner_start) || alive(current)
@@ -157,6 +159,10 @@ pub fn autosave_loop(ctx: Ctx, worker: str, every: u64, runner: u64)
         // A round that cannot save (mid-merge, a secret, keeper away) is retried next time;
         // closing reports the reason.
         let _: Option<str> = try autosave(ctx, worker)
+        if !std.sys.Fs.exists(record_path(ctx, rec.repo, rec.id))? { break }
+        let why = read_record(record_path(ctx, rec.repo, rec.id))?.autosave_error.clone()
+        if !why.is_empty() && why != said { std.sys.Stdio.eprintln("gitd: not saving automatically: ${printable(why)}") }
+        said = why
     }
 }
 
