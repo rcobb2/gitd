@@ -1,0 +1,79 @@
+namespace gitd.packout
+
+priv const WRITE_BYTES: u64 = 65_536
+priv const COMPRESSION_LEVEL: u8 = 1
+
+pub fn write(repo: git.Repo, mut store: git.object.Store, objects: Vec<git.Oid>)
+    needs { std.sys.Fs, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if repo.object_format()? != git.ObjectFormat.Sha1 || store.format != git.ObjectFormat.Sha1 {
+        fail gitd.Error.Refused { msg: "only SHA-1 packs are supported" }
+    }
+    if objects.len() > std.u32.MAX.to_u64() {
+        fail gitd.Error.Refused { msg: "too many objects for a Git pack" }
+    }
+    let pending = std.bytes.Bytes.with_capacity(WRITE_BYTES)
+    let hash = std.crypto.Sha1.new()
+    let header = pack_header(2, objects.len().to_u32())
+    emit(mut pending, header)?
+    let encoded: Vec<u8> = []
+    let scratch = std.compress.deflate.CompressScratch.new()
+    hash.update(header)
+    for oid in objects {
+        let obj = store.read(oid)?
+        encoded.clear()
+        let _ = encode_entry(mut encoded, obj.kind, obj.data.view_of(), mut scratch)
+        let bytes = encoded.view_of()
+        hash.update(bytes)
+        emit(mut pending, bytes)?
+    }
+    let trailer = hash.finish()
+    emit(mut pending, trailer)?
+    if pending.len() != 0 { gitd.Out.write(pending.view_of())? }
+}
+
+priv fn emit(mut pending: std.bytes.Bytes, bytes: [u8]) needs { gitd.Out } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.num.min<u64>(bytes.len - at, WRITE_BYTES - pending.len())
+        pending.push_bytes(bytes[at..at + n])
+        at += n
+        if pending.len() == WRITE_BYTES {
+            gitd.Out.write(pending.view_of())?
+            pending.clear()
+        }
+    }
+}
+
+pub fn pack_header(version: u32, count: u32) -> [u8; 12] {
+    let out: [u8; 12] = ['P', 'A', 'C', 'K', 0, 0, 0, 0, 0, 0, 0, 0]
+    std.bytes.store_u32_le_slice(mut out, 4, version.swap_bytes())
+    std.bytes.store_u32_le_slice(mut out, 8, count.swap_bytes())
+    out
+}
+
+/// Appends a complete non-delta entry and returns the length of its pack entry header.
+pub fn encode_entry(mut into: Vec<u8>, kind: git.ObjectKind, body: [u8],
+    mut scratch: std.compress.deflate.CompressScratch) -> u64 {
+    let start = into.len()
+    put_entry_header(mut into, kind, body.len)
+    let header_len = into.len() - start
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(body, COMPRESSION_LEVEL, mut scratch, mut into)
+    header_len
+}
+
+priv fn put_entry_header(mut into: Vec<u8>, kind: git.ObjectKind, size: u64) {
+    let code: u8 = match kind {
+        .Commit => 1,
+        .Tree => 2,
+        .Blob => 3,
+        .Tag => 4,
+    }
+    let left = size >> 4
+    let byte = (code << 4) | (size & 15).to_u8()
+    while left != 0 {
+        into.push(byte | 128)
+        byte = (left & 127).to_u8()
+        left >>= 7
+    }
+    into.push(byte)
+}
