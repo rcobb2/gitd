@@ -246,7 +246,11 @@ fn records_of(ctx: Ctx, repo: str) -> Vec<Record> needs { std.sys.Fs } fails { s
     names.sort()
     let out: Vec<Record> = Vec.new()
     for n in names {
-        out.push(read_record("${repo_dir(ctx, repo)}/$n")?)
+        // Another worker may finish, and remove its record, between the listing and this read.
+        try { out.push(read_record("${repo_dir(ctx, repo)}/$n")?) } catch {
+            std.sys.IoError { kind, path } => if !(kind is .NotFound) { fail std.sys.io(kind, path) },
+            _ => ?,
+        }
     }
     out
 }

@@ -3,7 +3,7 @@
 usage: python3 -I tests/worker.py GITD_BINARY [CASE ...]
 The secrets case needs age and age-keygen on PATH, and is reported as skipped without them.
 """
-import json, os, pathlib, pty, random, select, shutil, signal, socket, subprocess, sys, tempfile, time
+import json, os, pathlib, pty, random, select, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 GITD = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2:]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-workers-")); BIN = TMP / "bin"; BIN.mkdir(); (BIN / "gitd").symlink_to(GITD)
@@ -141,6 +141,17 @@ def parallel():
         out, err = p.communicate(timeout=180); assert p.returncode == 0, err.decode()
     for i in range(10): assert show((TMP / f"branch{i}").read_text(), f"job{i}") == str(i)
     assert leftovers(root) == [] and ps(root) == []
+
+def vanishing_records():
+    """Listing workers must not fail because another one finishes meanwhile."""
+    root = TMP / "vanish"; root.mkdir(); (root / "config").write_text(f"node = vanish\npeer = k=http://localhost:{PORT}\n")
+    run(GITD, "--root", root, "worker", "start", "proj", "--task", "stays"); d = root / "work/proj"; real = next(d.glob("*.json")).read_text(); stop = threading.Event()
+    def churn(n):
+        while not stop.is_set(): (d / f"gone-{n}.tmp").write_text(real); os.rename(d / f"gone-{n}.tmp", d / f"gone-{n}.json"); os.unlink(d / f"gone-{n}.json")
+    ts = [threading.Thread(target=churn, args=(i,)) for i in range(4)]; [t.start() for t in ts]
+    try:
+        for _ in range(150): run(GITD, "--root", root, "worker", "ps")
+    finally: stop.set(); [t.join() for t in ts]
 
 def autosave():
     probe, stopf = TMP / "auto", TMP / "auto.stop"
@@ -486,7 +497,7 @@ def close_together():
             out, err = p.communicate(timeout=180); assert p.returncode == 0, (out + err).decode()
     assert leftovers(root) == [] and ps(root) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
 passed, failed, skipped = 0, [], []
 try:
     setup()
