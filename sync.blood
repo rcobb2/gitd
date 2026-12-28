@@ -14,6 +14,8 @@ priv const FETCH_TIMEOUT: u64 = 45 * SECOND
 priv const ZERO: str = "0000000000000000000000000000000000000000"
 priv const HEAD_CONFLICT: str = "refs/heads/conflict/"
 priv const TAG_CONFLICT: str = "refs/tags/conflict/"
+priv const HELD_PREFIX: str = "refs/gitd/held/"
+priv const HELD_FILE: str = "sync-held"
 
 pub shareable service Git {
     fn exec(cwd: str, args: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError }
@@ -337,28 +339,91 @@ priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncs
     }
 }
 
-priv fn ensure_names(wanted: Vec<Named>, actual: Vec<Named>, before: Vec<Named>) fails { gitd.Error } {
-    let names: Vec<str> = []
-    for item in wanted {
-        if !normal(item.name) && lookup(actual, item.name) != ZERO && lookup(before, item.name) == ZERO {
-            fail refusal("derived conflict ref collides with an existing branch")
-        }
-        names.push(std.text.ascii_lower_str(item.name))
+// Ref names that cannot exist side by side: equal when case is ignored, or one is a directory of the other.
+priv struct Names { leaves: std.SecureMap<str, bool>, dirs: std.SecureMap<str, bool> }
+
+priv fn prefixes(low: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = low.clone()
+    while path.contains("/") {
+        let at = path.rfind("/") ?? 0
+        path = path[0..at].clone()
+        out.push(path.clone())
     }
+    out
+}
+
+priv fn collides(names: Names, name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    std.SecureMap.contains_str(names.leaves, low) || std.SecureMap.contains_str(names.dirs, low) ||
+        prefixes(low).find { p => std.SecureMap.contains_str(names.leaves, p) }.is_some()
+}
+
+priv fn claim(mut names: Names, name: str) {
+    let low = std.text.ascii_lower_str(name)
+    for p in prefixes(low) { std.SecureMap.insert(mut names.dirs, p.clone(), true) }
+    std.SecureMap.insert(mut names.leaves, low, true)
+}
+
+priv struct Settled { view: Vec<Named>, held: Vec<Named> }
+
+// Refs already here stay. A newcomer that collides is held back: it remains in the state and on the
+// keeper that made it, and every other ref still syncs.
+priv fn settle(wanted: Vec<Named>, actual: Vec<Named>, before: Vec<Named>) -> Settled
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    let names = Names { leaves: std.SecureMap.new()?, dirs: std.SecureMap.new()? }
     for item in actual {
-        if !normal(item.name) && lookup(before, item.name) == ZERO { names.push(std.text.ascii_lower_str(item.name)) }
+        if !normal(item.name) && lookup(before, item.name) == ZERO { claim(mut names, item.name) }
     }
-    names.sort()
-    for i in 0..names.len() {
-        if i > 0 && names[i] == names[i - 1] { fail refusal("case-insensitive ref collision") }
-        let path = names[i].clone()
-        while path.contains("/") {
-            let at = path.rfind("/") ?? 0
-            path = path[0..at].clone()
-            let found = try names.binary_search(path)
-            if found.is_ok() { fail refusal("ref directory collision") }
+    for item in wanted {
+        if lookup(actual, item.name) != ZERO { claim(mut names, item.name) }
+    }
+    let out = Settled { view: [], held: [] }
+    for item in wanted {
+        let present = lookup(actual, item.name) != ZERO
+        // A branch this keeper did not derive already has the name of a conflict ref.
+        let foreign = present && !normal(item.name) && lookup(before, item.name) == ZERO
+        if foreign || (!present && collides(names, item.name)) { out.held.push(item.clone()) }
+        else {
+            if !present { claim(mut names, item.name) }
+            out.view.push(item.clone())
         }
     }
+    out
+}
+
+// Held tips need a ref of their own, or gc could take them. The list is for `gitd sync status`.
+priv fn anchor(repo: git.Repo, held: Vec<Named>)
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let existing: Vec<str> = []
+    for r in gitd.refs.list(repo, true)? {
+        if !r.name.starts_with(HELD_PREFIX) { continue }
+        existing.push(r.name.clone())
+        let target = r.name[HELD_PREFIX.len()..r.name.len()].clone()
+        if (held.find { item => item.oid == target }).is_none() {
+            apply_change(repo, r.name, oid(target)?, git.Oid.zero(.Sha1), false)?
+        }
+    }
+    for item in held {
+        let name = "$HELD_PREFIX${item.oid}"
+        if existing.contains(name) { continue }
+        apply_change(repo, name, git.Oid.zero(.Sha1), oid(item.oid)?, false)?
+        existing.push(name)
+    }
+    let path = "${sync_dir(repo)}/$HELD_FILE"
+    let text = std.json.encode(held.map { item => item.name.clone() })
+    let old = bounded(path, MAX_JOURNAL)?
+    if held.is_empty() {
+        if old.is_some() { std.sys.Fs.remove(path)? }
+    } else if old != .Some(text.clone()) {
+        std.sys.Fs.write_atomic(path, text)?
+    }
+}
+
+/// Names of the refs this keeper is holding back because of a name collision.
+pub fn held_refs(root: str, repo: str) -> Vec<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let .Some(text) = bounded("$root/repos/$repo.git/gitd/$HELD_FILE", MAX_JOURNAL)? else { return [] }
+    std.json.decode<Vec<str>>(text) catch { _ => fail refusal("invalid held ref list") }
 }
 
 priv fn plan(actual: Vec<Named>, before: Vec<Named>, wanted: Vec<Named>) -> Vec<Change> {
@@ -467,8 +532,9 @@ priv fn reconcile(repo: git.Repo, node: gitd.syncstate.Node, incoming: Option<gi
     let base = old.clone()
     capture(repo, node, mut base, actual, before)?
     let state = if incoming is .Some(remote) { gitd.syncstate.merge(base, remote)? } else { base.clone() }
-    let wanted = projection(repo, node, state)?
-    ensure_names(wanted, actual, before)?
+    let settled = settle(projection(repo, node, state)?, actual, before)?
+    anchor(repo, settled.held)?
+    let wanted = settled.view.clone()
     let changes = plan(actual, before, wanted)
     if changes.is_empty() && state == old && !ref_id(repo, STATE_REF)?.is_zero() { return }
     verify(repo, state)?

@@ -76,7 +76,32 @@ def push_over_conflict():
     assert not contains(a, y) and not contains(b, y)
 
 
-SECTIONS = [push_over_conflict]
+def name_collisions():
+    for first, second in (("feature", "feature/x"), ("Topic", "topic")):
+        a, b, base = pair("names-" + first.lower())
+        turn(False)
+        u, v, w = commit(base), commit(base), commit(base)
+        one, two = f"refs/heads/{first}", f"refs/heads/{second}"
+        a.push(u, one)
+        b.push(v, two)
+        captured(a, one, u)
+        captured(b, two, v)
+        a.push(w, "refs/heads/other")
+        turn(True)
+        converged(w, "refs/heads/other")
+        assert a.ref(one) == u and b.ref(two) == v and not a.ref(two)
+        assert a.ref(f"refs/gitd/held/{v}") == v
+        git("gc", "--quiet", "--prune=now", cwd=a.bare())
+        # Removing the blocker lets the held branch in.
+        git("push", "-q", a.url(), ":" + one, cwd=src)
+        a.now()
+        wait(lambda: a.ref(two) == v and b.ref(two) == v and not b.ref(one))
+        assert not a.ref(f"refs/gitd/held/{v}")
+        for node in nodes:
+            node.stop()
+
+
+SECTIONS = [push_over_conflict, name_collisions]
 
 ran = 0
 for test in SECTIONS:
