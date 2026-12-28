@@ -189,3 +189,21 @@ priv fn schedule(initial: u64) fails { gitd.Error } {
 test "dotted joins equal explicit tombstones across 20000 random schedules" {
     for n in 1..=20_000 { schedule(n * 100_003)? }
 }
+
+test "a record refused for size leaves the writer's context where it was" {
+    let s = State.new()
+    let node = writer(1)?
+    let pad = ""
+    for i in 0..999 { pad.push(if i % 200 == 199 { "/" } else { "x" }) }
+    let refused = false
+    for n in 0..20_000 {
+        let added: Option<()> = try record(mut s, node, "refs/heads/$pad-$n", .Some(tip(n)?), [])
+        if added.is_none() {
+            assert s.context[0].1 == n
+            assert s.names().len() == n
+            refused = true
+            break
+        }
+    }
+    assert refused
+}
