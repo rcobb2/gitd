@@ -470,10 +470,13 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
     let path = "${sync_dir(repo)}/sync-journal"
     let .Some(text) = bounded(path, MAX_JOURNAL)? else { return }
     let journal = std.json.decode<Journal>(text) catch { _ => fail refusal("invalid sync journal") }
+    let failed_ref = ""
     if !journal.finish {
         let base = gitd.syncstate.decode(journal.base)?
         let merged = gitd.syncstate.decode(journal.state)?
         let raced: Vec<Named> = []
+        // Refs that cannot be written now, such as one behind a stale stock Git lock.
+        let stuck: Vec<Named> = []
         for change in journal.changes {
             let old = oid(change.old)?
             let new = oid(change.new)?
@@ -484,7 +487,10 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
                 if applied.is_some() { continue }
                 let current = ref_id(repo, change.name)?
                 if current == new { continue }
-                if current == old { fail refusal("cannot apply sync ref update") }
+                if current == old {
+                    stuck.push(Named { name: change.name.clone(), oid: current.to_hex() })
+                    continue
+                }
                 raced.push(Named { name: change.name.clone(), oid: current.to_hex() })
             } else {
                 raced.push(Named { name: change.name.clone(), oid: current.to_hex() })
@@ -495,8 +501,9 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
             let .Some(change) = journal.changes.find { c => c.name == edit.name } else { continue }
             record_local(repo, node, mut base, edit.name, change.old, edit.oid, [], [])?
         }
+        if !raced.is_empty() { journal.state = gitd.syncstate.encode(gitd.syncstate.merge(base, merged)?) }
+        for edit in stuck { raced.push(edit.clone()) }
         if !raced.is_empty() {
-            journal.state = gitd.syncstate.encode(gitd.syncstate.merge(base, merged)?)
             raced.sort_by { a, b => std.text.cmp(a.name, b.name) }
             let view: Vec<Named> = []
             for item in journal.view {
@@ -512,10 +519,13 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
         journal.changes.clear()
         journal.base = ""
         save_journal(path, journal)?
+        if !stuck.is_empty() { failed_ref = stuck[0].name.clone() }
     }
     save_state(repo, journal.state)?
     std.sys.Fs.write_durable("${sync_dir(repo)}/sync-view", std.json.encode(journal.view), .Stable)?
     std.sys.Fs.remove(path)?
+    // Reported only now: the journal must not wedge capture and every other ref.
+    if !failed_ref.is_empty() { fail refusal("cannot apply sync ref update: $failed_ref") }
 }
 
 priv fn reconcile(repo: git.Repo, node: gitd.syncstate.Node, incoming: Option<gitd.syncstate.State>)
@@ -728,11 +738,12 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         let w = signal_text(root, "wake")
         if now >= retry && (now >= next || p != push || w != woke) {
             if p != push && sent_repo(p) is .Some(name) {
-                let _: Option<str> = try {
+                let _: Option<()> = try {
                     let repo = gitd.repo.open(root, name)?
                     reconcile(repo, node, .None)?
-                    control(peer, "_gitd/notify", .Some(name))?
                 }
+                // Tell the peer even if one ref could not be applied here: the capture is saved.
+                let _: Option<str> = try control(peer, "_gitd/notify", .Some(name))
             }
             push = p
             woke = w

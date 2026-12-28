@@ -144,7 +144,23 @@ def broken_repo_does_not_block_secrets():
     assert "collision" in b.status(a.name)["error"]
 
 
-SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks, broken_repo_does_not_block_secrets]
+def stuck_ref():
+    a, b, base = pair("stuck")
+    lock = b.bare() / "refs/heads/x.lock"
+    lock.touch()
+    u, v = commit(base), commit(base)
+    a.push(u, "refs/heads/x")
+    wait(lambda: "cannot apply sync ref update" in b.status(a.name)["error"])
+    b.push(v, "refs/heads/y")
+    a.now()
+    wait(lambda: a.ref("refs/heads/y") == v, 60)
+    assert a.ref("refs/heads/x") == u
+    lock.unlink()
+    b.now()
+    wait(lambda: b.ref("refs/heads/x") == u, 60)
+
+
+SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks, broken_repo_does_not_block_secrets, stuck_ref]
 
 ran = 0
 for test in SECTIONS:
