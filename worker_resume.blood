@@ -295,7 +295,7 @@ fn sweep_locked(ctx: Ctx, repo: str, prune: str) -> SweepResult
         if !stale_ref(ctx, name, busy, records, remote) { continue }
         // A branch with commits the keeper lacks stays, whatever the records say.
         if name.starts_with("refs/heads/") && !is_ancestor(store, parts[1], remote_oid(remote, name))? { continue }
-        let _ = git(store, ["update-ref", "-d", name.clone(), parts[1].clone()])?
+        let _ = git(store, ["update-ref", "--no-deref", "-d", name.clone(), parts[1].clone()])?
         removed.push(name)
     }
     let _ = net(store, ["gc", "--quiet", "--prune=$prune"])?

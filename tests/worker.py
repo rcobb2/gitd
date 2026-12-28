@@ -153,6 +153,13 @@ def vanishing_records():
         for _ in range(150): run(GITD, "--root", root, "worker", "ps")
     finally: stop.set(); [t.join() for t in ts]
 
+def sweep_after_plain_fetch():
+    """A plain `git fetch` adds origin/HEAD, a symbolic ref; sweep must remove it and not its target."""
+    root = TMP / "sweep"; root.mkdir(); (root / "config").write_text(f"node = sweep\npeer = k=http://localhost:{PORT}\n")
+    d = run(GITD, "--root", root, "worker", "start", "proj", "--task", "t").out.strip().splitlines()[-1]
+    run("git", "fetch", "-q", cwd=d); run("git", "remote", "set-head", "origin", "-a", cwd=d); run(GITD, "--root", root, "worker", "close", cwd=d); run(GITD, "--root", root, "worker", "sweep", "proj")
+    store = root / "work/proj/store.git"; assert git("for-each-ref", cwd=store) == "" and not (store / "refs/remotes/origin/HEAD").exists()
+
 def autosave():
     probe, stopf = TMP / "auto", TMP / "auto.stop"
     script = (f'printf %s "$GITD_BRANCH" > {probe}; i=0; while [ ! -e {stopf} ]; do i=$((i+1)); echo $i > counter; '
@@ -497,7 +504,7 @@ def close_together():
             out, err = p.communicate(timeout=180); assert p.returncode == 0, (out + err).decode()
     assert leftovers(root) == [] and ps(root) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
 passed, failed, skipped = 0, [], []
 try:
     setup()
