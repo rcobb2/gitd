@@ -1,0 +1,98 @@
+namespace gitd.pkt
+
+priv const MAX_PACKET: u64 = 65520
+priv const MAX_DATA: u64 = MAX_PACKET - 4
+priv const READ_SIZE: u64 = 65536
+
+pub enum Packet { Data { bytes: Vec<u8> }, Flush, Delim, ResponseEnd, Eof }
+
+pub fn put(mut out: std.bytes.Bytes, data: [u8]) fails { gitd.Error } {
+    if data.len > MAX_DATA { fail gitd.Error.Protocol { msg: "pkt-line too long" } }
+    out.push_hex(data.len + 4, 4, .Lower)
+    out.push_bytes(data)
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, data: str) fails { gitd.Error } {
+    put(mut out, data)?
+}
+
+pub fn flush(mut out: std.bytes.Bytes) { out.push_str("0000") }
+pub fn delim(mut out: std.bytes.Bytes) { out.push_str("0001") }
+
+pub fn band(mut out: std.bytes.Bytes, channel: u8, data: [u8]) fails { gitd.Error } {
+    if channel < 1 || channel > 3 { fail gitd.Error.Protocol { msg: "invalid side-band channel" } }
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min<u64>(data.len - at, MAX_DATA - 1)
+        out.push_hex(n + 5, 4, .Lower)
+        out.push_byte(channel)
+        out.push_bytes(data[at..at + n])
+        at += n
+    }
+}
+
+pub struct Reader {
+    priv buf: std.bytes.Bytes,
+    priv at: u64,
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buf: std.bytes.Bytes.with_capacity(READ_SIZE), at: 0 }
+}
+
+priv fn refill(mut r: Reader, need: u64) -> bool needs { gitd.In } fails { std.sys.IoError } {
+    if r.buf.len() - r.at >= need { return true }
+    if r.at > 0 {
+        r.buf.consume(r.at)
+        r.at = 0
+    }
+    while r.buf.len() < need {
+        if gitd.In.read(mut r.buf, READ_SIZE - r.buf.len())? == 0 { return false }
+    }
+    true
+}
+
+priv fn packet_length(header: [u8]) -> u64 fails { gitd.Error } {
+    let n: u64 = 0
+    for byte in header {
+        let digit = if byte >= 48 && byte <= 57 { byte - 48 }
+            else if byte >= 65 && byte <= 70 { byte - 55 }
+            else if byte >= 97 && byte <= 102 { byte - 87 }
+            else { fail gitd.Error.Protocol { msg: "invalid pkt-line length" } }
+        n = n * 16 + digit.to_u64()
+    }
+    if n == 3 || n > MAX_PACKET { fail gitd.Error.Protocol { msg: "invalid pkt-line length" } }
+    n
+}
+
+pub fn Reader.next(mut r: Reader) -> Packet needs { gitd.In } fails { gitd.Error, std.sys.IoError } {
+    if !refill(mut r, 4)? {
+        if r.buf.len() == 0 { return .Eof }
+        fail gitd.Error.Protocol { msg: "truncated pkt-line header" }
+    }
+    let n = packet_length(r.buf.view_range(r.at, r.at + 4))?
+    r.at += 4
+    match n {
+        0 => .Flush,
+        1 => .Delim,
+        2 => .ResponseEnd,
+        _ => {
+            let len = n - 4
+            if !refill(mut r, len)? { fail gitd.Error.Protocol { msg: "truncated pkt-line body" } }
+            let bytes = Vec.with_capacity<u8>(len)
+            bytes.push_bytes(r.buf.view_range(r.at, r.at + len))
+            r.at += len
+            .Data { bytes }
+        },
+    }
+}
+
+pub fn Reader.read_rest(mut r: Reader, mut into: std.bytes.Bytes, max: u64) -> u64 needs { gitd.In } fails { std.sys.IoError } {
+    let n = std.num.min<u64>(r.buf.len() - r.at, max)
+    if n > 0 || max == 0 {
+        into.push_bytes(r.buf.view_range(r.at, r.at + n))
+        r.at += n
+        return n
+    }
+    gitd.In.read(mut into, max)?
+}

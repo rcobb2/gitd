@@ -1,0 +1,61 @@
+namespace gitd.httpd
+
+test "HTTP parses a decoded path and preserves the query and header order" {
+    let head = parse_head(b"GET /team/%75.git/info/refs?service=git-upload-pack&x=%2F HTTP/1.1\r\nHost: local\r\nGit-Protocol:\t version=2 \t\r\nX-Value: one\r\nx-value: two\r\n\r\n")?
+    assert head.req.method == "GET"
+    assert head.req.path == "/team/u.git/info/refs"
+    assert head.req.query == "service=git-upload-pack&x=%2F"
+    assert head.req.header("git-protocol") is .Some(v) && v == "version=2"
+    assert head.req.headers.len() == 4
+    assert head.framing is .Fixed { left: 0 }
+}
+
+test "HTTP refuses ambiguous framing and malformed headers" {
+    for raw in [
+        "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\n Content-Length: 0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nContent-Length : 0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 0, 0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\rX: val\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: local\r\nhOsT: other\r\n\r\n",
+        "POST / HTTP/1.1\r\nX-Value: no-host\r\n\r\n",
+    ] {
+        assert (try parse_head(raw)) is .Err(.Bad)
+    }
+}
+
+test "HTTP requires an origin-form target with safe path segments" {
+    for raw in ["/a%2fb", "/a%5cb", "/a/%00", "/a/..", "/a/.%2e/b", "/a/%", "//../b", "/a#bad", "http://local/a"] {
+        assert (try request_target(raw)) is .Err(.Bad)
+    }
+}
+
+test "HTTP only enables continue for a nonempty, HTTP 1.1 body" {
+    let fixed = parse_head(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 12\r\nContent-Encoding: GZIP\r\nExpect: 100-Continue\r\n\r\n")?
+    assert fixed.expect && fixed.gzip && fixed.framing is .Fixed { left: 12 }
+    let empty = parse_head(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")?
+    assert !empty.expect
+    assert (try parse_head(b"POST / HTTP/1.0\r\nExpect: 100-continue\r\n\r\n")) is .Err(.Expectation)
+    assert (try parse_head(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n")) is .Err(.Bad)
+}
+
+test "HTTP enforces the field count" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("GET / HTTP/1.1\r\nHost: local\r\n")
+    for _ in 0..64 { wire.push_str("X-Field: a\r\n") }
+    wire.push_str("\r\n")
+    assert (try parse_head(wire.view_of())) is .Err(.TooLarge)
+}
+
+test "HTTP chunk size checks overflow and parses quoted extensions" {
+    assert chunk_size(b"Ab; k=\"v\\\"w\"; other=token")? == 171
+    assert chunk_size(b"FFFFFFFFFFFFFFFF")? == std.u64.MAX
+    for raw in ["10000000000000000", "", "+3", "3;", "3;ext=", "3;ext=\"oops", "3 nope", "3 "] {
+        assert (try chunk_size(raw)) is .Err(.Bad)
+    }
+}

@@ -1,0 +1,65 @@
+namespace gitd.pkt
+
+test "pkt controls and data including an empty data line" {
+    let data = std.bytes.Bytes.new()
+    put_str(mut data, "hello")?
+    put(mut data, b"")?
+    flush(mut data)
+    delim(mut data)
+    data.push_str("0002")
+    provide { gitd.In.Memory(move data) } {
+        let r = Reader.new()
+        assert r.next()? is .Data { bytes } && bytes.view_of() == b"hello"
+        assert r.next()? is .Data { bytes } && bytes.len() == 0
+        assert r.next()? is .Flush
+        assert r.next()? is .Delim
+        assert r.next()? is .ResponseEnd
+        assert r.next()? is .Eof
+    }
+}
+
+test "pkt hostile lengths and premature EOF" {
+    for source in ["0003", "000G", "fff1", "ffff", "003", "0006x"] {
+        let data = std.bytes.Bytes.new()
+        data.push_str(source)
+        provide { gitd.In.Memory(move data) } {
+            let r = Reader.new()
+            let bad = try { let _ = r.next()?; false } catch {
+                gitd.Error.Protocol { .. } => true,
+                e => fail e,
+            }
+            assert bad
+        }
+    }
+}
+
+test "pkt sideband splits at the largest legal packet" {
+    let payload = Vec.filled<u8>(65516, 120)
+    let data = std.bytes.Bytes.new()
+    band(mut data, 2, payload.view_of())?
+    assert data.view_range(0, 5) == b"fff0\x02"
+    provide { gitd.In.Memory(move data) } {
+        let r = Reader.new()
+        assert r.next()? is .Data { bytes } && bytes.len() == 65516 && bytes[0] == 2
+        assert r.next()? is .Data { bytes } && bytes.view_of() == b"\x02x"
+        assert r.next()? is .Eof
+    }
+}
+
+test "pkt read_rest preserves the buffered raw tail and then streams" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("0000")
+    let body = Vec.filled<u8>(65537, 120)
+    data.push_bytes(body.view_of())
+    provide { gitd.In.Memory(move data) } {
+        let r = Reader.new()
+        assert r.next()? is .Flush
+        let out = std.bytes.Bytes.new()
+        assert r.read_rest(mut out, 0)? == 0
+        assert r.read_rest(mut out, 1)? == 1
+        assert r.read_rest(mut out, 65537)? == 65531
+        assert r.read_rest(mut out, 10)? == 5
+        assert r.read_rest(mut out, 10)? == 0
+        assert out.view_of() == body.view_of()
+    }
+}
