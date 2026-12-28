@@ -273,16 +273,46 @@ priv fn lookup(view: Vec<Named>, name: str) -> str {
     ZERO.clone()
 }
 
+// A local change supersedes what this keeper was showing under the name, and whatever the new value
+// contains. A version it was not showing there (the other side of a conflict) stays one, unless its
+// conflict ref was deleted too: otherwise an ordinary push would silently drop acknowledged work.
+priv fn record_local(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncstate.State, name: str,
+    old: str, new: str, actual: Vec<Named>, before: Vec<Named>) needs { Git } fails { gitd.Error, std.sys.IoError } {
+    let value: Option<git.Oid> = if new == ZERO { .None } else { .Some(oid(new)?) }
+    let siblings = state.siblings(name)
+    let shown: Vec<git.Oid> = []
+    for text in [old.clone(), new.clone()] {
+        if text != ZERO { shown.push(oid(text)?) }
+    }
+    let probe = siblings.clone()
+    for id in shown { probe.push(gitd.syncstate.Entry { oid: .Some(id), clock: [], author: node.clone() }) }
+    let edges = ancestry(repo, name, probe)?
+    let dismissed: Vec<gitd.syncstate.Entry> = []
+    for side in gitd.syncstate.resolve(siblings, node, { a, b => ancestor(edges, a, b) }).conflicts {
+        let label = conflict_name(name, side.label)
+        let .Some(id) = side.entry.oid else { continue }
+        if lookup(before, label) == id.to_hex() && lookup(actual, label) == ZERO { dismissed.push(side.entry.clone()) }
+    }
+    let beside: Vec<gitd.syncstate.Entry> = []
+    for entry in siblings {
+        let .Some(id) = entry.oid else { continue }
+        if dismissed.contains(entry) { continue }
+        if (shown.find { s => s == id || ancestor(edges, id, s) }).is_none() { beside.push(entry.clone()) }
+    }
+    gitd.syncstate.record_beside(mut state, node, name, value, beside)?
+}
+
 priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncstate.State, actual: Vec<Named>, before: Vec<Named>)
     needs { Git } fails { gitd.Error, std.sys.IoError } {
     for item in actual {
-        if normal(item.name) && lookup(before, item.name) != item.oid {
-            gitd.syncstate.record(mut state, node, item.name, .Some(oid(item.oid)?))?
+        let old = lookup(before, item.name)
+        if normal(item.name) && old != item.oid {
+            record_local(repo, node, mut state, item.name, old, item.oid, actual, before)?
         }
     }
     for item in before {
         if normal(item.name) && lookup(actual, item.name) == ZERO {
-            gitd.syncstate.record(mut state, node, item.name, .None)?
+            record_local(repo, node, mut state, item.name, item.oid, ZERO, actual, before)?
         }
     }
     for name in gitd.syncstate.changed_refs(gitd.syncstate.State.new(), state) {
@@ -397,9 +427,8 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
         }
         for edit in raced {
             if !normal(edit.name) { continue }
-            let id = oid(edit.oid)?
-            let value: Option<git.Oid> = if id.is_zero() { .None } else { .Some(id) }
-            gitd.syncstate.record(mut base, node, edit.name, value)?
+            let .Some(change) = journal.changes.find { c => c.name == edit.name } else { continue }
+            record_local(repo, node, mut base, edit.name, change.old, edit.oid, [], [])?
         }
         if !raced.is_empty() {
             journal.state = gitd.syncstate.encode(gitd.syncstate.merge(base, merged)?)

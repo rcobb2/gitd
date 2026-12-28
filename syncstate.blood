@@ -88,6 +88,40 @@ pub fn record(mut s: State, node: Node, ref_name: str, oid: Option<git.Oid>) fai
     write_ref(mut s, ref_name, [Entry { oid, clock: next, author: node.clone() }])?
 }
 
+/// Like `record`, but the `beside` siblings stay as concurrent versions: whoever made the change
+/// had not taken them in. This writer's own entries are always superseded.
+pub fn record_beside(mut s: State, node: Node, ref_name: str, oid: Option<git.Oid>, beside: [Entry]) fails { gitd.Error } {
+    if !valid_ref(ref_name) { fail malformed() }
+    if oid is .Some(id) {
+        if !valid_oid(id) { fail malformed() }
+    }
+    let siblings = s.siblings(ref_name)
+    let clock: Vec<(str, u64)> = []
+    let kept: Vec<Entry> = []
+    let floor: u64 = 0
+    for i in 0..siblings.len() {
+        let entry = siblings[i]
+        floor = std.num.max(floor, counter(entry.clock, node.id))
+        if entry.author.id != node.id && among(entry, beside) { kept.push(entry.clone()) }
+        else { clock = join_clock(clock, entry.clock)? }
+    }
+    let next = tick(move clock, node, floor)?
+    let remaining: Vec<Entry> = []
+    for entry in kept {
+        if !covers(next, entry.clock) { remaining.push(entry.clone()) }
+    }
+    remaining.push(Entry { oid, clock: next, author: node.clone() })
+    remaining.sort_by { a, b => std.text.cmp(a.author.id, b.author.id) }
+    write_ref(mut s, ref_name, move remaining)?
+}
+
+priv fn among(entry: Entry, list: [Entry]) -> bool {
+    for i in 0..list.len {
+        if list[i] == entry { return true }
+    }
+    false
+}
+
 /// Merge two whole snapshots, retaining maximal versions. A limit error leaves both inputs
 /// usable. Algebraic laws apply to valid writer histories that fit the representation.
 pub fn merge(a: State, b: State) -> State fails { gitd.Error } {
