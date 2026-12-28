@@ -497,6 +497,7 @@ priv fn inspect(mut store: gitd.objread.Store, oid: git.Oid) -> Option<git.refs.
 /// are unreadable or point at missing objects are left out. `refs/gitd/` only when asked for.
 pub fn list(repo: git.Repo, include_internal: bool) -> Vec<git.refs.Ref>
     needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if !(repo.object_format()? is .Sha1) { fail gitd.Error.Refused { msg: "only SHA-1 repositories are supported" } }
     let all = merged(repo)?
     // Opened after the refs are read, so it sees every pack their objects were written to. This
     // store holds its packs open: a `git repack` that unlinks them cannot make refs disappear.
