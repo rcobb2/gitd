@@ -319,6 +319,24 @@ test "unshallow gives back boundaries that no want reaches" {
     }
 }
 
+test "a wanted commit is sent although the client lists it as a boundary" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-boundary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+        let _ = git_ok(dir, ["commit", "-q", "--allow-empty", "-m", "base"])?
+        let _ = git_ok(dir, ["commit", "-q", "--allow-empty", "-m", "tip"])?
+        let tip = git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD"])?)?
+        let tree = git.Oid.parse(git_ok(dir, ["rev-parse", "HEAD^{tree}"])?)?
+        let repo = git.open(dir)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        let p = plan(repo, mut store, Want { wants: [tip], client_shallow: [tip], blob_none: true })?
+        assert p.objects.len() == 2 && p.objects.contains(tip) && p.objects.contains(tree)
+    }
+}
+
 test "want tags, trees and blobs with blob:none; reject broken push edges" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("reach-objects")?

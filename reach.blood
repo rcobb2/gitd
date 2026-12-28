@@ -414,7 +414,8 @@ pub fn plan(repo: git.Repo, mut store: gitd.objread.Store, w: Want) -> Plan
 
     let have = Walk { seen: std.SecureMap.with_key(key) }
     have.roots(w.haves)?
-    for id in client.keys_view() { queue(mut have.pending, Edge { oid: id.oid, kind: .Some(.Commit) })? }
+    // A client boundary only cuts history. It is not a have: a partial clone can list a boundary whose
+    // commit it lacks and then ask for that very commit.
     // Under blob:none, a have's tree entry does not prove the client has the
     // blob itself. It may be explicitly requested even when its tree is known.
     have.run(mut store, client, empty_kinds, empty_ids, .Have, w.blob_none)?
