@@ -1,0 +1,135 @@
+namespace gitd.publish
+
+fn parsed(text: str) -> Vec<Remote> fails { gitd.Error } {
+    remotes(gitd.config.parse(text)?)?
+}
+
+fn refusal(text: str) -> str {
+    try {
+        let _ = parsed(text)?
+        ""
+    } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => msg,
+    }
+}
+
+test "urls that carry a secret or start a helper are refused" {
+    let refused: Vec<str> = [
+        "https://u:p@example.invalid/r", "https://user@example.invalid/r", "https://example.invalid/r?access=1",
+        "ext::sh -c x", "ext::sh", "fd::3", "git://example.invalid/r", "http://example.invalid/r",
+        "http://127.0.0.1.example.invalid/r", "http://localhost@example.invalid/r", "ssh://a:b@example.invalid/r",
+        "-x:y", "ssh://-x/r", "user:pw@example.invalid:r", "h:-r", "/a/b", "file://other/r", "https://a%2eb/r",
+        "https://[::1/r", "c:\\repo",
+    ]
+    assert refused.all({ u => url_problem(u) is .Some(_) })
+    let accepted: Vec<str> = [
+        "https://example.invalid/o/r.git", "https://example.invalid:8443/r", "ssh://git@example.invalid/o/r",
+        "git@example.invalid:o/r.git", "host:r", "[::1]:r", "http://127.0.0.1:9/r", "http://localhost/r",
+        "file:///srv/r.git",
+    ]
+    assert accepted.all({ u => url_problem(u) is .None })
+}
+
+test "remote lines become settings, with line numbers on errors" {
+    let got = parsed("remote.a/b = file:///r\nremote.a/b.name = gh\nremote.a/b.follow = remote\nremote.a/b.branches = main, release/*\nremote.a/b.fetch_seconds = 0\nremote.c = host:c\n")?
+    assert(got.len() == 2)
+    assert(got[0].repo == "a/b")
+    assert(got[0].name == "gh")
+    assert(got[0].follow == .Remote)
+    assert(got[0].fetch_seconds == 0)
+    assert(got[0].allows("release/1/2") && got[0].allows("main") && !got[0].allows("master"))
+    assert(got[1].name == "origin")
+    assert(got[1].fetch_seconds == 300)
+    assert(got[1].allows("master") && !got[1].allows("dev"))
+    assert(refusal("remote = file:///r\n").contains("config line 1:"))
+    assert(refusal("remote.a = file:///r\n\nremote.a = file:///s\n").contains("config line 3:"))
+    assert(refusal("remote.a.follow = remote\n").contains("config line 1:"))
+    assert(refusal("remote.a = file:///r\nremote.a.branches = a b\n").contains("config line 2:"))
+    assert(refusal("peer = box=http://box\nremote.a = file:///r\nremote.a.name = box\n").contains("config line 3:"))
+}
+
+test "reserved branches are never allowed, whatever the pattern" {
+    let r = parsed("remote.a = file:///r\nremote.a.branches = *\n")?[0].clone()
+    assert(r.allows("anything/at/all"))
+    assert(!r.allows("agent/m/w/t") && !r.allows("conflict/origin/main"))
+    assert(matches("a*c*e", "abcde") && matches("*", "") && !matches("a*c", "abcd") && !matches("main", "mainx"))
+}
+
+test "outside text is scrubbed of credentials and control characters" {
+    let got = scrub("see https://bob:pw@h.invalid/p and https://h.invalid/q?k=1 \u{1b}[31m")
+    assert(got == "see https://***@h.invalid/p and https://h.invalid/q?*** [31m")
+    assert(scrub("token ${"gh"}p_abc end") == "token *** end")
+}
+
+test "file names that hold credentials" {
+    let secrets: Vec<str> = [".env", "a/.env.production", "x/id_rsa", "k.P12", "home/.aws/credentials", ".netrc"]
+    assert secrets.all({ u => secret_name(u) })
+    let ordinary: Vec<str> = [".env.example", "id_rsa.pub", "environment", "cert.pem", "credentials", "a.env.md"]
+    assert ordinary.all({ u => !secret_name(u) })
+}
+
+test "raw log records become added files" {
+    let got = added_files([
+        "\u{1}c1", "\n:000000 100644 0 aaa A", "one", ":100644 000000 bbb 0 D", "gone",
+        ":000000 160000 0 ccc A", "sub", "\u{1}c2", "\n:100644 100755 aaa ddd M", ":odd name",
+    ])
+    assert(got.len() == 2)
+    assert(got[0].path == "one")
+    assert(got[0].blob == "aaa")
+    assert(got[1].commit == "c2")
+    assert(got[1].path == ":odd name")
+}
+
+test "rejected refs and lost races are recognised" {
+    let got = rejections("To x\n!\tabc:refs/heads/main\t[rejected] (stale info)\n*\tabc:refs/heads/b\t[new branch]\nDone\n")
+    assert(got.len() == 1)
+    assert(got[0].0 == "refs/heads/main")
+    assert(lost_race(got[0].1))
+    assert(!lost_race("[remote rejected] (pre-receive hook declined)"))
+}
+
+test "repository names from URLs" {
+    assert(name_from_url("https://h.invalid/o/r.git") == .Some("r"))
+    assert(name_from_url("git@h.invalid:r/") == .Some("r"))
+    assert(name_from_url("file:///a/..") == .None)
+}
+
+fn sh(cwd: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
+    let all: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for a in args { all.push(a.clone()) }
+    gitd.gitcmd.text(cwd, all)?
+}
+
+test "tick fetches what is due, backs off from a broken remote and never fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try tmp.close() }
+        let base: str = tmp.path().clone()
+        let root = "$base/root"
+        std.sys.Fs.make_dir_all(root)?
+        sh(base, ["init", "-q", "--bare", "-b", "main", "remote.git"])?
+        sh(base, ["init", "-q", "-b", "main", "work"])?
+        sh("$base/work", ["commit", "-q", "--allow-empty", "-m", "one"])?
+        sh("$base/work", ["push", "-q", "$base/remote.git", "main"])?
+        gitd.repo.init(root, "x")?
+        std.sys.Fs.write("$root/config", std.bytes.of_str("remote.x = file://$base/remote.git\nremote.x.fetch_seconds = 100\nremote.gone = file://$base/none\n"))?
+        tick(root, 1000)
+        let site = open_site(root, "x")?
+        assert(sh(site.dir, ["rev-parse", "main"])? == sh("$base/work", ["rev-parse", "main"])?)
+        assert(load_state(site)?.next_try == 1100)
+        sh("$base/work", ["commit", "-q", "--allow-empty", "-m", "two"])?
+        sh("$base/work", ["push", "-q", "$base/remote.git", "main"])?
+        tick(root, 1050)
+        assert(load_state(site)?.last_attempt == 1000)
+        std.sys.Fs.rename("$base/remote.git", "$base/away.git")?
+        tick(root, 1100)
+        let broken = load_state(site)?
+        assert(broken.failures == 1)
+        assert(broken.next_try >= 1200 && !broken.error.is_empty())
+        tick(root, broken.next_try)
+        assert(load_state(site)?.next_try - broken.next_try > broken.next_try - 1100)
+        std.sys.Fs.write("$root/config", std.bytes.of_str("remote.x = ext::sh\n"))?
+        tick(root, 99_999)
+    }
+}
