@@ -1,10 +1,10 @@
 """Randomized keeper model test: python3 -I tests/sync_model.py BIN [--seed N] [--rounds N] [--ops N].
 
-Three keepers take random pushes, force-pushes, deletes, tag moves, stock edits, restarts, gc and
-link failures. The reference model is a set of required commits: an acknowledged commit stays
+Three keepers take random pushes, force-pushes, deletes, tag moves, stock edits, restarts, restores,
+gc and link failures. The reference model is a set of required commits: an acknowledged commit stays
 required until a user replaces it while looking at a ref that contains it. After every batch the
 links return and every keeper must agree, stop writing, and still reach every required commit from
-a branch, a conflict branch or a held ref (`refs/gitd/kept/` does not count).
+a live branch or its visible conflict sides (or a public tag for a tag write). Internal refs never count.
 """
 import argparse
 import contextlib
@@ -18,6 +18,7 @@ parser.add_argument("binary", type=pathlib.Path)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--rounds", type=int, default=6)
 parser.add_argument("--ops", type=int, default=14)
+parser.add_argument("--connected", action="store_true", help="skip simulated outages and restores")
 opts = parser.parse_args()
 
 here = pathlib.Path(__file__).resolve().with_name("sync.py").read_text()
@@ -30,9 +31,11 @@ links = {(x.name, y.name): Proxy(y.tail) for x in nodes for y in nodes if x != y
 for x in nodes:
     x.configure({y.name: links[x.name, y.name] for y in nodes if x != y})
 
-BRANCHES = ["refs/heads/main", "refs/heads/b", "refs/heads/t", "refs/heads/t/u", "refs/heads/T"]
+BRANCHES = ["refs/heads/main", "refs/heads/b", "refs/heads/t/u", "refs/heads/topic", "refs/heads/feature"]
 TAGS = ["refs/tags/v"]
-required, parents, trace = set(), {}, []
+required, parents, trace, absent = {}, {}, [], set()
+backups = {}
+restores = 0
 
 
 def new_commit(*base):
@@ -56,10 +59,10 @@ def refs(node):
     return dict(line.split(" ", 1) for line in out.splitlines())
 
 
-def replaced(old, new):
+def replaced(ref, old, new):
     """The user saw `old` under this name and put `new` (or nothing) there."""
     if old:
-        required.difference_update(ancestors(old) - (ancestors(new) if new else set()))
+        required.setdefault(ref, set()).difference_update(ancestors(old) - (ancestors(new) if new else set()))
 
 
 def change(node, ref, old, new, stock):
@@ -78,10 +81,37 @@ def change(node, ref, old, new, stock):
     return done.returncode == 0
 
 
+def backup(node):
+    path = tmp / f"backup-{node.name}"
+    node.stop()
+    shutil.copytree(node.root, path)
+    node.start()
+    backups[node.name] = path
+
+
+def restore(node):
+    global restores
+    # Do not erase the only copy of any newly acknowledged work in the test harness.
+    quiesce(f"before restoring {node.name}")
+    for key, link in links.items():
+        if node.name in key:
+            link.enabled = False
+    node.stop()
+    writer = (node.root / "node").read_text()
+    shutil.rmtree(node.root)
+    shutil.copytree(backups[node.name], node.root)
+    node.start()
+    assert (node.root / "node").read_text() != writer
+    trace.append(f"restore {node.name}")
+    restores += 1
+
+
 def operate():
     node = rng.choice(nodes)
     kind = rng.choices(["advance", "rewrite", "delete", "tag", "drop_conflict", "merge", "restart", "link",
-                        "gc", "now", "pause"], [30, 8, 8, 6, 6, 5, 6, 12, 3, 6, 10])[0]
+                        "restore", "gc", "now", "pause"],
+                       [30, 8, 8, 6, 6, 5, 0 if opts.connected else 6, 0 if opts.connected else 12,
+                        0 if opts.connected or restores else 5, 3, 6, 10])[0]
     if kind == "link":
         key = rng.choice(list(links))
         links[key].enabled = not links[key].enabled
@@ -92,6 +122,9 @@ def operate():
         trace.append(f"restart {node.name} hard={hard}")
         node.stop(hard=hard)
         node.start()
+        return
+    if kind == "restore":
+        restore(node)
         return
     if kind == "gc":
         trace.append(f"gc {node.name}")
@@ -109,7 +142,8 @@ def operate():
         if conflicts:
             ref = rng.choice(conflicts)
             if change(node, ref, have[ref], None, False):
-                replaced(have[ref], None)
+                _, kind, _, _, original = ref.split("/", 4)
+                replaced(f"refs/{kind}/{original}", have[ref], None)
         return
     ref = rng.choice(TAGS if kind == "tag" else BRANCHES)
     old = have.get(ref)
@@ -119,6 +153,8 @@ def operate():
         if not old:
             return
         new = None
+        stable = len(set(states())) == 1 and all(n.ref(ref) == old for n in nodes)
+        stable = stable and all(branch_values(n).get(ref) == {old} for n in nodes)
     elif kind == "merge":
         sides = [have[c] for c in conflicts if c.endswith("/" + ref[11:])]
         if not old or not sides:
@@ -129,21 +165,26 @@ def operate():
     else:
         new = new_commit(old) if old else new_commit(*([rng.choice(everything)] if everything else []))
     if change(node, ref, old, new, stock):
-        if old:
-            replaced(old, new)
+        replaced(ref, old, new)
         if new:
-            required.add(new)
+            required.setdefault(ref, set()).add(new)
+            absent.discard(ref)
+            if stock:
+                node.now()
+            captured(node, ref, new)
+        elif kind == "delete" and stable:
+            absent.add(ref)
 
 
 def states():
     return [git("rev-parse", "--verify", "--quiet", "refs/gitd/state", cwd=n.bare(), ok=None) for n in nodes]
 
 
-def visible(node):
+def visible(node, prefix):
     have = refs(node)
     seen = set()
     for name, oid in have.items():
-        if name.startswith(("refs/heads/", "refs/tags/", "refs/gitd/held/")):
+        if name.startswith(prefix):
             seen |= ancestors(oid)
     return seen
 
@@ -157,8 +198,6 @@ def branch_values(node):
             if parts[2] == "conflict":
                 name = "/".join(parts[:2] + parts[4:])
             out.setdefault(name, set()).add(oid)
-        elif name.startswith("refs/gitd/held/"):
-            out.setdefault("held", set()).add(oid)
     return out
 
 
@@ -169,36 +208,34 @@ def quiesce(batch):
         node.now()
     started = time.monotonic()
 
-    def agreed():
-        got = states()
-        return got[0] and len(set(got)) == 1
-
     deadline = started + 75
-    while not agreed() and time.monotonic() < deadline:
+    stable = None
+    while time.monotonic() < deadline:
+        got = states()
+        agreed = got[0] and len(set(got)) == 1
+        if agreed:
+            snapshot = (got, [refs_without_peers(n) for n in nodes])
+            if snapshot != stable:
+                stable, since = snapshot, time.monotonic()
+            elif time.monotonic() - since >= 4:
+                break
+        else:
+            stable = None
+        for node in nodes:
+            node.now()
         time.sleep(1)
-        for node in nodes:
-            node.now()
-    assert agreed(), f"batch {batch}: states still differ after 75s: {states()}"
-    took = time.monotonic() - started
-    # Views follow the state; then nothing may keep changing.
-    for _ in range(2):
-        for node in nodes:
-            node.now()
-        time.sleep(2)
-    before = (states(), [refs_without_peers(n) for n in nodes])
+    else:
+        raise AssertionError(f"batch {batch}: state and refs did not settle within 75s: {states()}")
+    took = since - started
     for node in nodes:
-        node.now()
-    time.sleep(3)
-    after = (states(), [refs_without_peers(n) for n in nodes])
-    assert before == after and len(set(after[0])) == 1, f"batch {batch}: keepers keep writing"
-    for node in nodes:
-        missing = required - visible(node)
-        assert not missing, f"batch {batch}: {node.name} lost {sorted(m[:7] for m in missing)}"
+        live = {prefix: visible(node, prefix) for prefix in ("refs/heads/", "refs/tags/")}
+        for ref, tips in required.items():
+            missing = tips - live[ref[:ref.index("/", 5) + 1]]
+            assert not missing, f"batch {batch}: {node.name} lost {ref}: {sorted(m[:7] for m in missing)}"
+        assert not (absent & refs(node).keys()), f"batch {batch}: deleted names returned on {node.name}"
         git("fsck", "--connectivity-only", cwd=node.bare())
     values = [branch_values(n) for n in nodes]
-    held = set().union(*(v.pop("held", set()) for v in values))
-    if not held:
-        assert values[0] == values[1] == values[2], f"batch {batch}: views differ: {values}"
+    assert values[0] == values[1] == values[2], f"batch {batch}: views differ: {values}"
     return took, len(states()[0])
 
 
@@ -213,17 +250,22 @@ try:
     nodes[0].cli("init", "project")
     base = new_commit()
     nodes[0].push(base)
-    required.add(base)
+    required["refs/heads/main"] = {base}
     converged(base)
+    if not opts.connected:
+        for node in nodes:
+            backup(node)
     for batch in range(opts.rounds):
         for _ in range(opts.ops):
             operate()
             time.sleep(rng.choice([0, 0.05, 0.3]))
+        if batch == opts.rounds - 1 and not opts.connected and not restores:
+            restore(rng.choice(nodes))
         took, _ = quiesce(batch)
         size = len(git("cat-file", "blob", "refs/gitd/state", cwd=nodes[0].bare()))
         done = sum(line.endswith("rc=0") for line in trace)
         print(f"ok batch {batch}: agreed in {took:.1f}s, {done} writes accepted so far, "
-              f"{len(required)} commits required, state {size} bytes", flush=True)
+              f"{sum(map(len, required.values()))} tips required, state {size} bytes", flush=True)
 except BaseException:
     print("\n".join(trace[-60:]))
     for node in nodes:

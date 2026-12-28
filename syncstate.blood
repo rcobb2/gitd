@@ -1,579 +1,379 @@
 namespace gitd.syncstate
 
-pub const MAX_REFS: u64 = 16384
-pub const MAX_SIBLINGS: u64 = 64
-pub const MAX_CLOCK: u64 = 128
+pub const MAX_CONTEXT: u64 = 65_536
 pub const MAX_WIRE_BYTES: u64 = 16 * 1024 * 1024
-priv const MAX_REF_BYTES: u64 = 1024
-priv const MAX_NODE_BYTES: u64 = 63
-priv const MAX_ID_BYTES: u64 = MAX_NODE_BYTES + 33
-priv const MAX_LINE_BYTES: u64 = MAX_REF_BYTES + MAX_ID_BYTES + 40 + 3 + MAX_CLOCK * (MAX_ID_BYTES + 22)
-priv const HEADER: str = "gitd-syncstate 1\n"
+pub const MAX_LOCAL_SIBLINGS: u64 = 64
+priv const MAX_REFS: u64 = 65_536
+priv const MAX_NAME_BYTES: u64 = 4096
+priv const MAX_CONTEXT_ROW: u64 = 63 + 1 + 32 + 1 + 20
+priv const MAX_VERSION_ROW: u64 = MAX_NAME_BYTES + 5 + 20 + 40 + 3
+priv const HEADER: str = "gitd-syncstate 2\n"
+pub const LEGACY: str = "gitd-syncstate 1\n"
 
 @derive(Eq, Show)
-pub struct Node {
-    priv name: str
-    priv id: str
-}
+pub struct Node { priv name: str, priv id: str }
 
-/// A display name and a unique, caller-generated random 128-bit incarnation. Persist the writer ID
-/// with durable state; if counters may have regressed (restore, uncertain restart, or clone),
-/// choose a fresh incarnation before writing. Reusing an old ID can make a stale counter look
-/// like an already-known write, or a later counter falsely supersede an unseen write.
 pub fn Node.new(name: str, incarnation: [u8; 16]) -> Node fails { gitd.Error } {
-    if !valid_node_name(name) { fail malformed() }
     let id = "$name@"
     std.enc.push_hex(mut id, incarnation, 16)
-    Node { name: name.clone(), id }
+    parse_node(id)?
 }
 
 pub fn Node.name(node: Node) -> str { node.name.clone() }
 pub fn Node.id(node: Node) -> str { node.id.clone() }
 
 @derive(Eq, Show)
-pub struct Entry {
-    pub oid: Option<git.Oid>
-    pub clock: Vec<(str, u64)>
-    pub author: Node
-}
+pub struct Dot { pub writer: Node, pub counter: u64 }
 
 @derive(Eq, Show)
-priv struct RefState {
-    name: str
-    entries: Vec<Entry>
-}
+pub struct Entry { pub dot: Dot, pub oid: git.Oid }
 
-/// Sorted refs and sorted, undominated siblings. V1 keeps deletions: even an acknowledgement
-/// from every keeper doesn't fence out in-flight snapshots or partially restored backups.
-/// The ref/byte limits include tombstones. At capacity an operation fails without changing
-/// local state; never silently evict a ref or a clock component to fit.
+@derive(Eq, Show)
+priv struct Group { name: str, entries: Vec<Entry> }
+
+/// A whole observed-remove map. A covered dot missing from `refs` has been removed.
+/// The vectors are sorted by writer ID (context), ref name, and dot (each ref).
 @derive(Eq, Show)
 pub struct State {
-    priv refs: Vec<RefState>
-    priv wire_bytes: u64
+    priv context: Vec<(Node, u64)>
+    priv refs: Vec<Group>
+    priv bytes: u64
 }
 
-pub fn State.new() -> State { State { refs: [], wire_bytes: HEADER.len() } }
+pub fn State.new() -> State { State { context: [], refs: [], bytes: HEADER.len() + 1 } }
 
-pub fn State.siblings(s: State, ref_name: str) -> Vec<Entry> {
-    let at = ref_position(s, ref_name)
-    if at < s.refs.len() && s.refs[at].name == ref_name { return s.refs[at].entries.clone() }
+pub fn State.names(s: State) -> Vec<str> { s.refs.map { g => g.name.clone() } }
+
+pub fn State.siblings(s: State, name: str) -> Vec<Entry> {
+    let at = ref_position(s, name)
+    if at < s.refs.len() && s.refs[at].name == name { return s.refs[at].entries.clone() }
     []
 }
 
-@derive(Eq, Show)
-pub struct Conflict {
-    pub entry: Entry
-    // The single ref component in refs/heads/conflict/<label>/<branch>.
-    pub label: str
-}
-
-@derive(Eq, Show)
-pub struct View {
-    pub primary: Option<git.Oid>
-    pub conflicts: Vec<Conflict>
-}
-
-/// Record a push (including a force-push or deletion) over all currently observed siblings.
-pub fn record(mut s: State, node: Node, ref_name: str, oid: Option<git.Oid>) fails { gitd.Error } {
-    if !valid_ref(ref_name) { fail malformed() }
+/// Remove exactly the observed dots named by `replaces`. A delete only removes dots;
+/// a new value advances the writer's contiguous counter and inserts its dot atomically.
+pub fn record(mut s: State, node: Node, name: str, oid: Option<git.Oid>, replaces: Vec<Dot>) fails { gitd.Error } {
+    if !gitd.refs.valid_ref_name(name) || !wire_name(name) { fail malformed() }
+    let at = ref_position(s, name)
+    let present = at < s.refs.len() && s.refs[at].name == name
+    let prior = if present { group_bytes(s.refs[at]) } else { 0 }
+    let entries: Vec<Entry> = if present { s.refs[at].entries.filter { e => !replaces.contains(e.dot) } } else { [] }
+    let bytes = s.bytes - prior
     if oid is .Some(id) {
         if !valid_oid(id) { fail malformed() }
+        if entries.len() >= MAX_LOCAL_SIBLINGS { fail limit("too many versions of this ref") }
+        if !present && s.refs.len() == MAX_REFS { fail limit("too many live refs") }
+        let index = context_position(s, node.id)
+        let seen = index < s.context.len() && s.context[index].0 == node
+        if !seen && s.context.len() == MAX_CONTEXT { fail limit("writer context is full") }
+        let counter = if seen { s.context[index].1 } else { 0 }
+        if counter == std.u64.MAX { fail limit("writer counter is full") }
+        let dot = Dot { writer: node.clone(), counter: counter + 1 }
+        bytes += context_bytes(node, counter + 1)
+        if seen { bytes -= context_bytes(node, counter) }
+        entries.push(Entry { dot, oid: id })
+        entries.sort_by { a, b => dot_order(a.dot, b.dot) }
+        if bytes + group_bytes(Group { name: name.clone(), entries: entries.clone() }) > MAX_WIRE_BYTES {
+            fail limit("state byte limit reached")
+        }
+        if seen { s.context.set(index, (node.clone(), counter + 1)) catch { _ => fail malformed() } }
+        else { s.context.insert(index, (node.clone(), counter + 1)) catch { _ => fail malformed() } }
     }
-    let clock: Vec<(str, u64)> = []
-    for entry in s.siblings(ref_name) {
-        clock = join_clock(clock, entry.clock)?
-    }
-    let next = tick(move clock, node, 0)?
-    write_ref(mut s, ref_name, [Entry { oid, clock: next, author: node.clone() }])?
+    let group = Group { name: name.clone(), entries: move entries }
+    s.bytes = bytes + group_bytes(group)
+    if group.entries.is_empty() {
+        if present { let _ = s.refs.remove(at) catch { _ => fail malformed() } }
+    } else if present { s.refs.set(at, move group) catch { _ => fail malformed() } }
+    else { s.refs.insert(at, move group) catch { _ => fail malformed() } }
 }
 
-/// Like `record`, but the `beside` siblings stay as concurrent versions: whoever made the change
-/// had not taken them in. This writer's own entries are always superseded.
-pub fn record_beside(mut s: State, node: Node, ref_name: str, oid: Option<git.Oid>, beside: [Entry]) fails { gitd.Error } {
-    if !valid_ref(ref_name) { fail malformed() }
-    if oid is .Some(id) {
-        if !valid_oid(id) { fail malformed() }
-    }
-    let siblings = s.siblings(ref_name)
-    let clock: Vec<(str, u64)> = []
-    let kept: Vec<Entry> = []
-    let floor: u64 = 0
-    for i in 0..siblings.len() {
-        let entry = siblings[i]
-        floor = std.num.max(floor, counter(entry.clock, node.id))
-        if entry.author.id != node.id && among(entry, beside) { kept.push(entry.clone()) }
-        else { clock = join_clock(clock, entry.clock)? }
-    }
-    let next = tick(move clock, node, floor)?
-    let remaining: Vec<Entry> = []
-    for entry in kept {
-        if !covers(next, entry.clock) { remaining.push(entry.clone()) }
-    }
-    remaining.push(Entry { oid, clock: next, author: node.clone() })
-    remaining.sort_by { a, b => std.text.cmp(a.author.id, b.author.id) }
-    write_ref(mut s, ref_name, move remaining)?
-}
-
-priv fn among(entry: Entry, list: [Entry]) -> bool {
-    for i in 0..list.len {
-        if list[i] == entry { return true }
-    }
-    false
-}
-
-/// Merge two whole snapshots, retaining maximal versions. A limit error leaves both inputs
-/// usable. Algebraic laws apply to valid writer histories that fit the representation.
 pub fn merge(a: State, b: State) -> State fails { gitd.Error } {
+    if a == b { return a.clone() }
+    check_overlap(a, b)?
     let out = State.new()
     let i: u64 = 0
     let j: u64 = 0
-    while i < a.refs.len() || j < b.refs.len() {
-        let order = ref_order(a, i, b, j)
+    while i < a.context.len() || j < b.context.len() {
+        let order: std.Ordering = if i == a.context.len() { .Greater } else if j == b.context.len() { .Less }
+            else { std.text.cmp(a.context[i].0.id, b.context[j].0.id) }
         match order {
-            .Less => {
-                append_ref(mut out, a.refs[i].clone())?
-                i += 1
-            }
-            .Greater => {
-                append_ref(mut out, b.refs[j].clone())?
-                j += 1
-            }
-            _ => {
-                let entries = merge_entries(a.refs[i].entries, b.refs[j].entries)?
-                append_ref(mut out, RefState { name: a.refs[i].name.clone(), entries })?
+            .Less => { append_context(mut out, a.context[i].0, a.context[i].1)?; i += 1 },
+            .Greater => { append_context(mut out, b.context[j].0, b.context[j].1)?; j += 1 },
+            .Equal => {
+                append_context(mut out, a.context[i].0, std.num.max(a.context[i].1, b.context[j].1))?
                 i += 1
                 j += 1
-            }
+            },
         }
+    }
+    i = 0
+    j = 0
+    while i < a.refs.len() || j < b.refs.len() {
+        let order: std.Ordering = if i == a.refs.len() { .Greater } else if j == b.refs.len() { .Less }
+            else { std.text.cmp(a.refs[i].name, b.refs[j].name) }
+        let name = if order is .Greater { b.refs[j].name.clone() } else { a.refs[i].name.clone() }
+        let left: Vec<Entry> = if order is .Greater { [] } else { a.refs[i].entries.clone() }
+        let right: Vec<Entry> = if order is .Less { [] } else { b.refs[j].entries.clone() }
+        if !(order is .Greater) { i += 1 }
+        if !(order is .Less) { j += 1 }
+        let entries = join_ref(a, b, left, right)
+        if !entries.is_empty() { append_ref(mut out, Group { name, entries })? }
     }
     out
 }
 
-/// Identical inputs and ancestry give the same view. In a real conflict, prefer this writer,
-/// then another incarnation with its display name, then the lowest writer ID. A common
-/// descendant takes precedence over local preference. Call `is_ancestor(older, newer)` for
-/// strict ancestry. Concurrent deletions never hide an OID.
-pub fn resolve(siblings: [Entry], local: Node, is_ancestor: (git.Oid, git.Oid) -> bool) -> View {
-    let pick = choose(siblings, local, is_ancestor)
-    let .Some(at) = pick.0 else { return View { primary: .None, conflicts: [] } }
-    let conflicts: Vec<Conflict> = []
-    if pick.1 {
-        for i in 0..siblings.len {
-            let entry = siblings[i]
-            if i != at && entry.oid.is_some() {
-                let label = conflict_label(entry, siblings)
-                conflicts.push(Conflict { entry: entry.clone(), label })
-            }
-        }
-        conflicts.sort_by { a, b => std.text.cmp(a.entry.author.id, b.entry.author.id) }
-    }
-    View { primary: siblings[at].oid, conflicts }
-}
-
-/// Interpret deletion of a displayed conflict ref as accepting the displayed primary.
-/// Compare the OID and the exact rejected entry so a delayed client cannot drop a newer
-/// version. Reassert the chosen tip as a new version, superseding only the two versions
-/// involved and any local deletion. Concurrent acceptances thus preserve both chosen tips.
-pub fn accept(
-    mut s: State,
-    local: Node,
-    ref_name: str,
-    expected_primary: git.Oid,
-    rejected: Entry,
-    is_ancestor: (git.Oid, git.Oid) -> bool,
-) fails { gitd.Error } {
-    let siblings = s.siblings(ref_name)
-    let pick = choose(siblings, local, is_ancestor)
-    let .Some(at) = pick.0 else { fail conflict_changed() }
-    let primary = siblings[at]
-    if !pick.1 || primary.oid != .Some(expected_primary) || rejected.oid.is_none() || rejected == primary {
-        fail conflict_changed()
-    }
-    let clock = primary.clock.clone()
-    let floor: u64 = 0
-    let found = false
-    let remaining: Vec<Entry> = []
-    for i in 0..siblings.len() {
-        let entry = siblings[i]
-        // Unrelated siblings can still witness an earlier write by this incarnation.
-        floor = std.num.max(floor, counter(entry.clock, local.id))
-        if entry == rejected {
-            clock = join_clock(clock, entry.clock)?
-            found = true
-        } else if i != at {
-            if entry.author.id == local.id {
-                clock = join_clock(clock, entry.clock)?
-            } else {
-                remaining.push(entry.clone())
-            }
-        }
-    }
-    if !found { fail conflict_changed() }
-    let next = tick(move clock, local, floor)?
-    for entry in remaining {
-        if covers(next, entry.clock) { fail conflict_changed() }
-    }
-    remaining.push(Entry { oid: .Some(expected_primary), clock: next, author: local.clone() })
-    remaining.sort_by { a, b => std.text.cmp(a.author.id, b.author.id) }
-    write_ref(mut s, ref_name, move remaining)?
-}
-
-/// Sorted names of refs whose replicated entries differ, even if their resolved tips agree.
-pub fn changed_refs(old: State, new: State) -> Vec<str> {
-    let changed: Vec<str> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < old.refs.len() || j < new.refs.len() {
-        match ref_order(old, i, new, j) {
-            .Less => {
-                changed.push(old.refs[i].name.clone())
-                i += 1
-            }
-            .Greater => {
-                changed.push(new.refs[j].name.clone())
-                j += 1
-            }
-            _ => {
-                if old.refs[i].entries != new.refs[j].entries { changed.push(old.refs[i].name.clone()) }
-                i += 1
-                j += 1
-            }
-        }
-    }
-    changed
-}
-
-/// One line per sibling, sorted by (ref, writer ID). Four tab-separated fields: full
-/// ref, author ID, lowercase SHA-1 or "-", and comma-separated ID=counter pairs
-/// sorted by ID. IDs are display name, "@", and 32 lowercase hex digits.
-pub fn encode(s: State) -> str {
-    let out = HEADER.clone()
-    for group in s.refs {
-        for entry in group.entries {
-            out.push(group.name)
-            out.push("\t")
-            out.push(entry.author.id)
-            out.push("\t")
-            if entry.oid is .Some(oid) { out.push(oid.to_hex()) } else { out.push("-") }
-            out.push("\t")
-            let sep = ""
-            for pair in entry.clock {
-                out.push(sep)
-                out.push(pair.0)
-                out.push("=")
-                std.text.push_u64(mut out, pair.1)
-                sep = ","
-            }
-            out.push("\n")
-        }
-    }
-    out
-}
-
-pub fn digest(s: State) -> [u8; 32] {
-    std.crypto.sha256(encode(s))
-}
-
-pub fn decode(bytes: [u8]) -> State fails { gitd.Error } {
-    if bytes.len > MAX_WIRE_BYTES { fail capacity() }
-    let text = std.text.from_utf8_slice(bytes) catch { _ => fail malformed() }
-    if !text.starts_with(HEADER) { fail malformed() }
-    let out = State.new()
-    let at = HEADER.len()
-    let name = ""
-    let entries: Vec<Entry> = []
-    while at < text.len() {
-        let end = text.find_from("\n", at) catch { _ => fail malformed() }
-        if end - at > MAX_LINE_BYTES { fail capacity() }
-        let line = text[at..end].clone()
-        let fields = line.split("\t")
-        if fields.len() != 4 || !valid_ref(fields[0]) { fail malformed() }
-        if fields[0] != name {
-            if !entries.is_empty() {
-                if !(std.text.cmp(name, fields[0]) is .Less) { fail malformed() }
-                append_ref(mut out, RefState { name: name.clone(), entries: std.mem.take(mut entries) })?
-            }
-            name = fields[0].clone()
-        }
-        let author = parse_node(fields[1])?
-        let oid = parse_oid(fields[2])?
-        let clock = parse_clock(fields[3])?
-        if counter(clock, author.id) == 0 { fail malformed() }
-        if entries.len() >= MAX_SIBLINGS { fail capacity() }
-        if !entries.is_empty() && !(std.text.cmp(entries[entries.len() - 1].author.id, author.id) is .Less) {
-            fail malformed()
-        }
-        for prior in entries {
-            if covers(prior.clock, clock) || covers(clock, prior.clock) { fail malformed() }
-        }
-        entries.push(Entry { oid, clock, author })
-        at = end + 1
-    }
-    if !entries.is_empty() { append_ref(mut out, RefState { name, entries: move entries })? }
-    out
-}
-
-priv fn valid_node_name(name: str) -> bool {
-    if name.is_empty() || name.len() > MAX_NODE_BYTES || name.starts_with(".") ||
-        name.ends_with(".") || name.ends_with(".lock") || name.contains("..") {
-        return false
-    }
-    for i in 0..name.len() {
-        let byte = name.byte(i)
-        if !((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-            (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.') {
-            return false
-        }
-    }
-    true
-}
-
-priv fn node_separator(id: str) -> u64 fails { gitd.Error } {
-    if id.len() <= 33 || id.len() > MAX_ID_BYTES { fail malformed() }
-    let sep = id.find("@") catch { _ => fail malformed() }
-    if id.len() - sep != 33 || !valid_node_name(id[0..sep]) { fail malformed() }
-    if !lower_hex(id[sep + 1..id.len()]) { fail malformed() }
-    sep
-}
-
-priv fn parse_node(id: str) -> Node fails { gitd.Error } {
-    let sep = node_separator(id)?
-    Node { name: id[0..sep].clone(), id: id.clone() }
-}
-
-priv fn valid_ref(name: str) -> bool {
-    if name.len() > MAX_REF_BYTES || !name.starts_with("refs/") || name.ends_with(".") ||
-        name.contains("..") || name.contains("@{") || name == "refs/heads/conflict" ||
-        name.starts_with("refs/heads/conflict/") {
-        return false
-    }
-    for part in name.split("/") {
-        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
-    }
-    for i in 0..name.len() {
-        let byte = name.byte(i)
-        if byte <= ' ' || byte == 127 || byte == '~' || byte == '^' || byte == ':' ||
-            byte == '?' || byte == '*' || byte == '[' || byte == '\\' { return false }
-    }
-    true
-}
-
-priv fn lower_hex(text: str) -> bool {
-    for i in 0..text.len() {
-        let byte = text.byte(i)
-        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { return false }
-    }
-    true
-}
-
-priv fn valid_oid(oid: git.Oid) -> bool { oid.raw_len() == 20 && !oid.is_zero() }
-
-priv fn parse_oid(text: str) -> Option<git.Oid> fails { gitd.Error } {
-    if text == "-" { return .None }
-    if text.len() != 40 || !lower_hex(text) { fail malformed() }
-    let .Some(oid) = git.Oid.try_from_hex(text) else { fail malformed() }
-    if !valid_oid(oid) { fail malformed() }
-    .Some(oid)
-}
-
-priv fn parse_clock(text: str) -> Vec<(str, u64)> fails { gitd.Error } {
-    let parts = text.split(",")
-    if parts.len() > MAX_CLOCK { fail capacity() }
-    let clock: Vec<(str, u64)> = []
-    let prev = ""
-    for part in parts {
-        let sep = part.find("=") catch { _ => fail malformed() }
-        let node = part[0..sep]
-        let _ = node_separator(node)?
-        if !(std.text.cmp(prev, node) is .Less) { fail malformed() }
-        let digits = part[sep + 1..part.len()]
-        if digits.is_empty() || digits.len() > 20 || digits.byte(0) == '0' { fail malformed() }
-        for i in 0..digits.len() {
-            let byte = digits.byte(i)
-            if byte < '0' || byte > '9' { fail malformed() }
-        }
-        let value = std.num.parse_u64(digits) catch { _ => fail malformed() }
-        clock.push((node.clone(), value))
-        prev = node.clone()
-    }
-    clock
-}
-
-priv fn counter(clock: [(str, u64)], id: str) -> u64 {
-    for pair in clock {
-        if pair.0 == id { return pair.1 }
-    }
-    0
-}
-
-// Weak coverage, including equality. Once a vector dominates an entry, every future
-// dominating vector will also cover it, so removing it does not depend on merge order.
-priv fn covers(a: [(str, u64)], b: [(str, u64)]) -> bool {
-    let i: u64 = 0
-    for pair in b {
-        while i < a.len && std.text.cmp(a[i].0, pair.0) is .Less { i += 1 }
-        if i == a.len || a[i].0 != pair.0 || a[i].1 < pair.1 { return false }
-    }
-    true
-}
-
-priv fn join_clock(a: [(str, u64)], b: [(str, u64)]) -> Vec<(str, u64)> fails { gitd.Error } {
-    let out: Vec<(str, u64)> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len || j < b.len {
-        if out.len() >= MAX_CLOCK { fail capacity() }
-        if j == b.len || (i < a.len && std.text.cmp(a[i].0, b[j].0) is .Less) {
-            out.push(a[i].clone())
-            i += 1
-        } else if i == a.len || std.text.cmp(a[i].0, b[j].0) is .Greater {
-            out.push(b[j].clone())
-            j += 1
-        } else {
-            out.push((a[i].0.clone(), std.num.max(a[i].1, b[j].1)))
-            i += 1
-            j += 1
-        }
-    }
-    out
-}
-
-priv fn tick(move clock: Vec<(str, u64)>, node: Node, floor: u64) -> Vec<(str, u64)> fails { gitd.Error } {
-    let seen = std.num.max(counter(clock, node.id), floor)
-    if seen == std.u64.MAX { fail capacity() }
-    join_clock(clock, [(node.id.clone(), seen + 1)])?
-}
-
-priv fn dominated(entry: Entry, others: [Entry]) -> bool {
-    for other in others {
-        if other.clock != entry.clock && covers(other.clock, entry.clock) { return true }
-    }
-    false
-}
-
-priv fn merge_entries(a: [Entry], b: [Entry]) -> Vec<Entry> fails { gitd.Error } {
+priv fn join_ref(a: State, b: State, left: Vec<Entry>, right: Vec<Entry>) -> Vec<Entry> {
     let out: Vec<Entry> = []
-    for entry in a {
-        if !dominated(entry, b) { out.push(entry.clone()) }
-    }
-    for entry in b {
-        if !dominated(entry, a) && !out.contains(entry) { out.push(entry.clone()) }
-    }
-    if out.len() > MAX_SIBLINGS { fail capacity() }
-    out.sort_by { x, y => std.text.cmp(x.author.id, y.author.id) }
-    for i in 0..out.len() {
-        if i > 0 && out[i - 1].author.id == out[i].author.id { fail reused_writer() }
-        for j in 0..i {
-            if out[j].clock == out[i].clock { fail reused_writer() }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() || j < right.len() {
+        let order: std.Ordering = if i == left.len() { .Greater } else if j == right.len() { .Less }
+            else { dot_order(left[i].dot, right[j].dot) }
+        match order {
+            .Less => { if !covers(b, left[i].dot) { out.push(left[i].clone()) }; i += 1 },
+            .Greater => { if !covers(a, right[j].dot) { out.push(right[j].clone()) }; j += 1 },
+            .Equal => { out.push(left[i].clone()); i += 1; j += 1 },
         }
     }
     out
 }
 
-priv fn choose(siblings: [Entry], local: Node, is_ancestor: (git.Oid, git.Oid) -> bool) -> (Option<u64>, bool) {
-    let fallback: Option<u64> = .None
-    for i in 0..siblings.len {
-        let entry = siblings[i]
-        let .Some(oid) = entry.oid else { continue }
-        if descends_all(oid, siblings, is_ancestor) { return (.Some(i), false) }
-        if fallback is .Some(prior) {
-            let left = preference(entry.author, local)
-            let right = preference(siblings[prior].author, local)
-            if left > right || (left == right && !(std.text.cmp(entry.author.id, siblings[prior].author.id) is .Less)) {
-                continue
-            }
-        }
-        fallback = .Some(i)
-    }
-    (fallback, fallback.is_some())
+priv fn covers(s: State, dot: Dot) -> bool {
+    let at = context_position(s, dot.writer.id)
+    at < s.context.len() && s.context[at].0 == dot.writer && s.context[at].1 >= dot.counter
 }
 
-priv fn descends_all(oid: git.Oid, siblings: [Entry], is_ancestor: (git.Oid, git.Oid) -> bool) -> bool {
-    for sibling in siblings {
-        if sibling.oid is .Some(other) {
-            if other != oid && !is_ancestor(other, oid) { return false }
-        }
+priv fn context_position(s: State, id: str) -> u64 {
+    let lo: u64 = 0
+    let hi = s.context.len()
+    while lo < hi {
+        let at = lo + (hi - lo) / 2
+        if std.text.cmp(s.context[at].0.id, id) is .Less { lo = at + 1 } else { hi = at }
     }
-    true
-}
-
-priv fn preference(author: Node, local: Node) -> u8 {
-    if author.id == local.id { return 0 }
-    if author.name == local.name { return 1 }
-    2
-}
-
-priv fn conflict_label(entry: Entry, siblings: [Entry]) -> str {
-    for other in siblings {
-        if other.oid.is_some() && other.author.name == entry.author.name && other.author.id != entry.author.id {
-            return entry.author.id.clone()
-        }
-    }
-    entry.author.name.clone()
+    lo
 }
 
 priv fn ref_position(s: State, name: str) -> u64 {
     let lo: u64 = 0
     let hi = s.refs.len()
     while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if std.text.cmp(s.refs[mid].name, name) is .Less { lo = mid + 1 } else { hi = mid }
+        let at = lo + (hi - lo) / 2
+        if std.text.cmp(s.refs[at].name, name) is .Less { lo = at + 1 } else { hi = at }
     }
     lo
 }
 
-priv fn ref_order(a: State, i: u64, b: State, j: u64) -> Ordering {
-    if i == a.refs.len() { return .Greater }
-    if j == b.refs.len() { return .Less }
-    std.text.cmp(a.refs[i].name, b.refs[j].name)
+priv fn dot_order(a: Dot, b: Dot) -> std.Ordering {
+    let writers = std.text.cmp(a.writer.id, b.writer.id)
+    if !(writers is .Equal) { return writers }
+    if a.counter < b.counter { .Less } else if a.counter > b.counter { .Greater } else { .Equal }
 }
 
-priv fn decimal_len(value: u64) -> u64 {
-    let rest = value
-    let digits: u64 = 1
-    while rest >= 10 {
-        rest /= 10
-        digits += 1
+priv struct Located { name: str, entry: Entry }
+
+priv fn by_dot(s: State) -> Vec<Located> {
+    let out: Vec<Located> = []
+    for group in s.refs {
+        for entry in group.entries { out.push(Located { name: group.name.clone(), entry: entry.clone() }) }
     }
-    digits
+    out.sort_by { a, b => dot_order(a.entry.dot, b.entry.dot) }
+    out
 }
 
-priv fn group_bytes(group: RefState) -> u64 {
-    let total: u64 = 0
-    for entry in group.entries {
-        let oid_bytes: u64 = if entry.oid.is_some() { 40 } else { 1 }
-        // Three tabs and LF, minus one for the last clock pair's unused comma.
-        total += group.name.len() + entry.author.id.len() + oid_bytes + 3
-        for pair in entry.clock { total += pair.0.len() + decimal_len(pair.1) + 2 }
+priv fn check_overlap(a: State, b: State) fails { gitd.Error } {
+    let left = by_dot(a)
+    let right = by_dot(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        match dot_order(left[i].entry.dot, right[j].entry.dot) {
+            .Less => i += 1,
+            .Greater => j += 1,
+            .Equal => {
+                if left[i].name != right[j].name || left[i].entry.oid != right[j].entry.oid {
+                    fail gitd.Error.Conflict { msg: "inconsistent sync writer history" }
+                }
+                i += 1
+                j += 1
+            },
+        }
     }
-    total
 }
 
-priv fn append_ref(mut s: State, move group: RefState) fails { gitd.Error } {
-    let bytes = group_bytes(group)
-    if s.refs.len() >= MAX_REFS || s.wire_bytes + bytes > MAX_WIRE_BYTES { fail capacity() }
+@derive(Eq, Show)
+pub struct Conflict { pub entry: Entry, pub label: str }
+
+@derive(Eq, Show)
+pub struct View { pub primary: Option<git.Oid>, pub conflicts: Vec<Conflict> }
+
+/// Uses a common descendant if there is one. Otherwise prefer the local keeper,
+/// breaking ties by ordered dot. Equivalent OIDs need just one displayed ref.
+pub fn resolve(siblings: [Entry], local: Node, is_ancestor: (git.Oid, git.Oid) -> bool) -> View {
+    if siblings.is_empty() { return View { primary: .None, conflicts: [] } }
+    let best: u64 = 0
+    for i in 0..siblings.len {
+        let tip = siblings[i].oid
+        let all = true
+        for e in siblings { if e.oid != tip && !is_ancestor(e.oid, tip) { all = false; break } }
+        if all { return View { primary: .Some(tip), conflicts: [] } }
+        if preference(siblings[i].dot.writer, local) < preference(siblings[best].dot.writer, local) { best = i }
+    }
+    let primary = siblings[best].oid
+    let seen: Vec<git.Oid> = [primary]
+    let conflicts: Vec<Conflict> = []
+    for e in siblings {
+        if seen.contains(e.oid) { continue }
+        seen.push(e.oid)
+        let writer = e.dot.writer
+        let label = writer.name.clone()
+        for other in siblings {
+            if other.oid != e.oid && other.dot.writer.name == writer.name {
+                label = if other.dot.writer == writer { "${writer.id}-${e.dot.counter}" } else { writer.id.clone() }
+                if other.dot.writer == writer { break }
+            }
+        }
+        conflicts.push(Conflict { entry: e.clone(), label })
+    }
+    View { primary: .Some(primary), conflicts }
+}
+
+priv fn preference(writer: Node, local: Node) -> u8 {
+    if writer == local { 0 } else if writer.name == local.name { 1 } else { 2 }
+}
+
+// The writer table comes first. Version rows use its index instead of repeating
+// the incarnation at every ref. The conservative byte budget charges five index
+// digits even in small tables, so insertion never invalidates existing charges.
+pub fn encode(s: State) -> str {
+    let out = HEADER.clone()
+    for row in s.context { out.push("${row.0.id}\t${row.1}\n") }
+    out.push("\n")
+    for group in s.refs {
+        for e in group.entries {
+            let writer = context_position(s, e.dot.writer.id)
+            out.push("${group.name}\t$writer\t${e.dot.counter}\t${e.oid.to_hex()}\n")
+        }
+    }
+    out
+}
+
+pub fn decode(text: str) -> State fails { gitd.Error } {
+    if text.starts_with(LEGACY) { fail gitd.Error.Protocol { msg: "peer is using sync state v1; upgrade all keepers" } }
+    if !text.starts_with(HEADER) || !text.ends_with("\n") || text.len() > MAX_WIRE_BYTES ||
+        text.contains("\r") { fail malformed() }
+    let out = State.new()
+    let at = HEADER.len()
+    loop {
+        let line = wire_row(text, mut at, MAX_CONTEXT_ROW)?
+        if line.is_empty() { break }
+        let fields = line.split("\t")
+        if fields.len() != 2 { fail malformed() }
+        append_context(mut out, parse_node(fields[0])?, positive(fields[1])?)?
+    }
+    let name = ""
+    let entries: Vec<Entry> = []
+    while at < text.len() {
+        let fields = wire_row(text, mut at, MAX_VERSION_ROW)?.split("\t")
+        if fields.len() != 4 || !wire_name(fields[0]) { fail malformed() }
+        let index = decimal(fields[1])?
+        let counter = positive(fields[2])?
+        if index >= out.context.len() || counter > out.context[index].1 ||
+            fields[3].len() != 40 || !hex(fields[3]) { fail malformed() }
+        let id = git.Oid.parse(fields[3]) catch { _ => fail malformed() }
+        if !valid_oid(id) { fail malformed() }
+        if fields[0] != name {
+            if !entries.is_empty() { append_ref(mut out, Group { name: name.clone(), entries: move entries })? }
+            entries = []
+            name = fields[0].clone()
+        }
+        let dot = Dot { writer: out.context[index].0.clone(), counter }
+        if !entries.is_empty() && !(dot_order(entries[entries.len() - 1].dot, dot) is .Less) { fail malformed() }
+        entries.push(Entry { dot, oid: id })
+    }
+    if !entries.is_empty() { append_ref(mut out, Group { name, entries })? }
+    let dots = by_dot(out)
+    for i in 1..dots.len() {
+        if dots[i - 1].entry.dot == dots[i].entry.dot { fail malformed() }
+    }
+    out
+}
+
+priv fn wire_row(text: str, mut at: u64, max: u64) -> str fails { gitd.Error } {
+    let end = text.find_from("\n", at) catch { _ => fail malformed() }
+    if end - at > max { fail malformed() }
+    let row = text[at..end].clone()
+    at = end + 1
+    row
+}
+
+priv fn append_context(mut s: State, writer: Node, n: u64) fails { gitd.Error } {
+    let count = s.context.len()
+    if count == MAX_CONTEXT { fail limit("writer context is full") }
+    if count != 0 && !(std.text.cmp(s.context[count - 1].0.id, writer.id) is .Less) { fail malformed() }
+    let size = s.bytes + context_bytes(writer, n)
+    if size > MAX_WIRE_BYTES { fail limit("state byte limit reached") }
+    s.context.push((writer.clone(), n))
+    s.bytes = size
+}
+
+priv fn append_ref(mut s: State, move group: Group) fails { gitd.Error } {
+    let count = s.refs.len()
+    if count == MAX_REFS { fail limit("too many live refs") }
+    if count != 0 && !(std.text.cmp(s.refs[count - 1].name, group.name) is .Less) { fail malformed() }
+    let size = s.bytes + group_bytes(group)
+    if size > MAX_WIRE_BYTES { fail limit("state byte limit reached") }
     s.refs.push(move group)
-    s.wire_bytes += bytes
+    s.bytes = size
 }
 
-priv fn write_ref(mut s: State, name: str, move entries: Vec<Entry>) fails { gitd.Error } {
-    let at = ref_position(s, name)
-    let group = RefState { name: name.clone(), entries: move entries }
-    let bytes = group_bytes(group)
-    if at < s.refs.len() && s.refs[at].name == name {
-        let without = s.wire_bytes - group_bytes(s.refs[at])
-        if without + bytes > MAX_WIRE_BYTES { fail capacity() }
-        s.refs.set(at, move group) catch { _ => fail malformed() }
-        s.wire_bytes = without + bytes
-    } else {
-        if s.refs.len() >= MAX_REFS || s.wire_bytes + bytes > MAX_WIRE_BYTES { fail capacity() }
-        s.refs.insert(at, move group) catch { _ => fail malformed() }
-        s.wire_bytes += bytes
+priv fn context_bytes(writer: Node, n: u64) -> u64 { writer.id.len() + "$n".len() + 2 }
+
+priv fn group_bytes(group: Group) -> u64 {
+    let n: u64 = 0
+    for e in group.entries { n += group.name.len() + 5 + "${e.dot.counter}".len() + 40 + 4 }
+    n
+}
+
+priv fn parse_node(id: str) -> Node fails { gitd.Error } {
+    let fields = id.split("@")
+    if fields.len() != 2 || fields[0].is_empty() || fields[0].len() > 63 || fields[1].len() != 32 ||
+        !hex(fields[1]) { fail malformed() }
+    let name = fields[0]
+    if name.starts_with(".") || name.ends_with(".") || name.ends_with(".lock") || name.contains("..") { fail malformed() }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if !((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.') { fail malformed() }
     }
+    Node { name: name.clone(), id: id.clone() }
 }
 
-priv fn malformed() -> gitd.Error { .Protocol { msg: "invalid sync state" } }
-priv fn capacity() -> gitd.Error { .Refused { msg: "sync state capacity or counter limit reached" } }
-priv fn reused_writer() -> gitd.Error { .Conflict { msg: "inconsistent sync writer history" } }
-priv fn conflict_changed() -> gitd.Error { .Conflict { msg: "displayed sync conflict has changed" } }
+priv fn wire_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.contains("\t") &&
+        !name.contains("\n") && !name.contains("\r") && !name.contains("\0")
+}
+
+priv fn valid_oid(oid: git.Oid) -> bool { oid.raw_len() == 20 && !oid.is_zero() }
+
+priv fn hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return false }
+    }
+    true
+}
+
+priv fn decimal(text: str) -> u64 fails { gitd.Error } {
+    let n = std.num.parse_u64(text) catch { _ => fail malformed() }
+    if "$n" != text { fail malformed() }
+    n
+}
+
+priv fn positive(text: str) -> u64 fails { gitd.Error } {
+    let n = decimal(text)?
+    if n == 0 { fail malformed() }
+    n
+}
+
+priv fn malformed() -> gitd.Error { .Protocol { msg: "invalid sync state v2" } }
+priv fn limit(message: str) -> gitd.Error { .Refused { msg: "sync state: $message" } }

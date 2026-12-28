@@ -242,8 +242,12 @@ priv fn notify(site: Site, who: gitd.tailnet.Caller, req: gitd.httpd.Request, la
         if gitd.In.read(mut body, 303 - body.len())? == 0 { break }
     }
     let name = body.to_str() ?? ""
-    if !gitd.repo.valid_name(name) { plain(400, "invalid repository name\n")?; return }
-    if gitd.tailnet.access_to(who, name) != .Keeper { missing()?; return }
+    if name == gitd.sync.SECRET_NOTICE {
+        if !(who.grants.find { g => g.access == .Keeper && g.repos.is_none() }).is_some() { missing()?; return }
+    } else {
+        if !gitd.repo.valid_name(name) { plain(400, "invalid repository name\n")?; return }
+        if gitd.tailnet.access_to(who, name) != .Keeper { missing()?; return }
+    }
     let now = std.sys.Clock.now()
     let last_at = std.sync.Atomic.load(last, .Acquire)
     if (last_at == 0 || now >= last_at + 500_000_000) &&
