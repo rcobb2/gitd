@@ -269,7 +269,29 @@ pub fn run(root: str, watched: std.sys.SignalWatcher)
     let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")
     let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local, keeper: cfg.role == .Keeper }
     if cfg.role == .Keeper { keeper(site, cfg, local, watched)? }
-    else { provide { App(site) } { gitd.httpd.serve_signals(local, options(), watched)? } }
+    else { plain_server(site, cfg, local, watched)? }
+}
+
+priv fn git_environment() -> Vec<str> needs { std.sys.Env } {
+    gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
+}
+
+priv fn plain_server(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: std.sys.SignalWatcher)
+    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { gitd.Error, std.sys.IoError } {
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move stop)
+    let env = git_environment()
+    scope {
+        let pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, options(), stop)? } }
+        let upkeep = fork { if cfg.maintenance { gitd.maintain.run(site.root, env, stop) } }
+        let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
+        gitd.httpd.request_stop(stop)
+        std.tasks.Task.join_ok(move upkeep)
+        let served = std.tasks.Task.join(move pool)
+        watched_result?
+        served?
+    }
 }
 
 // A killed server leaves its ref locks, which block stock git until gitd writes that ref again.
@@ -295,7 +317,7 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
     let stop = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move stop)
     let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet, keeper: true }
-    let env = gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
+    let env = git_environment()
     std.sys.Stdio.eprintln("tailscale serve --bg --http=9418 --accept-app-caps=${cfg.capability} ${cfg.tailnet_port}")
     scope {
         let local_pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, options(), stop)? } }
@@ -305,8 +327,10 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
                 gitd.sync.run(site.root, node, cfg, stop)
             }
         }
+        let upkeep = fork { if cfg.maintenance { gitd.maintain.run(site.root, env, stop) } }
         let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
         gitd.httpd.request_stop(stop)
+        std.tasks.Task.join_ok(move upkeep)
         std.tasks.Task.cancel(move scheduler)
         let l = std.tasks.Task.join(move local_pool)
         let t = std.tasks.Task.join(move tail_pool)

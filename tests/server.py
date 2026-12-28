@@ -2,7 +2,7 @@
 
 usage: python3 -I tests/server.py GITD_BINARY [section ...]
 """
-import http.client, os, pathlib, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import hashlib, http.client, os, pathlib, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zlib
 
 GITD = os.path.abspath(sys.argv[1])
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-server-"))
@@ -206,7 +206,98 @@ def slow_clients():
     s.stop()
 
 
-SECTIONS = [stale_locks, connection_caps, slow_clients]
+def packs(bare):
+    return len(list((bare / "objects/pack").glob("*.pack")))
+
+
+def loose(bare, data, age_days=0):
+    oid = git("hash-object", "-w", "--stdin", cwd=bare, inp=data).strip()
+    if age_days:
+        then = time.time() - age_days * 86400
+        os.utime(bare / "objects" / oid[:2] / oid[2:], (then, then))
+    return oid
+
+
+def exists(bare, oid):
+    return subprocess.run(["git", "cat-file", "-e", oid], cwd=bare, env=ENV, capture_output=True).returncode == 0
+
+
+def maintenance():
+    """A repository with too many packs is repacked, not during a push, losing nothing it must keep. About 2 minutes."""
+    s = Server("upkeep", "maintenance = off\n")
+    w = s.seed("a")
+    b = s.bare("a")
+    for i in range(52):
+        commit(w, "n", f"{i}\n")
+        git("push", "-q", "origin", "HEAD:main", cwd=w)
+    tree = git("rev-parse", "HEAD^{tree}", cwd=b).strip()
+    kept_blob = loose(b, b"only a kept tip reaches this\n", 40)
+    kept = git("commit-tree", git("mktree", cwd=b, inp=f"100644 blob {kept_blob}\tk\n".encode()).strip(), "-m", "kept", cwd=b).strip()
+    git("update-ref", f"refs/gitd/kept/{int(time.time())}/main", kept, cwd=b)
+    young, old = loose(b, b"young and unreachable\n"), loose(b, b"old and unreachable\n", 40)
+    before = packs(b)
+    assert before > 50, before
+    time.sleep(13)
+    assert packs(b) == before, "maintenance = off was ignored"
+    s.stop()
+    (s.root / "config").write_text(f"local_port = {s.port}\n")
+    s.start()
+    # A push that has not sent its pack yet.
+    head = git("rev-parse", "HEAD", cwd=w).strip()
+    body = pkt(f"{'0' * 40} {head} refs/heads/held\0report-status".encode()) + b"0000PACK"
+    c = socket.create_connection(("127.0.0.1", s.port), 10)
+    c.sendall(post_head("a/git-receive-pack", "receive", 1 << 20) + body)
+    time.sleep(15)
+    assert packs(b) == before, "maintenance ran during a push"
+    c.close()
+    wait(lambda: packs(b) <= 2, 90, "maintenance")
+    for what, oid in (("kept tip", kept), ("kept blob", kept_blob), ("young unreachable object", young), ("tree", tree)):
+        assert exists(b, oid), "lost the " + what
+    assert not exists(b, old), "an unreachable object older than two weeks survived"
+    assert not list((b / "objects/pack").glob("*.bitmap")) and not (b / "objects/pack/multi-pack-index").exists()
+    git("fsck", "--full", cwd=b)
+    git("clone", "-q", s.url("a"), TMP / "upkeep-clone")
+    commit(w, "after", "x\n")
+    git("push", "-q", "origin", "HEAD:main", cwd=w)
+    s.stop()
+
+
+def maintenance_interrupt():
+    """The git that maintains runs at the lowest priority and goes away with the server."""
+    fake = TMP / "fake-bin"
+    fake.mkdir()
+    seen = TMP / "repack-seen"
+    real = shutil.which("git")
+    (fake / "git").write_text(f"""#!/bin/sh
+case " $* " in
+  *" repack "*) echo "$$ $(nice) $(ionice -p $$ 2>/dev/null)" > {seen}.tmp; mv {seen}.tmp {seen}; sleep 600 & wait ;;
+  *) exec {real} "$@" ;;
+esac
+""")
+    (fake / "git").chmod(0o755)
+    s = Server("interrupt", "maintenance = off\n")
+    s.seed("a")
+    b = s.bare("a")
+    for i in range(2100):
+        data = f"loose {i}\n".encode()
+        raw = b"blob %d\0" % len(data) + data
+        oid = hashlib.sha1(raw).hexdigest()
+        (b / "objects" / oid[:2]).mkdir(exist_ok=True)
+        (b / "objects" / oid[:2] / oid[2:]).write_bytes(zlib.compress(raw))
+    s.stop()
+    (s.root / "config").write_text(f"local_port = {s.port}\n")
+    s.env = {**s.env, "PATH": f"{fake}:{s.env['PATH']}"}
+    s.start()
+    wait(seen.exists, 30, "maintenance to start")
+    pid, niceness, *io = seen.read_text().split()
+    assert niceness == "19" and (not io or io[0] == "idle"), (niceness, io)
+    start = time.monotonic()
+    s.stop()
+    assert time.monotonic() - start < 5, "SIGTERM waited for maintenance"
+    wait(lambda: subprocess.run(["pgrep", "-g", pid], capture_output=True).returncode != 0, 5, "git to be gone")
+
+
+SECTIONS = [maintenance, maintenance_interrupt, stale_locks, connection_caps, slow_clients]
 
 if __name__ == "__main__":
     wanted = sys.argv[2:]

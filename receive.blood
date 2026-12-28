@@ -119,6 +119,10 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
     let push = read_commands(mut r)?
     // Git first posts a lone flush to test the connection before sending a large pack.
     if push.updates.is_empty() { return [] }
+    // Tells maintenance to leave this repository alone for now.
+    std.sys.Fs.make_dir_all("${repo.common_dir}/gitd")?
+    let running = std.sys.Fs.lock_path("${repo.common_dir}/${gitd.maintain.PUSH_LOCK}", .Shared)?
+    defer std.sys.Fs.Lock.release(move running)
     gitd.packin.sweep_stale(repo, std.sys.Clock.wall().ns)
     let verdicts = check(repo, push.updates)?
     let unpack = "ok"

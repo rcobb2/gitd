@@ -1,0 +1,130 @@
+namespace gitd.maintain
+
+// Unattended upkeep: the installed git repacks a repository that has gathered too many packs or
+// loose objects. Only pack files and `objects/??` are touched, never refs. Every ref is a root,
+// `refs/gitd/*` included, so kept tips go only when our own 30-day rule removes their refs.
+
+// Each push adds a pack and every lookup searches them all; reads stop working at 1024.
+pub const PACK_LIMIT: u64 = 50
+// A third of git's own `gc.auto`, as every loose object here is one more file a fetch opens.
+pub const LOOSE_LIMIT: u64 = 2000
+/// Pushes hold this lock shared; a repository is left alone while one of them does.
+pub const PUSH_LOCK: str = "gitd/push-lock"
+
+priv const SECOND: u64 = 1_000_000_000
+// Time for a restarted server's clients to come back before the disk gets busy.
+priv const FIRST_SCAN: u64 = 10 * SECOND
+priv const SCAN_PERIOD: u64 = 60 * SECOND
+// After a run that failed, or left the repository still over a limit.
+priv const RETRY_PERIOD: u64 = 3600 * SECOND
+priv const RUN_TIMEOUT: u64 = 6 * 3600 * SECOND
+
+// Readers use only `.idx` and `.pack`, so nothing else is asked for. A cruft pack is an ordinary
+// pair to them. One thread and a small window keep the memory and the CPU modest.
+priv fn settings() -> Vec<str> {
+    let args: Vec<str> = []
+    for s in [
+        "core.multiPackIndex=false", "repack.writeBitmaps=false", "pack.writeBitmaps=false",
+        "pack.threads=1", "pack.windowMemory=64m", "pack.deltaCacheSize=64m",
+    ] {
+        args.push("-c")
+        args.push(s.clone())
+    }
+    args
+}
+
+// Unreachable objects younger than two weeks stay, in the cruft pack or loose.
+priv fn steps() -> Vec<Vec<str>> {
+    let repack = settings()
+    for a in ["repack", "-d", "-l", "-n", "-q", "--cruft", "--cruft-expiration=2.weeks.ago", "--no-write-bitmap-index"] {
+        repack.push(a.clone())
+    }
+    let prune = settings()
+    for a in ["prune", "--expire=2.weeks.ago"] { prune.push(a.clone()) }
+    [repack, prune]
+}
+
+/// Looks after every repository under `root`, one at a time, until `stop` is set.
+pub fn run(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let next = std.sys.Clock.now() + FIRST_SCAN
+    let resting: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    while !stopping(stop) {
+        if std.sys.Clock.now() < next {
+            std.time.sleep(std.time.millis(100))
+            continue()
+        }
+        let done: Option<()> = try { .Some(pass(root, env, stop, mut resting)?) } catch { _ => .None }
+        if done.is_none() { std.sys.Stdio.eprintln("gitd: maintenance could not go through the repositories") }
+        next = std.sys.Clock.now() + SCAN_PERIOD
+    }
+}
+
+priv fn stopping(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    stop.with { a => a.load(.Acquire) != 0 }
+}
+
+priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>, mut resting: std.BTreeMap<str, u64>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { gitd.Error, git.Error, std.sys.IoError } {
+    // Two servers on one root must not repack side by side.
+    let lock = std.sys.Fs.try_lock_path("$root/maintenance-lock")?
+    let .Some(held) = move lock else { return }
+    defer std.sys.Fs.Lock.release(move held)
+    let repos: Vec<git.Repo> = []
+    for name in gitd.repo.list(root)? { repos.push(gitd.repo.open(root, name)?) }
+    if std.sys.Fs.exists("$root/sync-internal/repos")? { repos.push(gitd.sync.secret_repo(root)?) }
+    for repo in repos {
+        if stopping(stop) { return }
+        let dir = repo.common_dir.clone()
+        if std.sys.Clock.now() < (resting.get_cloned(dir) ?? 0) || !due(repo)? || pushing(repo)? { continue }
+        let _ = std.sys.Stdio.eprintln("gitd: maintaining $dir")
+        for args in steps() {
+            let out = gitd.gitcmd.exec_background(dir, args, env, RUN_TIMEOUT, 65536, stop)?
+            if stopping(stop) { return }
+            if out.code != 0 {
+                let _ = std.sys.Stdio.eprintln("gitd: maintenance of $dir failed: ${out.stderr.trim()}")
+                break
+            }
+        }
+        if due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
+    }
+}
+
+priv fn pushing(repo: git.Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${repo.common_dir}/gitd")?
+    let lock = std.sys.Fs.try_lock_path("${repo.common_dir}/$PUSH_LOCK")?
+    let .Some(held) = move lock else { return true }
+    std.sys.Fs.Lock.release(move held)
+    false
+}
+
+/// More packs or loose objects than a healthy repository has. Kept packs do not count, since no
+/// repack can fold them in.
+pub fn due(repo: git.Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = entries(repo.packs_dir())?
+    let kept: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for n in names { if n.ends_with(".keep") { kept.insert(n[0..n.len() - 5].clone(), true) } }
+    let packs: u64 = 0
+    for n in names {
+        if n.ends_with(".pack") && kept.get_cloned(n[0..n.len() - 5].clone()).is_none() { packs += 1 }
+    }
+    if packs > PACK_LIMIT { return true }
+    let loose: u64 = 0
+    let hex = "0123456789abcdef"
+    for i in 0..256 {
+        let fan = "${hex[i / 16..i / 16 + 1]}${hex[i % 16..i % 16 + 1]}"
+        loose += entries("${repo.common_dir}/objects/$fan")?.len()
+        if loose > LOOSE_LIMIT { return true }
+    }
+    false
+}
+
+priv fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listed: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        _ => ?,
+    }
+    let names: Vec<str> = []
+    for e in listed { names.push(e.name.clone()) }
+    names
+}
