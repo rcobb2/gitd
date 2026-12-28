@@ -1,0 +1,375 @@
+namespace gitd.packin
+
+priv fn run(dir: str, script: str, args: Vec<str>)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some([
+        "PATH=${path}", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Pack Test", "GIT_AUTHOR_EMAIL=pack@example.test",
+        "GIT_COMMITTER_NAME=Pack Test", "GIT_COMMITTER_EMAIL=pack@example.test",
+    ])
+    for arg in ["-ec", script.clone(), "pack-test", dir.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { std.sys.Stdio.eprintln(out.stderr) }
+    assert out.status is .Code(0)
+}
+
+priv fn random_bytes(size: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let bytes: Vec<u8> = Vec.with_capacity_u8(size)
+    for _ in 0..size {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        bytes.push((state & 255).to_u8())
+    }
+    bytes
+}
+
+priv fn inspect_deltas(path: str, expect_ofs: bool)
+    needs { std.sys.Fs, std.test.Asserts } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.stat_fd(fd)?.len
+    let s = Scan { end: len - 20 }
+    let entries: Vec<Entry> = []
+    let offset: u64 = 12
+    let found = false
+    let out: Vec<u8> = []
+    while offset < s.end {
+        let e = scan_entry(mut s, fd, offset, entries)?
+        if e.base is .Ofs(_) { assert expect_ofs; found = true }
+        if e.base is .Ref(_) { assert !expect_ofs; found = true }
+        out.clear()
+        let (n, _) = inflate_entry(mut s, fd, e, mut out)?
+        offset = e.body + n
+        entries.push(move e)
+    }
+    assert found
+}
+
+priv fn git_parity(dir: str, expect_ofs: bool, seed: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.test.Asserts }
+    fails { gitd.Error, git.Error, std.sys.IoError } {
+    let src = path_in(dir, "src")
+    let dst = path_in(dir, "dst")
+    let spool = path_in(dir, "fixture.pack")
+    let reference = path_in(dir, "reference.idx")
+    run(dir, "git init -q --object-format=sha1 -b main \"$1/src\"; git init -q --object-format=sha1 --bare -b main \"$1/dst\"", [])?
+    let big = random_bytes(1_100_000, seed)
+    std.sys.Fs.write(path_in(src, "big"), big)?
+    let base = random_bytes(32_768, seed + 1)
+    std.sys.Fs.write(path_in(src, "base"), base)?
+    let delta_arg = if expect_ofs { "--delta-base-offset" } else { "--no-delta-base-offset" }
+    run(dir, "
+        cd \"$1/src\"
+        mv base \"$1/template\"
+        : > empty
+        i=0
+        while test \"$$i\" -lt 32; do
+            { printf 'revision %s\\n' \"$$i\"; cat \"$1/template\"; } > versioned
+            git add big empty versioned
+            git commit -qm \"revision $$i\"
+            i=$((i + 1))
+        done
+        git tag -am 'annotated tag' v1
+        git pack-objects --stdout --all --window=32 --depth=30 --threads=1 \"$2\" > \"$1/fixture.pack\"
+        git index-pack -o \"$1/reference.idx\" \"$1/fixture.pack\"
+    ", [delta_arg])?
+    inspect_deltas(spool, expect_ofs)?
+    let repo = git.open(dst)?
+    let got = ingest(repo, spool, true)?
+    let actual_idx = std.sys.Fs.read(got.idx_path)?
+    let expected_idx = std.sys.Fs.read(reference)?
+    assert std.bytes.eq(actual_idx.view_of(), expected_idx.view_of())
+    let hash = got.hash.to_hex()
+    install(repo, move got)?
+    run(dir, "
+        tip=$(git -C \"$1/src\" rev-parse HEAD)
+        tag=$(git -C \"$1/src\" rev-parse v1)
+        git -C \"$1/dst\" update-ref refs/heads/main \"$$tip\"
+        git -C \"$1/dst\" update-ref refs/tags/v1 \"$$tag\"
+        git -C \"$1/dst\" verify-pack \"objects/pack/pack-$2.idx\"
+        git -C \"$1/dst\" fsck --strict
+    ", [hash])?
+}
+
+test "ingest Git OFS deltas and a window-spanning blob; idx matches Git byte for byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        git_parity(tmp.path(), true, 75)?
+    }
+}
+
+test "ingest Git REF deltas and a window-spanning blob; idx matches Git byte for byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        git_parity(tmp.path(), false, 164)?
+    }
+}
+
+test "repair Git thin pack and reject the same pack without its external base" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        run(dir, "
+            git init -q --object-format=sha1 -b main \"$1/src\"
+            git init -q --object-format=sha1 --bare -b main \"$1/dst\"
+            git init -q --object-format=sha1 --bare -b main \"$1/missing\"
+        ", [])?
+        let base = random_bytes(48_000, 267)
+        std.sys.Fs.write(tmp.join("src/versioned")?, base)?
+        run(dir, "
+            cd \"$1/src\"
+            git add versioned
+            git commit -qm base
+            git push -q \"$1/dst\" main
+            printf 'new suffix\\n' >> versioned
+            git commit -qam next
+            printf 'HEAD\\n^HEAD^\\n' | git pack-objects --stdout --thin --revs --window=20 --threads=1 > \"$1/thin.pack\"
+        ", [])?
+        let spool = tmp.join("thin.pack")?
+        let old = std.sys.Fs.read(spool)?
+        let absent = git.open(tmp.join("missing")?)?
+        expect_corrupt(absent, spool)?
+        let repo = git.open(tmp.join("dst")?)?
+        let got = ingest(repo, spool, true)?
+        assert got.count > std.bytes.load_u32_be(old.view_of(), 8)
+        run(dir, "git index-pack -o \"$1/repaired.idx\" \"$2\"", [got.pack_path.clone()])?
+        let idx = std.sys.Fs.read(got.idx_path)?
+        let expected = std.sys.Fs.read(tmp.join("repaired.idx")?)?
+        assert std.bytes.eq(idx.view_of(), expected.view_of())
+        let hash = got.hash.to_hex()
+        install(repo, move got)?
+        run(dir, "
+            git -C \"$1/dst\" update-ref refs/heads/main \"$(git -C \"$1/src\" rev-parse HEAD)\"
+            git -C \"$1/dst\" verify-pack \"objects/pack/pack-$2.idx\"
+            git -C \"$1/dst\" fsck --strict
+        ", [hash])?
+    }
+}
+
+priv fn expect_corrupt(repo: git.Repo, spool: str)
+    needs { std.sys.Fs, std.test.Asserts } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let failed = try {
+        let i = ingest(repo, spool, false)?
+        assert discard(move i)
+        false
+    } catch {
+        gitd.Error.Corrupt { .. } => true,
+        _ => ?,
+    }
+    assert failed
+    assert std.sys.Fs.list(repo.packs_dir())?.len() == 0
+    assert std.sys.Fs.list(path_in(repo.common_dir, "gitd/tmp"))?.len() == 0
+}
+
+priv fn put_blob(mut pack: Vec<u8>, body: [u8]) {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let _ = gitd.packout.encode_entry(mut pack, git.ObjectKind.Blob, body, mut scratch)
+}
+
+priv fn write_signed(path: str, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(payload.len + 20)
+    bytes.push_bytes(payload)
+    let digest = std.crypto.sha1(payload)
+    bytes.push_bytes(digest)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+test "pack corruption and truncation at every byte, plus trailing junk, leave no files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let spool = tmp.join("bad.pack")?
+        let good: Vec<u8> = []
+        let header = gitd.packout.pack_header(2, 2)
+        good.push_bytes(header)
+        put_blob(mut good, b"a deliberately short blob")
+        put_blob(mut good, b"")
+        let digest = std.crypto.sha1(good.view_of())
+        good.push_bytes(digest)
+
+        for at in 0..good.len() {
+            std.sys.Fs.write_atomic(spool, good.view_of()[0..at])?
+            expect_corrupt(repo, spool)?
+            good[at] ^= 1
+            std.sys.Fs.write_atomic(spool, good.view_of())?
+            expect_corrupt(repo, spool)?
+            good[at] ^= 1
+        }
+        good.push(0)
+        std.sys.Fs.write_atomic(spool, good.view_of())?
+        expect_corrupt(repo, spool)?
+        good.truncate(good.len() - 21)
+        good.push(0)
+        write_signed(spool, good.view_of())?
+        expect_corrupt(repo, spool)?
+
+        let header = gitd.packout.pack_header(2, 4_000_000_000)
+        write_signed(spool, header)?
+        expect_corrupt(repo, spool)?
+
+        // A valid pack SHA-1 does not excuse a corrupt zlib stream.
+        let one: Vec<u8> = []
+        let header = gitd.packout.pack_header(2, 1)
+        one.push_bytes(header)
+        put_blob(mut one, b"test")
+        one[one.len() - 1] ^= 1
+        write_signed(spool, one.view_of())?
+        expect_corrupt(repo, spool)?
+    }
+}
+
+test "Git indexes an empty pack and a pack with duplicate objects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let spool = tmp.join("fixture.pack")?
+        for count in [0u32, 2u32] {
+            let pack: Vec<u8> = []
+            let header = gitd.packout.pack_header(2, count)
+            pack.push_bytes(header)
+            for _ in 0..count.to_u64() { put_blob(mut pack, b"") }
+            write_signed(spool, pack.view_of())?
+            let i = ingest(repo, spool, false)?
+            assert i.count == count
+            run(tmp.path(), "git index-pack -o \"$1/reference.idx\" \"$1/fixture.pack\"", [])?
+            let idx = std.sys.Fs.read(i.idx_path)?
+            let expected = std.sys.Fs.read(tmp.join("reference.idx")?)?
+            assert std.bytes.eq(idx.view_of(), expected.view_of())
+            assert discard(move i)
+        }
+        assert std.sys.Fs.list(repo.packs_dir())?.len() == 0
+    }
+}
+
+priv fn append_ref(mut pack: Vec<u8>, base: [u8], target: u8) {
+    pack.push(0x74)
+    let oid = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, base)
+    for i in 0..20 { pack.push(oid.byte(i)) }
+    let delta: [u8; 4] = [1, 1, 1, target]
+    let _ = std.compress.deflate.deflate_zlib_level_into(delta, 1, mut pack)
+}
+
+test "forward REF chains resolve and a base-less chain is rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let spool = tmp.join("fixture.pack")?
+        let pack: Vec<u8> = []
+        let header = gitd.packout.pack_header(2, 2)
+        pack.push_bytes(header)
+        append_ref(mut pack, b"b", 'c')
+        append_ref(mut pack, b"a", 'b')
+        write_signed(spool, pack.view_of())?
+        expect_corrupt(repo, spool)?
+
+        pack[11] = 3
+        put_blob(mut pack, b"a")
+        write_signed(spool, pack.view_of())?
+        let i = ingest(repo, spool, false)?
+        run(tmp.path(), "git index-pack -o \"$1/reference.idx\" \"$1/fixture.pack\"", [])?
+        let idx = std.sys.Fs.read(i.idx_path)?
+        let expected = std.sys.Fs.read(tmp.join("reference.idx")?)?
+        assert std.bytes.eq(idx.view_of(), expected.view_of())
+        assert discard(move i)
+    }
+}
+
+test "an OFS chain resolves at the depth limit and is rejected one hop past it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let spool = tmp.join("depth.pack")?
+        let pack: Vec<u8> = []
+        let header = gitd.packout.pack_header(2, (MAX_DELTA_DEPTH + 1).to_u32())
+        pack.push_bytes(header)
+        let previous = pack.len()
+        put_blob(mut pack, b"a")
+        for hop in 0..MAX_DELTA_DEPTH + 1 {
+            let offset = pack.len()
+            let distance = offset - previous
+            assert distance < 128
+            pack.push(0x64)
+            pack.push(distance.to_u8())
+            let byte = (hop + 1).to_u8()
+            let delta: [u8; 4] = [1, 1, 1, byte]
+            let _ = std.compress.deflate.deflate_zlib_level_into(delta, 1, mut pack)
+            previous = offset
+            if hop + 1 == MAX_DELTA_DEPTH {
+                write_signed(spool, pack.view_of())?
+                let limit = ingest(repo, spool, false)?
+                assert discard(move limit)
+            }
+        }
+        pack[11] += 1
+        write_signed(spool, pack.view_of())?
+        expect_corrupt(repo, spool)?
+    }
+}
+
+test "a stored object header conflicting with an incoming OID is rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
+        let repo = git.open(tmp.join("repo")?)?
+        let spool = tmp.join("fixture.pack")?
+        let oid = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, b"a").to_hex()
+        let folder = path_in(repo.objects_dir(), oid[0..2].clone())
+        std.sys.Fs.make_dir_all(folder)?
+        let bogus = std.compress.deflate.deflate_zlib(b"blob 2\0ab")
+        std.sys.Fs.write(path_in(folder, oid[2..40].clone()), bogus)?
+        let pack: Vec<u8> = []
+        let header = gitd.packout.pack_header(2, 1)
+        pack.push_bytes(header)
+        put_blob(mut pack, b"a")
+        write_signed(spool, pack.view_of())?
+        expect_corrupt(repo, spool)?
+    }
+}
+
+test "24,000 small objects index identically to Git" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        run(tmp.path(), "
+            git init -q --object-format=sha1 --bare \"$1/src\"
+            git init -q --object-format=sha1 --bare \"$1/dst\"
+            awk 'BEGIN {
+                for (i = 0; i < 24000; ++i) printf \"blob\\ndata 12\\nblob-%07d\\n\", i
+                print \"done\"
+            }' | git -C \"$1/src\" fast-import --quiet
+            cd \"$1/src\"
+            git cat-file --batch-all-objects --batch-check='%(objectname)' > \"$1/oids\"
+            git pack-objects --stdout --window=0 < \"$1/oids\" > \"$1/small.pack\"
+            git index-pack -o \"$1/reference.idx\" \"$1/small.pack\"
+        ", [])?
+        let repo = git.open(tmp.join("dst")?)?
+        let i = ingest(repo, tmp.join("small.pack")?, false)?
+        assert i.count == 24_000
+        let idx = std.sys.Fs.read(i.idx_path)?
+        let expected = std.sys.Fs.read(tmp.join("reference.idx")?)?
+        assert std.bytes.eq(idx.view_of(), expected.view_of())
+        install(repo, move i)?
+        run(tmp.path(), "
+            cd \"$1/dst\"
+            git verify-pack objects/pack/*.idx
+            git fsck --strict --no-dangling
+        ", [])?
+    }
+}

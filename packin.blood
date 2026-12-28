@@ -1,0 +1,582 @@
+namespace gitd.packin
+
+priv const MAX_ENTRIES: u64 = 500_000
+priv const MAX_PACK_BYTES: u64 = 8 * 1024 * 1024 * 1024
+pub const MAX_OBJECT_BYTES: u64 = git.pack.DEFAULT_MAX_OBJECT_BYTES
+// The stdlib zlib decoder needs one contiguous stream; only entries spanning a window use this space.
+priv const MAX_COMPRESSED_BYTES: u64 = 80 * 1024 * 1024
+priv const MAX_DELTA_DEPTH: u64 = git.pack.DEFAULT_MAX_DELTA_DEPTH
+priv const WINDOW_BYTES: u64 = 65_536
+priv const CACHE_SLOTS: u64 = 64
+priv const CACHE_ENTRY_BYTES: u64 = 262_144
+priv const STAGING_ATTEMPTS: u64 = 64
+
+pub struct Ingested {
+    pub pack_path: str
+    pub idx_path: str
+    pub count: u32
+    pub hash: git.Oid
+    priv quarantine: str
+    priv durable: bool
+}
+
+priv fn corrupt(msg: str) -> gitd.Error { gitd.Error.Corrupt { msg: msg.clone() } }
+
+priv fn path_in(dir: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
+}
+
+priv fn staging_dir(repo: git.Repo) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_in(repo.common_dir, "gitd/tmp")
+    std.sys.Fs.make_dir_all(parent)?
+    let (pid, seed) = std.sys.Fs.temp_seed("pack")
+    for attempt in 0..STAGING_ATTEMPTS {
+        let path = path_in(parent, "pack-${pid}-${seed}-${attempt}")
+        try {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            return path
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            _ => ?,
+        }
+    }
+    fail std.sys.io(.Exists, parent)
+}
+
+/// Validates a caller-owned spool and stages a private pack/index pair in the repository.
+pub fn ingest(repo: git.Repo, spool_path: str, fsync: bool) -> Ingested
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(repo)?
+    if store.format != git.ObjectFormat.Sha1 {
+        fail gitd.Error.Refused { msg: "only SHA-1 packs are supported" }
+    }
+    let quarantine = staging_dir(repo)?
+    errdefer { let _ = remove_stage(quarantine) }
+    let pack_path = path_in(quarantine, "incoming.pack")
+    let idx_path = path_in(quarantine, "incoming.idx")
+    let fd = std.sys.Fs.open(pack_path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, version, count, original_hash) = copy_spool(spool_path, fd)?
+    let scan = Scan { end: size - 20 }
+    let entries: Vec<Entry> = []
+    scan_entries(mut scan, fd, count, mut store, mut entries)?
+    resolve(mut scan, fd, mut store, mut entries)?
+    let hash = if entries.len() == count { original_hash } else {
+        finish_thin(fd, version, entries.len().to_u32(), scan.end)?
+    }
+    if fsync { std.sys.Fs.sync(fd, .Stable)? }
+    write_index(idx_path, mut entries, hash, fsync)?
+    Ingested {
+        pack_path, idx_path, count: entries.len().to_u32(), hash: git.Oid.from_sha1(hash),
+        quarantine, durable: fsync,
+    }
+}
+
+/// Publishes the pack first. An I/O failure between renames can leave a complete orphan pack.
+pub fn install(repo: git.Repo, move i: Ingested)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer { let _ = remove_stage(i.quarantine) }
+    let dir = repo.packs_dir()
+    let stem = "pack-${i.hash.to_hex()}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.rename(i.pack_path, path_in(dir, "${stem}.pack"))?
+    std.sys.Fs.rename(i.idx_path, path_in(dir, "${stem}.idx"))?
+    if i.durable { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+}
+
+/// Discards a staged pair, returning whether the quarantine directory was removed.
+pub fn discard(move i: Ingested) -> bool needs { std.sys.Fs } {
+    remove_stage(i.quarantine)
+}
+
+priv fn remove_stage(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, at: u64, n: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    if std.sys.Fs.read_at(fd, at, n, mut out)? != n {
+        fail corrupt("truncated pack file")
+    }
+}
+
+priv fn write_at_all(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < bytes.len {
+        let n = std.sys.Fs.write_at(fd, at + sent, bytes[sent..bytes.len])?
+        if n == 0 { fail std.sys.io(.Invalid, "") }
+        sent += n
+    }
+}
+
+priv fn copy_spool(path: str, dest: std.os.Fd) -> (u64, u32, u64, [u8; 20])
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    let size = meta.len
+    if !(meta.kind is .File) || size < 32 || size > MAX_PACK_BYTES {
+        fail corrupt("invalid pack file size")
+    }
+    let buf = std.bytes.Bytes.with_capacity(WINDOW_BYTES)
+    read_exact(fd, 0, 12, mut buf)?
+    let header = buf.view_of()
+    if !std.bytes.eq(header[0..4], b"PACK") { fail corrupt("invalid pack signature") }
+    let version = std.bytes.load_u32_be(header, 4)
+    if version != 2 && version != 3 { fail corrupt("unsupported pack version") }
+    let count = std.bytes.load_u32_be(header, 8).to_u64()
+    if count > MAX_ENTRIES || count > (size - 32) / 9 {
+        fail corrupt("invalid pack entry count")
+    }
+    let end = size - 20
+    let hash = std.crypto.Sha1.new()
+    let at: u64 = 0
+    while at < end {
+        let n = std.num.min<u64>(WINDOW_BYTES, end - at)
+        buf.clear()
+        read_exact(fd, at, n, mut buf)?
+        hash.update(buf.view_of())
+        std.sys.Fs.write_all(dest, buf.view_of())?
+        at += n
+    }
+    buf.clear()
+    read_exact(fd, end, 20, mut buf)?
+    let digest = hash.finish()
+    if !std.bytes.eq(buf.view_of(), digest) || std.sys.Fs.stat_fd(fd)?.len != size {
+        fail corrupt("pack checksum mismatch")
+    }
+    std.sys.Fs.write_all(dest, digest)?
+    (size, version, count, digest)
+}
+
+@derive(Copy)
+priv enum Base {
+    Full { kind: git.ObjectKind },
+    Ofs { row: u64 },
+    Ref { oid: git.Oid },
+}
+
+priv struct Entry {
+    priv offset: u64
+    priv body: u64
+    priv size: u64
+    priv base: Base
+    priv crc: u32 = 0
+    priv resolved: Option<Resolved> = .None
+    priv child: Option<u64> = .None
+    priv next: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Resolved {
+    priv oid: git.Oid
+    priv kind: git.ObjectKind
+    priv size: u64
+    priv parent: Option<u32>
+    priv depth: u64
+}
+
+priv struct Scan {
+    priv end: u64
+    priv start: u64 = 0
+    priv window: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WINDOW_BYTES)
+    priv scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+}
+
+priv fn Scan.ensure(mut s: Scan, fd: std.os.Fd, at: u64, want: u64)
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    if at >= s.end { fail corrupt("missing pack entry data") }
+    let needed = std.num.min<u64>(want, s.end - at)
+    if at >= s.start && at + needed <= s.start + s.window.len() { return }
+    s.window.clear()
+    read_exact(fd, at, std.num.min<u64>(WINDOW_BYTES, s.end - at), mut s.window)?
+    s.start = at
+}
+
+priv fn inflate_once(bytes: [u8], size: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>)
+    -> Option<u64> fails { gitd.Error } {
+    let options = std.compress.deflate.Options { max_out: size }
+    let res: Option<std.compress.deflate.InflatedInto> = try {
+        .Some(std.compress.deflate.inflate_zlib_consumed_with_scratch_into(bytes, options, mut scratch, mut out)?)
+    } catch {
+        std.compress.deflate.Error.Truncated => .None,
+        _ => fail corrupt("invalid compressed pack entry"),
+    }
+    if res is .Some(got) {
+        if got.written != size { fail corrupt("pack entry size mismatch") }
+        return .Some(got.consumed)
+    }
+    .None
+}
+
+// The inflater isn't resumable: retry with geometrically more input, reading at most a window per call.
+priv fn inflate_entry(mut s: Scan, fd: std.os.Fd, e: Entry, mut out: Vec<u8>) -> (u64, u32)
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    s.ensure(fd, e.body, 1)?
+    let head = s.window.view_range(e.body - s.start, s.window.len())
+    let limit = std.num.min<u64>(s.end - e.body, MAX_COMPRESSED_BYTES)
+    if inflate_once(head, e.size, mut s.scratch, mut out)? is .Some(n) {
+        return (n, std.hash.crc32_from(e.crc, head[0..n]))
+    }
+    let spill = std.bytes.Bytes.new()
+    spill.push_bytes(head)
+    while spill.len() < limit {
+        let goal = std.num.min<u64>(std.num.max<u64>(WINDOW_BYTES, spill.len() * 2), limit)
+        while spill.len() < goal {
+            let n = std.num.min<u64>(WINDOW_BYTES, goal - spill.len())
+            read_exact(fd, e.body + spill.len(), n, mut spill)?
+        }
+        let bytes = spill.view_of()
+        if inflate_once(bytes, e.size, mut s.scratch, mut out)? is .Some(n) {
+            return (n, std.hash.crc32_from(e.crc, bytes[0..n]))
+        }
+    }
+    fail corrupt("truncated or oversized compressed pack entry")
+}
+
+priv fn take_byte(bytes: [u8], mut at: u64) -> u8 fails { gitd.Error } {
+    if at >= bytes.len { fail corrupt("truncated pack entry header") }
+    let b = bytes[at]
+    at += 1
+    b
+}
+
+priv fn entry_size(bytes: [u8], first: u8, mut at: u64) -> u64 fails { gitd.Error } {
+    let size = (first & 15).to_u64()
+    let b = first
+    let shift: u64 = 4
+    while (b & 128) != 0 {
+        if shift >= 32 { fail corrupt("oversized pack entry header") }
+        b = take_byte(bytes, mut at)?
+        size |= (b & 127).to_u64() << shift
+        shift += 7
+    }
+    if size > MAX_OBJECT_BYTES { fail corrupt("pack object exceeds 64 MiB") }
+    size
+}
+
+priv fn ofs_row(bytes: [u8], offset: u64, entries: Vec<Entry>, mut at: u64) -> u64 fails { gitd.Error } {
+    let b = take_byte(bytes, mut at)?
+    let distance = (b & 127).to_u64()
+    while (b & 128) != 0 {
+        if distance > MAX_PACK_BYTES / 128 { fail corrupt("invalid OFS delta distance") }
+        b = take_byte(bytes, mut at)?
+        distance = ((distance + 1) << 7) | (b & 127).to_u64()
+    }
+    if distance == 0 || distance > offset - 12 { fail corrupt("invalid OFS delta distance") }
+    let target = offset - distance
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = entries[mid].offset
+        if off == target { return mid }
+        if off < target { lo = mid + 1 } else { hi = mid }
+    }
+    fail corrupt("OFS delta base is not an entry boundary")
+}
+
+priv fn scan_entry(mut s: Scan, fd: std.os.Fd, offset: u64, entries: Vec<Entry>) -> Entry
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    s.ensure(fd, offset, 32)?
+    let bytes = s.window.view_range(offset - s.start, s.window.len())
+    let at: u64 = 0
+    let b = take_byte(bytes, mut at)?
+    let code = (b >> 4) & 7
+    let size = entry_size(bytes, b, mut at)?
+    let base: Base = match code {
+        6 => .Ofs(ofs_row(bytes, offset, entries, mut at)?),
+        7 => {
+            if bytes.len - at < 20 { fail corrupt("truncated REF delta base") }
+            let oid = git.Oid.from_bytes(git.ObjectFormat.Sha1, bytes[at..at + 20])?
+            at += 20
+            .Ref(oid)
+        },
+        _ => {
+            let .Some(kind) = git.ObjectKind.from_pack_type(code) else { fail corrupt("invalid pack object type") }
+            .Full(kind)
+        },
+    }
+    Entry { offset, body: offset + at, size, base, crc: std.hash.crc32(bytes[0..at]) }
+}
+
+priv fn scan_entries(mut s: Scan, fd: std.os.Fd, count: u64, mut store: git.object.Store, mut entries: Vec<Entry>)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let offset: u64 = 12
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        let e = scan_entry(mut s, fd, offset, entries)?
+        out.clear()
+        let (n, crc) = inflate_entry(mut s, fd, e, mut out)?
+        e.crc = crc
+        if e.base is .Full(kind) {
+            e.resolved = .Some(identify(mut store, kind, out.view_of(), .None, 0)?)
+        }
+        offset = e.body + n
+        entries.push(move e)
+    }
+    if offset != s.end { fail corrupt("extra bytes after the last pack entry") }
+}
+
+priv fn identify(mut store: git.object.Store, kind: git.ObjectKind, body: [u8], parent: Option<u32>, depth: u64)
+    -> Resolved needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let oid = git.Oid.hash_object(git.ObjectFormat.Sha1, kind, body)
+    // Check type and length against the existing OID; this does not detect equal-length collisions.
+    let old: Option<git.object.Header> = try {
+        .Some(store.read_header(oid)?)
+    } catch {
+        git.Error.ObjectNotFound => .None,
+        _ => ?,
+    }
+    if old is .Some(header) {
+        if header.kind != kind || header.size != body.len { fail corrupt("object ID conflicts with repository") }
+    }
+    Resolved { oid, kind, size: body.len, parent, depth }
+}
+
+priv struct CacheSlot {
+    priv row: Option<u64> = .None
+    priv data: Vec<u8> = []
+}
+
+priv struct Resolve {
+    // An ordered map gives bounded lookup cost on peer-controlled OIDs without a Random effect.
+    priv waiting: std.BTreeMap<git.Oid, u64> = std.BTreeMap.new()
+    priv queue: Vec<u64> = []
+    priv cache: Vec<CacheSlot>
+    priv left: u64 = 0
+}
+
+priv fn Resolve.publish(mut r: Resolve, mut entries: Vec<Entry>, row: u64) fails { gitd.Error } {
+    let .Some(obj) = entries[row].resolved else { fail corrupt("unresolved base object") }
+    if r.waiting.remove(obj.oid) is .Some(head) {
+        let last = head
+        while entries[last].next is .Some(next) { last = next }
+        entries[last].next = entries[row].child
+        entries[row].child = .Some(head)
+    }
+    if entries[row].child is .Some(_) { r.queue.push(row) }
+}
+
+priv fn resolve(mut s: Scan, fd: std.os.Fd, mut store: git.object.Store, mut entries: Vec<Entry>)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let cache: Vec<CacheSlot> = []
+    for _ in 0..CACHE_SLOTS { cache.push(CacheSlot {}) }
+    let r = Resolve { cache }
+    let original = entries.len()
+    for row in 0..original {
+        match entries[row].base {
+            .Ofs(parent) => {
+                entries[row].next = entries[parent].child
+                entries[parent].child = .Some(row)
+                r.left += 1
+            },
+            .Ref(oid) => {
+                entries[row].next = r.waiting.get_cloned(oid)
+                r.waiting.insert(oid, row)
+                r.left += 1
+            },
+            .Full(_) => (),
+        }
+    }
+    for row in 0..original {
+        if entries[row].resolved is .Some(_) { r.publish(mut entries, row)? }
+    }
+    let cursor: u64 = 0
+    let thin_cursor: u64 = 0
+    while r.left != 0 {
+        if cursor == r.queue.len() {
+            // Try external bases only after exhausting every in-pack dependency currently known.
+            if !append_thin(mut r, mut s, fd, mut store, mut entries, mut thin_cursor, original)? {
+                fail corrupt("missing or cyclic REF delta base")
+            }
+        }
+        let parent = r.queue[cursor]
+        cursor += 1
+        resolve_children(mut r, mut s, fd, mut store, mut entries, parent)?
+    }
+}
+
+priv fn cache_put(mut cache: Vec<CacheSlot>, row: u64, data: [u8]) {
+    if data.len > CACHE_ENTRY_BYTES { return }
+    let slot = row % CACHE_SLOTS
+    cache[slot].row = .Some(row)
+    cache[slot].data.clear()
+    cache[slot].data.push_bytes(data)
+}
+
+priv fn apply(mut s: Scan, fd: std.os.Fd, e: Entry, base: [u8]) -> Vec<u8>
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let code: Vec<u8> = []
+    let _ = inflate_entry(mut s, fd, e, mut code)?
+    try { git.pack.apply_delta(base, code.view_of(), MAX_OBJECT_BYTES)? } catch {
+        _ => fail corrupt("invalid pack delta instructions"),
+    }
+}
+
+priv fn materialize(mut s: Scan, fd: std.os.Fd, entries: Vec<Entry>, cache: Vec<CacheSlot>, row: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let chain: Vec<u64> = []
+    let cur = row
+    let body: Vec<u8> = []
+    while true {
+        let slot = cur % CACHE_SLOTS
+        if cache[slot].row == .Some(cur) {
+            body.push_bytes(cache[slot].data.view_of())
+            break
+        }
+        let .Some(obj) = entries[cur].resolved else { fail corrupt("unresolved base object") }
+        if obj.parent is .Some(parent) {
+            chain.push(cur)
+            cur = parent.to_u64()
+        } else {
+            let _ = inflate_entry(mut s, fd, entries[cur], mut body)?
+            break
+        }
+    }
+    let len = chain.len()
+    while len > 0 {
+        len -= 1
+        body = apply(mut s, fd, entries[chain[len]], body.view_of())?
+    }
+    body
+}
+
+priv fn resolve_children(mut r: Resolve, mut s: Scan, fd: std.os.Fd, mut store: git.object.Store,
+    mut entries: Vec<Entry>, parent: u64) needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let .Some(obj) = entries[parent].resolved else { fail corrupt("unresolved base object") }
+    if obj.depth >= MAX_DELTA_DEPTH { fail corrupt("pack delta chain too deep") }
+    let body = materialize(mut s, fd, entries, r.cache, parent)?
+    cache_put(mut r.cache, parent, body.view_of())
+    let child = entries[parent].child
+    while child is .Some(row) {
+        let data = apply(mut s, fd, entries[row], body.view_of())?
+        child = entries[row].next
+        entries[row].resolved = .Some(identify(mut store, obj.kind, data.view_of(), .Some(parent.to_u32()), obj.depth + 1)?)
+        r.publish(mut entries, row)?
+        if entries[row].child is .Some(_) { cache_put(mut r.cache, row, data.view_of()) }
+        r.left -= 1
+    }
+}
+
+priv fn append_thin(mut r: Resolve, mut s: Scan, fd: std.os.Fd, mut store: git.object.Store,
+    mut entries: Vec<Entry>, mut cursor: u64, original: u64)
+    -> bool needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    while cursor < original {
+        let e = entries[cursor]
+        cursor += 1
+        if e.resolved is .Some(_) { continue }
+        let .Ref(oid) = e.base else { continue }
+        let obj = try {
+            store.read(oid)?
+        } catch {
+            git.Error.ObjectNotFound => continue,
+            _ => ?,
+        }
+        let size = obj.data.len()
+        if git.Oid.hash_object(git.ObjectFormat.Sha1, obj.kind, obj.data.view_of()) != oid {
+            fail corrupt("thin base does not match its object ID")
+        }
+        if entries.len() == MAX_ENTRIES { fail corrupt("too many entries after thin repair") }
+        let bytes: Vec<u8> = []
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let header_len = gitd.packout.encode_entry(mut bytes, obj.kind, obj.data.view_of(), mut scratch)
+        let body = s.end + header_len
+        if bytes.len() + 20 > MAX_PACK_BYTES - s.end { fail corrupt("pack exceeds file size limit") }
+        write_at_all(fd, s.end, bytes.view_of())?
+        let row = entries.len()
+        entries.push(Entry {
+            offset: s.end, body, size, base: .Full(obj.kind),
+            crc: std.hash.crc32(bytes.view_of()),
+            resolved: .Some(Resolved { oid, kind: obj.kind, size, parent: .None, depth: 0 }),
+        })
+        s.end += bytes.len()
+        cache_put(mut r.cache, row, obj.data.view_of())
+        r.publish(mut entries, row)?
+        return true
+    }
+    false
+}
+
+priv fn finish_thin(fd: std.os.Fd, version: u32, count: u32, end: u64) -> [u8; 20]
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let header = gitd.packout.pack_header(version, count)
+    write_at_all(fd, 0, header)?
+    let hash = std.crypto.Sha1.new()
+    let buf = std.bytes.Bytes.with_capacity(WINDOW_BYTES)
+    let at: u64 = 0
+    while at < end {
+        let n = std.num.min<u64>(WINDOW_BYTES, end - at)
+        buf.clear()
+        read_exact(fd, at, n, mut buf)?
+        hash.update(buf.view_of())
+        at += n
+    }
+    let digest = hash.finish()
+    write_at_all(fd, end, digest)?
+    digest
+}
+
+priv fn put_u32(mut into: std.bytes.Bytes, value: u32) {
+    let buf: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value.swap_bytes())
+    into.push_bytes(buf)
+}
+
+priv fn oid_of(e: Entry) -> git.Oid {
+    if e.resolved is .Some(obj) { return obj.oid }
+    git.Oid.zero(git.ObjectFormat.Sha1)
+}
+
+priv fn write_index(path: str, mut entries: Vec<Entry>, hash: [u8; 20], fsync: bool)
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    entries.sort_by { a, b =>
+        let order = git.Oid.cmp(oid_of(a), oid_of(b))
+        if order is .Equal { std.Ord.cmp(a.offset, b.offset) } else { order }
+    }
+    let out = std.bytes.Bytes.with_capacity(1072 + entries.len() * 28)
+    put_u32(mut out, 0xff744f63)
+    put_u32(mut out, 2)
+    let row: u64 = 0
+    for bucket in 0..256 {
+        while row < entries.len() && oid_of(entries[row]).byte(0).to_u64() <= bucket { row += 1 }
+        put_u32(mut out, row.to_u32())
+    }
+    let prior: Option<Resolved> = .None
+    for e in entries {
+        let .Some(obj) = e.resolved else { fail corrupt("unresolved pack object") }
+        if prior is .Some(old) && old.oid == obj.oid && (old.size != obj.size || old.kind != obj.kind) {
+            fail corrupt("conflicting objects in pack")
+        }
+        for i in 0..20 { out.push_byte(obj.oid.byte(i)) }
+        prior = .Some(obj)
+    }
+    for e in entries { put_u32(mut out, e.crc) }
+    let large: u32 = 0
+    for e in entries {
+        if e.offset < 0x80000000 {
+            put_u32(mut out, e.offset.to_u32())
+        } else {
+            put_u32(mut out, 0x80000000 | large)
+            large += 1
+        }
+    }
+    for e in entries {
+        if e.offset >= 0x80000000 {
+            put_u32(mut out, (e.offset >> 32).to_u32())
+            put_u32(mut out, (e.offset & 0xffffffff).to_u32())
+        }
+    }
+    out.push_bytes(hash)
+    let digest = std.crypto.sha1(out.view_of())
+    out.push_bytes(digest)
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, out.view_of())?
+    if fsync { std.sys.Fs.sync(fd, .Stable)? }
+}
