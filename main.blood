@@ -65,6 +65,7 @@ pub fn main() -> u8 {
                         gitd.serve.App(gitd.serve.Site { root: a.root.clone(), capability: cfg.capability.clone(), door: .Local }),
                     } { gitd.httpd.serve_signals(listener, .{}, watched)? }
                 }
+                "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
                 _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
             }
             0
