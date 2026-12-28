@@ -137,3 +137,40 @@ test "pushes stop while the repository can still be read" {
         assert PUSH_PACK_LIMIT < gitd.objread.MAX_PACKS
     }
 }
+
+// A branch pointed at a commit whose tree is nowhere.
+priv fn broken_push() -> std.bytes.Bytes fails { gitd.Error } {
+    let commit = "tree 1111111111111111111111111111111111111111\n\nm\n"
+    let body = std.bytes.of_str(commit)
+    let id = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Commit, body.view_of())
+    let out = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    line.push_str("${zeros()} ${id.to_hex()} refs/heads/broken")
+    line.push_byte(0)
+    line.push_str("report-status")
+    gitd.pkt.put(mut out, line.view_of())?
+    gitd.pkt.flush(mut out)
+    let pack: Vec<u8> = []
+    let header = gitd.packout.pack_header(2, 1)
+    pack.push_bytes(header)
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let _ = gitd.packout.encode_entry(mut pack, git.ObjectKind.Commit, body.view_of(), mut scratch)
+    let digest = std.crypto.sha1(pack.view_of())
+    out.push_bytes(pack.view_of())
+    out.push_bytes(digest)
+    out
+}
+
+test "a push that is not connected leaves nothing in the repository" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        gitd.repo.init(tmp.path(), "r")?
+        let repo = gitd.repo.open(tmp.path(), "r")?
+        let (changed, report) = pushed(repo, broken_push()?, true)?
+        assert changed.is_empty()
+        assert has(report.view_of(), b"ng refs/heads/broken missing necessary objects")
+        assert pack_files(repo) == 0
+        assert std.sys.Fs.list(gitd.repo.quarantine_dir(repo))?.is_empty()
+    }
+}

@@ -279,6 +279,13 @@ priv fn ensure_pack(mut s: Store, idx_path: str, pack_path: str)
     let _ = s.names.insert(pack_path.clone())
 }
 
+/// Makes a pack that is still in quarantine readable, so that it can be checked before it joins
+/// the repository. It stays readable after it is renamed into place.
+pub fn Store.add_staged(mut s: Store, idx_path: str, pack_path: str)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    ensure_pack(mut s, idx_path, pack_path)?
+}
+
 /// Discovers new pairs. Previously admitted packs stay pinned, even if Git unlinks the paths.
 pub fn Store.refresh(mut s: Store) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     for i in 0..s.dirs.len() {

@@ -90,6 +90,9 @@ pub fn install(repo: git.Repo, move i: Ingested)
     if i.durable { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
 }
 
+/// The quarantine directory, gone after `install` or `discard`.
+pub fn Ingested.stage_dir(i: Ingested) -> str { i.quarantine.clone() }
+
 /// `install` under a `.keep` file, which stops `git repack -d` deleting the pack while no ref
 /// reaches it yet. The caller removes the returned file after updating refs. `.None` means a
 /// keep that is not ours already covers the pack.
