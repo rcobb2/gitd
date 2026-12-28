@@ -438,7 +438,17 @@ def build_note():
     line = [n for n in r["notes"] if n.startswith("discarded build output")]
     assert len(line) == 1 and "MiB" in line[0] and all(n in line[0] for n in ("build/", "node_modules/", "a.o")), r
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note]
+def written_while_closing():
+    w = start(A, "--task", "late")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / ".gitignore").write_text("*.o\n*.local\n"); git("commit", "-qam", "ignore local", cwd=co)
+    fake, mark = TMP / "late-git", TMP / "late.mark"; fake.mkdir()
+    (fake / "git").write_text(f'#!/bin/sh\n{shutil.which("git")} "$@"; rc=$?\ncase "$*" in *--ignored=matching*) [ -e {mark} ] || {{ : > {mark}; echo late > {co}/late.local; }};; esac\nexit $rc\n')
+    (fake / "git").chmod(0o755)
+    r = js(wk(A, "close", w["id"], "--json", code=1, env={"PATH": f"{fake}:{ENV['PATH']}"}))
+    assert mark.exists() and not r["removed"] and r["ignored"] == ["late.local"] and (co / "late.local").read_text() == "late\n", r
+    wk(A, "close", w["id"], "--discard-ignored")
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing]
 passed, failed, skipped = 0, [], []
 try:
     setup()

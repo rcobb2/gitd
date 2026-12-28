@@ -252,6 +252,16 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     if now.head != done.snap.head || now.index_tree != done.snap.index_tree || now.work_tree != done.snap.work_tree {
         return kept(rec, "the checkout changed while it was being saved")
     }
+    // Something still running here may have written one since the first look.
+    if !opts.discard_ignored {
+        let again: Vec<str> = Vec.new()
+        let late = precious_ignored(co, "", mut again)?
+        if !late.is_empty() {
+            let result = kept(rec, "ignored files appeared while closing; move them or discard them explicitly")
+            result.ignored = move late
+            return result
+        }
+    }
     let notes = done.result.warnings.clone()
     for line in left.staying() { notes.push(line.clone()) }
     if !dropped.is_empty() { notes.push(build_note(co, dropped)) }
