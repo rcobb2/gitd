@@ -45,6 +45,21 @@ priv fn marked(text: str) -> bool {
     (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY")) || text.contains("AGE-SECRET-KEY-1")
 }
 
+// A commit or tag message with a private key, or a known token prefix followed by a token's
+// worth of characters.
+priv fn leaks(message: str) -> bool {
+    if marked(message) { return true }
+    for prefix in TOKEN_PREFIXES {
+        let parts = message.split(prefix)
+        for i in 1..parts.len() {
+            let n: u64 = 0
+            while n < parts[i].len() && host_byte(parts[i].byte(n)) { n += 1 }
+            if n >= 16 { return true }
+        }
+    }
+    false
+}
+
 priv fn report_finding(mut list: Vec<Finding>, move f: Finding) {
     if list.len() >= MAX_FINDINGS { return }
     for old in list {
@@ -184,9 +199,9 @@ priv fn scan_messages(site: Site, commits: Vec<str>, mut scan: Scan)
     for c in commits { args.push(c.clone()) }
     args.push("--")
     for rec in gitd.gitcmd.records(std.bytes.of_str(local_text(site.dir, args)?)) {
-        if rec.len() >= 40 && marked(rec) {
+        if rec.len() >= 40 && leaks(rec) {
             report_finding(mut scan.problems, Finding { commit: rec[0..40].clone(), path: "(commit message)",
-                kind: "secret", detail: "contains a private key" })
+                kind: "secret", detail: "contains a private key or access token" })
         }
     }
 }
