@@ -1,0 +1,98 @@
+namespace gitd.objread
+
+priv fn git_run(dir: str, script: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some(["PATH=${path}", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"])
+    for arg in ["-ec", script.clone(), "objread-test", dir.clone()] { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { std.sys.Stdio.eprintln(out.stderr) }
+    assert out.status is .Code(0)
+}
+
+test "pinned pack survives git gc and a later lookup discovers its replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        git_run(tmp.path(), "
+            git init -q --bare --object-format=sha1 \"$1/repo\"
+            cd \"$1/repo\"
+            oid=$(printf before | git hash-object -w --stdin)
+            git update-ref refs/tags/before \"$$oid\"
+            git gc --prune=now
+        ")?
+        let repo = git.open(tmp.join("repo")?)?
+        let store = open(repo)?
+        defer store.close()
+        let first = git.Oid.hash_object(store.format, git.ObjectKind.Blob, b"before")
+        let .Some(loc) = store.locate(first)? else { std.test.fail_msg("first blob was not packed"); return }
+        let pinned = store.inspect(loc)?
+        let packs = std.sys.Fs.list(repo.packs_dir())?
+        git_run(tmp.path(), "
+            cd \"$1/repo\"
+            oid=$(printf after | git hash-object -w --stdin)
+            git update-ref refs/tags/after \"$$oid\"
+            git gc --prune=now
+        ")?
+        for file in packs {
+            if std.text.ends_with(file.name, ".pack") {
+                assert !std.sys.Fs.exists(std.path.join(repo.packs_dir(), file.name))?
+            }
+        }
+        let raw = std.bytes.Bytes.new()
+        store.raw(pinned, mut raw)?
+        let old_obj = store.read(first)?
+        assert std.bytes.eq(old_obj.data.view_of(), b"before")
+        let newer = git.Oid.hash_object(store.format, git.ObjectKind.Blob, b"after")
+        let new_obj = store.read(newer)?
+        assert std.bytes.eq(new_obj.data.view_of(), b"after")
+        let .Some(new_loc) = store.locate(newer)? else { std.test.fail_msg("replacement pack was not found"); return }
+        assert pinned.location.pack != new_loc.pack
+        let missing = git.Oid.hash_object(store.format, git.ObjectKind.Blob, b"absent")
+        let absent = try { let _ = store.read(missing)?; false } catch {
+            git.Error.ObjectNotFound => true,
+            _ => ?,
+        }
+        assert absent
+    }
+}
+
+test "fast store finds loose objects and packs in alternates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        git_run(tmp.path(), "
+            git init -q --bare --object-format=sha1 \"$1/source\"
+            git init -q --bare --object-format=sha1 \"$1/borrower\"
+            cd \"$1/source\"
+            oid=$(printf packed | git hash-object -w --stdin)
+            git update-ref refs/tags/blob \"$$oid\"
+            git gc --prune=now
+            printf loose | git hash-object -w --stdin
+            printf '%s\\n' ../../source/objects > \"$1/borrower/objects/info/alternates\"
+        ")?
+        let repo = git.open(tmp.join("borrower")?)?
+        let store = open(repo)?
+        defer store.close()
+        for text in ["packed", "loose"] {
+            let oid = git.Oid.hash_object(store.format, git.ObjectKind.Blob, text)
+            let obj = store.read(oid)?
+            assert std.bytes.eq(obj.data.view_of(), text)
+            let header = store.read_header(oid)?
+            assert header.kind == git.ObjectKind.Blob
+            assert header.size == text.len()
+        }
+    }
+}
+
+test "decoded-base cache evicts the least recently used entry" {
+    let cache = BaseCache.new()
+    for i in 0..BASE_CACHE_COUNT { cache.put(i, git.ObjectKind.Blob, b"base") }
+    assert cache.get(0).is_some()
+    cache.put(BASE_CACHE_COUNT, git.ObjectKind.Blob, b"new")
+    assert cache.get(1).is_none()
+    assert cache.get(0).is_some()
+    assert cache.get(BASE_CACHE_COUNT).is_some()
+    assert cache.ages.len() == BASE_CACHE_COUNT
+}

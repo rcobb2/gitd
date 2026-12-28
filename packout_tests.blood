@@ -24,6 +24,20 @@ priv layer LimitedOut(sink: view std.sync.Mutex<std.bytes.Bytes>): gitd.Out {
     }
 }
 
+priv layer FileOut(fd: view std.os.Fd): gitd.Out needs { std.sys.Fs } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > WRITE_BYTES { fail std.sys.io(.Invalid, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+}
+
+priv fn save_pack(repo: git.Repo, mut store: gitd.objread.Store, objects: Vec<git.Oid>, opts: PackOpts, output: str)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(output, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    provide { FileOut(fd) } { write(repo, mut store, objects, opts)? }
+}
+
 test "Git index-pack and strict fsck accept streamed full objects" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -56,10 +70,11 @@ test "Git index-pack and strict fsck accept streamed full objects" {
         }
         assert objects.len() == 5
         let repo = git.open(tmp.join("src")?)?
-        let store = git.object.Store.open(repo)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
         let sink = std.sync.Mutex.new<std.bytes.Bytes>(std.bytes.Bytes.new())
         defer { let _ = sink.into_inner() }
-        provide { LimitedOut(sink) } { write(repo, mut store, objects)? }
+        provide { LimitedOut(sink) } { write(repo, mut store, objects, PackOpts {})? }
         let spool = tmp.join("out.pack")?
         sink.with { mut packed =>
             assert packed.len() > 1_000_000
@@ -82,15 +97,158 @@ test "Git accepts the streamed empty pack" {
         defer tmp.close_quiet()
         let _ = git_run(tmp.path(), "git init -q --object-format=sha1 --bare \"$1/repo\"", [])?
         let repo = git.open(tmp.join("repo")?)?
-        let store = git.object.Store.open(repo)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
         let sink = std.sync.Mutex.new<std.bytes.Bytes>(std.bytes.Bytes.new())
         defer { let _ = sink.into_inner() }
-        provide { LimitedOut(sink) } { write(repo, mut store, [])? }
+        provide { LimitedOut(sink) } { write(repo, mut store, [], PackOpts {})? }
         let spool = tmp.join("empty.pack")?
         sink.with { mut packed =>
             assert packed.len() == 32
             std.sys.Fs.write_atomic(spool, packed.view_of())?
         }
         let _ = git_run(tmp.path(), "git index-pack \"$1/empty.pack\"", [])?
+    }
+}
+
+test "100 MiB incompressible blob can be ingested, read and copied to a Git pack" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let hex = git_run(tmp.path(), "
+            git init -q --object-format=sha1 --bare \"$1/src\"
+            git init -q --object-format=sha1 --bare \"$1/dst\"
+            cd \"$1/src\"
+            oid=$(dd if=/dev/urandom bs=1048576 count=100 2>/dev/null | git -c core.compression=0 hash-object -w --stdin)
+            printf '%s\\n' \"$$oid\" | git pack-objects --compression=0 --stdout > \"$1/in.pack\"
+            printf '%s' \"$$oid\"
+        ", [])?
+        let oid = git.Oid.parse(hex)?
+        let repo = git.open(tmp.join("dst")?)?
+        let incoming = gitd.packin.ingest(repo, tmp.join("in.pack")?, false)?
+        assert incoming.count == 1
+        gitd.packin.install(repo, move incoming)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        let obj = store.read(oid)?
+        assert obj.data.len() == 100 * 1024 * 1024
+        assert git.Oid.hash_object(store.format, obj.kind, obj.data.view_of()) == oid
+        save_pack(repo, mut store, [oid], PackOpts {}, tmp.join("out.pack")?)?
+        let _ = git_run(tmp.path(), "
+            git index-pack \"$1/out.pack\"
+            git verify-pack \"$1/out.idx\"
+            cmp \"$1/in.pack\" \"$1/out.pack\"
+        ", [])?
+    }
+}
+
+priv fn delta_blob(mut store: gitd.objread.Store, listing: [u8]) -> (git.Oid, git.Oid, gitd.objread.Packed)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let at: u64 = 0
+    while at < listing.len {
+        let end = std.bytes.find_byte(listing, at, listing.len, '\n')
+        let oid = git.Oid.from_hex(listing[at..end])?
+        at = if end < listing.len { end + 1 } else { end }
+        if store.locate(oid)? is .Some(loc) {
+            let entry = store.inspect(loc)?
+            if entry.kind is .Delta { base, .. } && store.read_header(oid)?.kind == git.ObjectKind.Blob {
+                return (oid, base, move entry)
+            }
+        }
+    }
+    fail git.Error.ObjectNotFound
+}
+
+priv fn assert_delta_payload(raw: [u8], offset: u64, delta_type: u8, expected: [u8]) needs { std.test.Asserts } {
+    assert raw.len >= offset + 23
+    let code = (raw[offset] >> 4) & 7
+    assert code == delta_type
+    let at = offset
+    while at < raw.len && (raw[at] & 128) != 0 { at += 1 }
+    at += 1
+    if code == 7 { at += 20 } else {
+        while at < raw.len && (raw[at] & 128) != 0 { at += 1 }
+        at += 1
+    }
+    assert at <= raw.len - 20
+    assert std.bytes.eq(raw[at..raw.len - 20], expected)
+}
+
+test "packout reuses OFS and REF payloads, supports thin bases and falls back to full" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ids = git_run(tmp.path(), "
+            git init -q --object-format=sha1 -b main \"$1/src\"
+            git init -q --object-format=sha1 --bare \"$1/thin\"
+            cd \"$1/src\"
+            awk 'BEGIN { for (i=0; i<3000; ++i) printf \"shared row %04d\\n\", i }' > template
+            i=0
+            while test \"$$i\" -lt 16; do
+                { printf 'version %s\\n' \"$$i\"; cat template; } > file
+                git add file
+                git commit -qm \"version $$i\"
+                i=$((i+1))
+            done
+            git repack -ad --window=20 --depth=20
+            git rev-list --objects --all --no-object-names
+        ", [])?
+        let repo = git.open(tmp.join("src")?)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        let (want, base, packed) = delta_blob(mut store, ids)?
+        let original = std.bytes.Bytes.new()
+        store.raw(packed, mut original)?
+        let payload = original.view_range(packed.body - packed.location.offset, original.len())
+        for ofs in [false, true] {
+            let stem = if ofs { "ofs" } else { "ref" }
+            let path = tmp.join("${stem}.pack")?
+            save_pack(repo, mut store, [want, base], PackOpts { ofs_delta: ofs }, path)?
+            let _ = git_run(tmp.path(), "git index-pack \"$1/$2.pack\"; git verify-pack \"$1/$2.idx\"", [stem.clone()])?
+            let idx = std.sys.Fs.read(tmp.join("${stem}.idx")?)?
+            let index = git.pack.parse_idx(store.format, idx.view_of())?
+            let .Some(offset) = index.find(want) else { std.test.fail_msg("missing reused delta"); return }
+            let .Some(base_offset) = index.find(base) else { std.test.fail_msg("missing reused base"); return }
+            assert base_offset < offset
+            let out = std.sys.Fs.read(path)?
+            assert_delta_payload(out.view_of(), offset, if ofs { 6 } else { 7 }, payload)
+        }
+        let path = tmp.join("full.pack")?
+        save_pack(repo, mut store, [want], PackOpts { ofs_delta: true }, path)?
+        let out = std.sys.Fs.read(path)?
+        assert (out[12] >> 4) & 7 == 3
+        let _ = git_run(tmp.path(), "git index-pack \"$1/full.pack\"; git verify-pack \"$1/full.idx\"", [])?
+
+        let have: std.BTreeSet<git.Oid> = std.BTreeSet.new()
+        let _ = have.insert(base)
+        let thin_path = tmp.join("thin.pack")?
+        save_pack(repo, mut store, [want], PackOpts { ofs_delta: true, thin_have: move have }, thin_path)?
+        let thin = std.sys.Fs.read(thin_path)?
+        assert_delta_payload(thin.view_of(), 12, 7, payload)
+        let _ = git_run(tmp.path(), "
+            git -C \"$1/src\" cat-file blob \"$2\" | git -C \"$1/thin\" hash-object -w --stdin
+            git -C \"$1/thin\" index-pack --stdin --fix-thin < \"$1/thin.pack\"
+            git -C \"$1/thin\" cat-file -e \"$3\"
+        ", [base.to_hex(), want.to_hex()])?
+
+        // A correct-looking trailer and index cannot hide an altered entry from packout.
+        let _ = git_run(tmp.path(), "chmod u+w \"$1/src/.git/objects/pack/\"*.pack", [])?
+        for file in std.sys.Fs.list(repo.packs_dir())? {
+            if !std.text.ends_with(file.name, ".pack") { continue }
+            let fd = std.sys.Fs.open(std.path.join(repo.packs_dir(), file.name), .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let byte: [u8; 1] = [payload[0] ^ 1]
+            assert std.sys.Fs.write_at(fd, packed.body, byte)? == 1
+        }
+        let fresh = gitd.objread.open(repo)?
+        defer fresh.close()
+        let rejected = try {
+            save_pack(repo, mut fresh, [want, base], PackOpts {}, tmp.join("corrupt.pack")?)?
+            false
+        } catch {
+            git.Error.ChecksumMismatch => true,
+            _ => ?,
+        }
+        assert rejected
     }
 }
