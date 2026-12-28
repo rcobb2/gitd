@@ -15,6 +15,8 @@ priv const FETCH_TIMEOUT: u64 = 45 * SECOND
 priv const ZERO: str = "0000000000000000000000000000000000000000"
 priv const HEAD_CONFLICT: str = "refs/heads/conflict/"
 priv const TAG_CONFLICT: str = "refs/tags/conflict/"
+priv const HELD_PREFIX: str = "refs/gitd/held/"
+priv const HELD_FILE: str = "sync-held"
 
 pub shareable service Git {
     fn exec(cwd: str, args: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError }
@@ -277,16 +279,47 @@ priv fn lookup(view: Vec<Named>, name: str) -> str {
     ZERO.clone()
 }
 
+// A local change supersedes what this keeper was showing under the name, and whatever the new value
+// contains. A version it was not showing there (the other side of a conflict) stays one, unless its
+// conflict ref was deleted too: otherwise an ordinary push would silently drop acknowledged work.
+priv fn record_local(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncstate.State, name: str,
+    old: str, new: str, actual: Vec<Named>, before: Vec<Named>) needs { Git } fails { gitd.Error, std.sys.IoError } {
+    let value: Option<git.Oid> = if new == ZERO { .None } else { .Some(oid(new)?) }
+    let siblings = state.siblings(name)
+    let shown: Vec<git.Oid> = []
+    for text in [old.clone(), new.clone()] {
+        if text != ZERO { shown.push(oid(text)?) }
+    }
+    let probe = siblings.clone()
+    for id in shown { probe.push(gitd.syncstate.Entry { oid: .Some(id), clock: [], author: node.clone() }) }
+    let edges = ancestry(repo, name, probe)?
+    let dismissed: Vec<gitd.syncstate.Entry> = []
+    for side in gitd.syncstate.resolve(siblings, node, { a, b => ancestor(edges, a, b) }).conflicts {
+        let label = conflict_name(name, side.label)
+        let .Some(id) = side.entry.oid else { continue }
+        if lookup(before, label) == id.to_hex() && lookup(actual, label) == ZERO { dismissed.push(side.entry.clone()) }
+    }
+    let beside: Vec<gitd.syncstate.Entry> = []
+    for entry in siblings {
+        let .Some(id) = entry.oid else { continue }
+        if dismissed.contains(entry) { continue }
+        if (shown.find { s => s == id || ancestor(edges, id, s) }).is_none() { beside.push(entry.clone()) }
+    }
+    if beside.is_empty() { gitd.syncstate.record(mut state, node, name, value)? }
+    else { gitd.syncstate.record_beside(mut state, node, name, value, beside)? }
+}
+
 priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncstate.State, actual: Vec<Named>, before: Vec<Named>)
     needs { Git } fails { gitd.Error, std.sys.IoError } {
     for item in actual {
-        if normal(item.name) && lookup(before, item.name) != item.oid {
-            gitd.syncstate.record(mut state, node, item.name, .Some(oid(item.oid)?))?
+        let old = lookup(before, item.name)
+        if normal(item.name) && old != item.oid {
+            record_local(repo, node, mut state, item.name, old, item.oid, actual, before)?
         }
     }
     for item in before {
         if normal(item.name) && lookup(actual, item.name) == ZERO {
-            gitd.syncstate.record(mut state, node, item.name, .None)?
+            record_local(repo, node, mut state, item.name, item.oid, ZERO, actual, before)?
         }
     }
     for name in gitd.syncstate.changed_refs(gitd.syncstate.State.new(), state) {
@@ -311,28 +344,91 @@ priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncs
     }
 }
 
-priv fn ensure_names(wanted: Vec<Named>, actual: Vec<Named>, before: Vec<Named>) fails { gitd.Error } {
-    let names: Vec<str> = []
-    for item in wanted {
-        if !normal(item.name) && lookup(actual, item.name) != ZERO && lookup(before, item.name) == ZERO {
-            fail refusal("derived conflict ref collides with an existing branch")
-        }
-        names.push(std.text.ascii_lower_str(item.name))
+// Ref names that cannot exist side by side: equal when case is ignored, or one is a directory of the other.
+priv struct Names { leaves: std.SecureMap<str, bool>, dirs: std.SecureMap<str, bool> }
+
+priv fn prefixes(low: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = low.clone()
+    while path.contains("/") {
+        let at = path.rfind("/") ?? 0
+        path = path[0..at].clone()
+        out.push(path.clone())
     }
+    out
+}
+
+priv fn collides(names: Names, name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    std.SecureMap.contains_str(names.leaves, low) || std.SecureMap.contains_str(names.dirs, low) ||
+        prefixes(low).find { p => std.SecureMap.contains_str(names.leaves, p) }.is_some()
+}
+
+priv fn claim(mut names: Names, name: str) {
+    let low = std.text.ascii_lower_str(name)
+    for p in prefixes(low) { std.SecureMap.insert(mut names.dirs, p.clone(), true) }
+    std.SecureMap.insert(mut names.leaves, low, true)
+}
+
+priv struct Settled { view: Vec<Named>, held: Vec<Named> }
+
+// Refs already here stay. A newcomer that collides is held back: it remains in the state and on the
+// keeper that made it, and every other ref still syncs.
+priv fn settle(wanted: Vec<Named>, actual: Vec<Named>, before: Vec<Named>) -> Settled
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    let names = Names { leaves: std.SecureMap.new()?, dirs: std.SecureMap.new()? }
     for item in actual {
-        if !normal(item.name) && lookup(before, item.name) == ZERO { names.push(std.text.ascii_lower_str(item.name)) }
+        if !normal(item.name) && lookup(before, item.name) == ZERO { claim(mut names, item.name) }
     }
-    names.sort()
-    for i in 0..names.len() {
-        if i > 0 && names[i] == names[i - 1] { fail refusal("case-insensitive ref collision") }
-        let path = names[i].clone()
-        while path.contains("/") {
-            let at = path.rfind("/") ?? 0
-            path = path[0..at].clone()
-            let found = try names.binary_search(path)
-            if found.is_ok() { fail refusal("ref directory collision") }
+    for item in wanted {
+        if lookup(actual, item.name) != ZERO { claim(mut names, item.name) }
+    }
+    let out = Settled { view: [], held: [] }
+    for item in wanted {
+        let present = lookup(actual, item.name) != ZERO
+        // A branch this keeper did not derive already has the name of a conflict ref.
+        let foreign = present && !normal(item.name) && lookup(before, item.name) == ZERO
+        if foreign || (!present && collides(names, item.name)) { out.held.push(item.clone()) }
+        else {
+            if !present { claim(mut names, item.name) }
+            out.view.push(item.clone())
         }
     }
+    out
+}
+
+// Held tips need a ref of their own, or gc could take them. The list is for `gitd sync status`.
+priv fn anchor(repo: git.Repo, held: Vec<Named>)
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let existing: Vec<str> = []
+    for r in gitd.refs.list(repo, true)? {
+        if !r.name.starts_with(HELD_PREFIX) { continue }
+        existing.push(r.name.clone())
+        let target = r.name[HELD_PREFIX.len()..r.name.len()].clone()
+        if (held.find { item => item.oid == target }).is_none() {
+            apply_change(repo, r.name, oid(target)?, git.Oid.zero(.Sha1), false)?
+        }
+    }
+    for item in held {
+        let name = "$HELD_PREFIX${item.oid}"
+        if existing.contains(name) { continue }
+        apply_change(repo, name, git.Oid.zero(.Sha1), oid(item.oid)?, false)?
+        existing.push(name)
+    }
+    let path = "${sync_dir(repo)}/$HELD_FILE"
+    let text = std.json.encode(held.map { item => item.name.clone() })
+    let old = bounded(path, MAX_JOURNAL)?
+    if held.is_empty() {
+        if old.is_some() { std.sys.Fs.remove(path)? }
+    } else if old != .Some(text.clone()) {
+        std.sys.Fs.write_atomic(path, text)?
+    }
+}
+
+/// Names of the refs this keeper is holding back because of a name collision.
+pub fn held_refs(root: str, repo: str) -> Vec<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let .Some(text) = bounded("$root/repos/$repo.git/gitd/$HELD_FILE", MAX_JOURNAL)? else { return [] }
+    std.json.decode<Vec<str>>(text) catch { _ => fail refusal("invalid held ref list") }
 }
 
 priv fn plan(actual: Vec<Named>, before: Vec<Named>, wanted: Vec<Named>) -> Vec<Change> {
@@ -379,10 +475,13 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
     let path = "${sync_dir(repo)}/sync-journal"
     let .Some(text) = bounded(path, MAX_JOURNAL)? else { return }
     let journal = std.json.decode<Journal>(text) catch { _ => fail refusal("invalid sync journal") }
+    let failed_ref = ""
     if !journal.finish {
         let base = gitd.syncstate.decode(journal.base)?
         let merged = gitd.syncstate.decode(journal.state)?
         let raced: Vec<Named> = []
+        // Refs that cannot be written now, such as one behind a stale stock Git lock.
+        let stuck: Vec<Named> = []
         for change in journal.changes {
             let old = oid(change.old)?
             let new = oid(change.new)?
@@ -393,7 +492,10 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
                 if applied.is_some() { continue }
                 let current = ref_id(repo, change.name)?
                 if current == new { continue }
-                if current == old { fail refusal("cannot apply sync ref update") }
+                if current == old {
+                    stuck.push(Named { name: change.name.clone(), oid: current.to_hex() })
+                    continue
+                }
                 raced.push(Named { name: change.name.clone(), oid: current.to_hex() })
             } else {
                 raced.push(Named { name: change.name.clone(), oid: current.to_hex() })
@@ -401,12 +503,12 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
         }
         for edit in raced {
             if !normal(edit.name) { continue }
-            let id = oid(edit.oid)?
-            let value: Option<git.Oid> = if id.is_zero() { .None } else { .Some(id) }
-            gitd.syncstate.record(mut base, node, edit.name, value)?
+            let .Some(change) = journal.changes.find { c => c.name == edit.name } else { continue }
+            record_local(repo, node, mut base, edit.name, change.old, edit.oid, [], [])?
         }
+        if !raced.is_empty() { journal.state = gitd.syncstate.encode(gitd.syncstate.merge(base, merged)?) }
+        for edit in stuck { raced.push(edit.clone()) }
         if !raced.is_empty() {
-            journal.state = gitd.syncstate.encode(gitd.syncstate.merge(base, merged)?)
             raced.sort_by { a, b => std.text.cmp(a.name, b.name) }
             let view: Vec<Named> = []
             for item in journal.view {
@@ -422,10 +524,13 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
         journal.changes.clear()
         journal.base = ""
         save_journal(path, journal)?
+        if !stuck.is_empty() { failed_ref = stuck[0].name.clone() }
     }
     save_state(repo, journal.state)?
     std.sys.Fs.write_durable("${sync_dir(repo)}/sync-view", std.json.encode(journal.view), .Stable)?
     std.sys.Fs.remove(path)?
+    // Reported only now: the journal must not wedge capture and every other ref.
+    if !failed_ref.is_empty() { fail refusal("cannot apply sync ref update: $failed_ref") }
 }
 
 priv fn reconcile(repo: git.Repo, node: gitd.syncstate.Node, incoming: Option<gitd.syncstate.State>)
@@ -442,8 +547,9 @@ priv fn reconcile(repo: git.Repo, node: gitd.syncstate.Node, incoming: Option<gi
     let base = old.clone()
     capture(repo, node, mut base, actual, before)?
     let state = if incoming is .Some(remote) { gitd.syncstate.merge(base, remote)? } else { base.clone() }
-    let wanted = projection(repo, node, state)?
-    ensure_names(wanted, actual, before)?
+    let settled = settle(projection(repo, node, state)?, actual, before)?
+    anchor(repo, settled.held)?
+    let wanted = settled.view.clone()
     let changes = plan(actual, before, wanted)
     if changes.is_empty() && state == old && !ref_id(repo, STATE_REF)?.is_zero() { return }
     verify(repo, state)?
@@ -544,14 +650,25 @@ priv fn ensure_repo(root: str, name: str, head: Option<str>) -> git.Repo
     gitd.repo.open(root, name)?
 }
 
+// Only this peer's lane writes its namespace, so a lock found here was left by a git that was killed.
+priv fn clear_locks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind is .Dir { clear_locks("$dir/${e.name}")? }
+        else if e.name.ends_with(".lock") { std.sys.Fs.remove("$dir/${e.name}")? }
+    }
+}
+
 priv fn fetch_repo(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, name: str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, name)
     let advert = advertised(root, url)?
     let repo = ensure_repo(root, name, initial_head(root, peer, name, advert)?)?
     let prefix = "refs/gitd/peers/${peer.name}"
+    clear_locks("${repo.common_dir}/$prefix")?
+    // Not --atomic: one transaction cannot prune `a` and create `a/b`, so that fetch failed forever.
     let args: Vec<str> = [
-        "fetch", "--atomic", "--prune", "--no-prune-tags", "--no-tags", "--no-write-fetch-head",
+        "fetch", "--prune", "--no-prune-tags", "--no-tags", "--no-write-fetch-head",
         "--no-recurse-submodules", "--no-auto-gc", "--", url,
         "+refs/heads/*:$prefix/heads/*", "+refs/tags/*:$prefix/tags/*",
     ]
@@ -589,9 +706,10 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slot
         let problem = fetched ?? "cannot fetch or apply peer repository"
         if !problem.is_empty() { error = problem }
     }
-    if error.is_empty() && participating(peer, slots, slot, stop) {
+    // Even when a repository fails: a revocation must not wait for it.
+    if participating(peer, slots, slot, stop) {
         let imported: Option<()> = try fetch_secrets(root, peer)
-        if imported.is_none() { error = "cannot import peer secret snapshot" }
+        if imported.is_none() && error.is_empty() { error = "cannot import peer secret snapshot" }
     }
     error
 }
@@ -627,6 +745,18 @@ priv fn participating(peer: gitd.config.Peer, slots: PeerSlots, slot: u64, stop:
     current == peer
 }
 
+// A renamed or rejoining peer can get another slot while the old slot is still mid-round. Both
+// would write refs/gitd/peers/<name>/ and its secret stage, so one name has one round at a time.
+// `.None` means the other slot still has it.
+priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, std.sys.IoError } {
+    let lane = std.sys.Fs.try_lock_path("$root/sync-status/${peer.name}.round")?
+    let .Some(held) = move lane else { return .None }
+    defer std.sys.Fs.Lock.release(move held)
+    .Some(round(root, node, peer, slots, slot, stop)?)
+}
+
 priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, stop: std.sync.Shared<std.sync.Atomic<u64>>,
     slots: PeerSlots, slot: u64)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } {
@@ -640,20 +770,26 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         let now = std.sys.Clock.now()
         let p = signal_text(root, "push")
         let w = signal_text(root, "wake")
-        if now >= retry && (now >= next || p != push || w != woke) {
+        // `sync now` and a peer's notify both write the wake mailbox; neither waits out a backoff.
+        if w != woke || (now >= retry && (now >= next || p != push)) {
             if p != push && sent_repo(p) is .Some(name) {
-                let _: Option<str> = try {
-                    let repo = gitd.repo.open(root, name)?
-                    reconcile(repo, node, .None)?
-                    control(peer, "_gitd/notify", .Some(name))?
-                }
+                // Both are best effort: the local lane captures and reports the same repository, and
+                // the peer's periodic round catches a lost notification. Tell it even when one ref
+                // could not be applied here, since the capture is saved.
+                try { reconcile(gitd.repo.open(root, name)?, node, .None)? } catch { _ => {} }
+                try { let _ = control(peer, "_gitd/notify", .Some(name))? } catch { _ => {} }
             }
             push = p
             woke = w
             if !participating(peer, slots, slot, stop) { return }
-            let result: Option<str> = try round(root, node, peer, slots, slot, stop)
+            let result: Option<Option<str>> = try exclusive_round(root, node, peer, slots, slot, stop)
             if !participating(peer, slots, slot, stop) { return }
-            status.error = result ?? "peer is unavailable"
+            if result is .Some(.None) {
+                next = 0
+                wait_tick()
+                continue
+            }
+            status.error = (result ?? .None) ?? "peer is unavailable"
             if status.error.is_empty() {
                 status.last_ok = unix_now()
                 status.failures = 0
@@ -735,6 +871,8 @@ priv fn publish_secrets(root: str)
     if files.len() > gitd.secret.MAX_IMPORT_FILES { fail refusal("too many replicated secret files") }
     let repo = ensure_secret_repo(root)?
     let temp = "${sync_dir(repo)}/export-blob"
+    // Only this daemon's one local lane uses the index; a killed git would block every later export.
+    if std.sys.Fs.exists("${repo.common_dir}/index.lock")? { std.sys.Fs.remove("${repo.common_dir}/index.lock")? }
     let used: u64 = 0
     let _ = git_text(repo, ["read-tree", "--empty"])?
     for key in files {
@@ -800,6 +938,7 @@ priv fn fetch_secrets(root: str, peer: gitd.config.Peer)
     if text.is_empty() { return }
     let repo = ensure_secret_repo(root)?
     let dest = "refs/gitd/peers/${peer.name}/secrets"
+    clear_locks("${repo.common_dir}/refs/gitd/peers/${peer.name}")?
     let _ = network(repo.common_dir, ["fetch", "--no-tags", "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules",
         "--no-auto-gc", "--", url, "+$SECRET_REF:$dest"], MAX_LIST)?
     let id = ref_id(repo, dest)?
