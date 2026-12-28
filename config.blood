@@ -1,0 +1,178 @@
+namespace gitd.config
+
+// `<root>/config`: `key = value` lines. `#` starts a comment at the start of a line or after
+// whitespace, so a `#` inside a URL survives.
+
+pub const MAX_CONFIG_BYTES: u64 = 65536
+pub const MAX_NAME_BYTES: u64 = 253
+pub const DEFAULT_LOCAL_PORT: u16 = 9417
+pub const DEFAULT_TAILNET_PORT: u16 = 9419
+pub const DEFAULT_CAPABILITY: str = "example.com/cap/gitd"
+
+@derive(Copy, Show, Eq)
+pub enum Role { Keeper, Worker }
+
+@derive(Show, Eq)
+pub struct Peer { pub name: str, pub url: str }
+
+/// A `remote` / `remote.*` line, validated by the module that owns publishing.
+@derive(Show, Eq)
+pub struct Raw { pub key: str, pub value: str, pub line: u64 }
+
+pub struct Config {
+    /// Lowercased. `.None` means: use this machine's tailnet name.
+    pub node: Option<str>,
+    pub local_port: u16,
+    /// The loopback port `tailscale serve` proxies to (not the port peers connect to).
+    pub tailnet_port: u16,
+    pub capability: str,
+    pub role: Role,
+    pub peers: Vec<Peer>,
+    pub remote: Vec<Raw>,
+}
+
+pub fn defaults() -> Config {
+    Config {
+        node: .None,
+        local_port: DEFAULT_LOCAL_PORT,
+        tailnet_port: DEFAULT_TAILNET_PORT,
+        capability: DEFAULT_CAPABILITY.clone(),
+        role: Role.Worker,
+        peers: Vec.new(),
+        remote: Vec.new(),
+    }
+}
+
+/// Reads `<root>/config`; a missing file means all defaults.
+pub fn load(root: str) -> Config needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let path = std.path.join(root, "config")
+    if !std.sys.Fs.exists(path)? { return defaults() }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > MAX_CONFIG_BYTES { fail gitd.Error.Refused { msg: "config file is too large" } }
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed => fail gitd.Error.Refused { msg: "config file is not UTF-8" },
+    }
+    parse(text)?
+}
+
+pub fn parse(text: str) -> Config fails { gitd.Error } {
+    if text.len() > MAX_CONFIG_BYTES { fail gitd.Error.Refused { msg: "config file is too large" } }
+    let config = defaults()
+    let seen = Set.new<str>()
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let line = strip_comment(raw)
+        if line.is_empty() { continue }
+        let at: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound => .None }
+        let .Some(eq) = at else { fail bad(number, "expected `key = value`") }
+        let key: str = line[0..eq].trim().clone()
+        let value: str = line[eq + 1..line.len()].trim().clone()
+        if value.is_empty() { fail bad(number, "empty value") }
+        if !is_list(key) && !seen.insert(key.clone()) { fail bad(number, "key given twice") }
+        set(mut config, key, value, number)?
+    }
+    if config.local_port == config.tailnet_port {
+        // One shared port would give tailnet callers the trust of the local user.
+        fail gitd.Error.Refused { msg: "config: local_port and tailnet_port must differ" }
+    }
+    config
+}
+
+/// A machine or node name that is safe as one ref path component.
+pub fn valid_node_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    if name.starts_with(".") || name.starts_with("-") || name.ends_with(".") { return false }
+    if name.contains("..") || name.ends_with(".lock") { return false }
+    for c in name.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `domain/name`, the shape Tailscale requires of an app capability.
+pub fn valid_capability(cap: str) -> bool {
+    if cap.len() > MAX_NAME_BYTES || !cap.contains("/") { return false }
+    if cap.starts_with("/") || cap.ends_with("/") { return false }
+    for c in cap.chars() {
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !(alnum || c == '-' || c == '_' || c == '.' || c == '/' || c == ':') { return false }
+    }
+    true
+}
+
+priv fn bad(line: u64, what: str) -> gitd.Error {
+    gitd.Error.Refused { msg: "config line $line: $what" }
+}
+
+priv fn strip_comment(line: str) -> str {
+    let n = line.len()
+    for i in 0..n {
+        if line.byte(i) == '#' && (i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+            return line[0..i].trim().clone()
+        }
+    }
+    line.trim().clone()
+}
+
+priv fn is_list(key: str) -> bool {
+    key == "peer" || key == "remote" || key.starts_with("remote.")
+}
+
+priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error } {
+    if key == "node" {
+        let name = std.text.ascii_lower_str(value)
+        if !valid_node_name(name) { fail bad(line, "invalid node name") }
+        c.node = .Some(name)
+    } else if key == "local_port" {
+        c.local_port = port(value, line)?
+    } else if key == "tailnet_port" {
+        c.tailnet_port = port(value, line)?
+    } else if key == "capability" {
+        if !valid_capability(value) { fail bad(line, "capability must look like domain/name") }
+        c.capability = value.clone()
+    } else if key == "role" {
+        if value == "keeper" { c.role = Role.Keeper }
+        else if value == "worker" { c.role = Role.Worker }
+        else { fail bad(line, "role must be keeper or worker") }
+    } else if key == "peer" {
+        add_peer(mut c, value, line)?
+    } else if key == "remote" || key.starts_with("remote.") {
+        c.remote.push(Raw { key: key.clone(), value: value.clone(), line })
+    } else {
+        fail bad(line, "unknown key `$key`")
+    }
+}
+
+priv fn port(value: str, line: u64) -> u16 fails { gitd.Error } {
+    let n: u64 = try { std.num.parse_u64(value)? } catch {
+        std.Malformed => 0,
+        std.Overflow => 0,
+    }
+    if n == 0 || n > 65535 { fail bad(line, "port must be 1 to 65535") }
+    n.to_u16()
+}
+
+priv fn add_peer(mut c: Config, value: str, line: u64) fails { gitd.Error } {
+    let at: Option<u64> = try { .Some(value.find("=")?) } catch { NotFound => .None }
+    let .Some(eq) = at else { fail bad(line, "peer must be name=url") }
+    let name = std.text.ascii_lower_str(value[0..eq].trim())
+    let url: str = value[eq + 1..value.len()].trim().clone()
+    if !valid_node_name(name) { fail bad(line, "invalid peer name") }
+    if !valid_url(url) { fail bad(line, "invalid peer url") }
+    for p in c.peers {
+        if p.name == name { fail bad(line, "peer given twice") }
+    }
+    c.peers.push(Peer { name, url })
+}
+
+// The URL ends up on a git command line, where a leading `-` would be read as an option.
+priv fn valid_url(url: str) -> bool {
+    if url.is_empty() || url.starts_with("-") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 127 { return false }
+    }
+    true
+}

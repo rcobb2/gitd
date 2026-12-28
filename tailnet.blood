@@ -1,0 +1,490 @@
+namespace gitd.tailnet
+
+// Who is calling, and what may they do.
+//
+// The tailnet port only listens on loopback and is fed by
+//     tailscale serve --bg --http=9418 --accept-app-caps=<cap> 9419
+// serve overwrites `X-Forwarded-For` with the caller's tailnet address and deletes any client copy of
+// `Tailscale-App-Capabilities` before adding its own (ipn/ipnlocal/serve.go). A local process can
+// forge both, which gains nothing: local users are already fully trusted on the other port.
+
+/// The port peers connect to; serve proxies it to the loopback `tailnet_port`.
+pub const SERVE_PORT: u16 = 9418
+pub const TAG_NODE: str = "tag:gitd"
+pub const TAG_KEEPER: str = "tag:gitd-keeper"
+
+pub const STATUS_TIMEOUT_NS: u64 = 5000000000
+pub const MAX_STATUS_BYTES: u64 = 16777216
+pub const MAX_STATUS_DEPTH: u64 = 64
+pub const MAX_CAPS_BYTES: u64 = 16384
+pub const MAX_CAPS_DEPTH: u64 = 8
+pub const MAX_GRANTS: u64 = 64
+pub const MAX_REF_BYTES: u64 = 1024
+pub const REFRESH_MS: u64 = 10000
+
+@derive(Show, Eq)
+pub struct Machine {
+    /// The MagicDNS label: the control plane keeps it unique in the tailnet. `HostName` is whatever
+    /// the client says its OS name is and may repeat, so it must never decide permissions. A machine
+    /// shared in from another tailnet can reuse one of our labels, so it keeps its full DNS name
+    /// (which has dots and cannot collide). Empty when unknown: no identity.
+    pub name: str,
+    pub dns_name: str,
+    pub ips: Vec<str>,
+    pub tags: Vec<str>,
+    pub online: bool,
+    pub is_self: bool,
+}
+
+/// Ordered from weakest to strongest.
+@derive(Copy, Show, Eq)
+pub enum Access { None, Read, Worker, Keeper }
+
+/// One capability object. `repos: .None` covers every repo.
+@derive(Show, Eq)
+pub struct Grant { pub access: Access, pub repos: Option<Vec<str>> }
+
+pub struct Caller {
+    pub machine: Option<str>,
+    /// The strongest level of any grant. Decide per repo with `access_to`, never with this alone.
+    pub access: Access,
+    pub local: bool,
+    pub grants: Vec<Grant>,
+}
+
+/// The user of this machine, on the local port.
+pub fn local_caller() -> Caller {
+    Caller { machine: .None, access: Access.Keeper, local: true, grants: Vec.new() }
+}
+
+// ---- tailscale status ----
+
+pub fn status() -> Vec<Machine> needs { std.sys.Process } fails { gitd.Error, std.sys.IoError } {
+    let cmd = std.sys.command("tailscale")
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--json")
+    std.sys.timeout(mut cmd, STATUS_TIMEOUT_NS)
+    let out: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero => fail gitd.Error.Refused { msg: "tailscale status failed" },
+        _ => ?,
+    }
+    parse_status(out.stdout)?
+}
+
+pub fn parse_status(json: str) -> Vec<Machine> fails { gitd.Error } {
+    let corrupt = gitd.Error.Corrupt { msg: "unreadable tailscale status" }
+    if json.len() > MAX_STATUS_BYTES { fail corrupt }
+    let bytes = std.bytes.of_str(json)
+    let root: std.json.Value = try { std.json.decode_value_bytes(bytes, MAX_STATUS_DEPTH)? } catch {
+        std.json.Bad => fail gitd.Error.Corrupt { msg: "unreadable tailscale status" },
+    }
+    let .Object { .. } = root else { fail corrupt }
+    let own = member(root, "Self")
+    let suffix = tailnet_suffix(root, own)
+    let machines = Vec.new<Machine>()
+    match own {
+        .Some(node) => add_machine(mut machines, node, suffix, true),
+        .None => {},
+    }
+    match member(root, "Peer") {
+        .Some(.Object { values, .. }) => {
+            for i in 0..values.len() { add_machine(mut machines, values[i], suffix, false) }
+        },
+        _ => {},
+    }
+    machines
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound => .None }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match member(v, key) {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn strings_of(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match member(v, key) {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn tailnet_suffix(root: std.json.Value, own: Option<std.json.Value>) -> str {
+    let top = text_of(root, "MagicDNSSuffix")
+    if !top.is_empty() { return clean_dns(top) }
+    match member(root, "CurrentTailnet") {
+        .Some(current) => {
+            let nested = text_of(current, "MagicDNSSuffix")
+            if !nested.is_empty() { return clean_dns(nested) }
+        },
+        .None => {},
+    }
+    let .Some(node) = own else { return "" }
+    let dns = clean_dns(text_of(node, "DNSName"))
+    let dot: Option<u64> = try { .Some(dns.find(".")?) } catch { NotFound => .None }
+    let .Some(at) = dot else { return "" }
+    dns[at + 1..dns.len()].clone()
+}
+
+/// Lowercased, without the trailing root dot.
+priv fn clean_dns(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".") { low[0..low.len() - 1].clone() } else { low }
+}
+
+priv fn machine_name(dns: str, suffix: str) -> str {
+    let tail = ".$suffix"
+    let name: str = if !suffix.is_empty() && dns.ends_with(tail) {
+        let label: str = dns[0..dns.len() - tail.len()].clone()
+        if label.contains(".") { dns.clone() } else { label }
+    } else {
+        dns.clone()
+    }
+    if gitd.config.valid_node_name(name) { name } else { "" }
+}
+
+priv fn add_machine(mut into: Vec<Machine>, node: std.json.Value, suffix: str, is_self: bool) {
+    let .Object { .. } = node else { return }
+    let dns_name = clean_dns(text_of(node, "DNSName"))
+    let online = match member(node, "Online") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    into.push(Machine {
+        name: machine_name(dns_name, suffix),
+        dns_name,
+        ips: strings_of(node, "TailscaleIPs"),
+        tags: strings_of(node, "Tags"),
+        online,
+        is_self,
+    })
+}
+
+/// Machines of our own tailnet tagged as keepers, this one included.
+pub fn keepers(machines: Vec<Machine>) -> Vec<Machine> {
+    let out = Vec.new<Machine>()
+    for m in machines {
+        // A dotted name is another tailnet's machine: its tags are not ours to trust.
+        if !m.name.is_empty() && !m.name.contains(".") && m.tags.contains(TAG_KEEPER) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+pub fn find_by_ip(machines: Vec<Machine>, ip: str) -> Option<Machine> {
+    let want = std.text.ascii_lower_str(ip.trim())
+    if want.is_empty() { return .None }
+    for m in machines {
+        for have in m.ips {
+            if std.text.ascii_lower_str(have) == want { return .Some(m.clone()) }
+        }
+    }
+    .None
+}
+
+// ---- cached status ----
+
+pub struct Cache {
+    pub machines: Vec<Machine>,
+    pub tried_at: Option<u64>,
+    pub forced_at: Option<u64>,
+}
+
+pub fn Cache.new() -> Cache {
+    Cache { machines: Vec.new(), tried_at: .None, forced_at: .None }
+}
+
+/// Decides whether to run `status` now and records the attempt, so a failing or hostile caller
+/// cannot make it run more than twice per `REFRESH_MS`: once on age, once on an unknown address.
+pub fn take_refresh(mut cache: Cache, ip: Option<str>, now_ms: u64) -> bool {
+    if due(cache.tried_at, now_ms) {
+        cache.tried_at = .Some(now_ms)
+        return true
+    }
+    let .Some(addr) = ip else { return false }
+    if find_by_ip(cache.machines, addr).is_some() || !due(cache.forced_at, now_ms) { return false }
+    cache.forced_at = .Some(now_ms)
+    cache.tried_at = .Some(now_ms)
+    true
+}
+
+priv fn due(last: Option<u64>, now_ms: u64) -> bool {
+    match last {
+        .None => true,
+        .Some(at) => now_ms >= at && now_ms - at >= REFRESH_MS,
+    }
+}
+
+/// The machine list, refreshed if due. `ip` is the caller's `X-Forwarded-For`. The lock is held
+/// across `status` so concurrent requests wait for the answer instead of seeing an empty list. A
+/// failed refresh is logged and keeps the last good list.
+pub fn machines(cache: view std.sync.Mutex<Cache>, ip: Option<str>) -> Vec<Machine>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    cache.with { mut c =>
+        let now_ms = std.sys.Clock.now() / 1000000
+        if take_refresh(mut c, ip, now_ms) {
+            try { c.machines = status()? } catch {
+                _ => std.sys.Stdio.eprintln("gitd: cannot refresh tailscale status"),
+            }
+        }
+        c.machines.clone()
+    }
+}
+
+// ---- the caller ----
+
+/// `xff` and `caps_header` are the header values from the tailnet port, `.None` when absent. The
+/// HTTP layer must treat a repeated header as absent. Anything unreadable grants nothing.
+pub fn caller_from_headers(xff: Option<str>, caps_header: Option<str>, machines: Vec<Machine>, cap_name: str) -> Caller {
+    let grants = match caps_header {
+        .Some(h) => parse_grants(h, cap_name),
+        .None => Vec.new(),
+    }
+    let best = Access.None
+    for g in grants { best = stronger(best, g.access) }
+    Caller { machine: identify(xff, machines), access: best, local: false, grants }
+}
+
+// serve writes exactly one address, so a list or any other text simply matches no machine.
+priv fn identify(xff: Option<str>, machines: Vec<Machine>) -> Option<str> {
+    let .Some(addr) = xff else { return .None }
+    let .Some(m) = find_by_ip(machines, addr) else { return .None }
+    if m.name.is_empty() { .None } else { .Some(m.name.clone()) }
+}
+
+priv fn rank(a: Access) -> u8 {
+    match a {
+        Access.None => 0,
+        Access.Read => 1,
+        Access.Worker => 2,
+        Access.Keeper => 3,
+    }
+}
+
+priv fn stronger(a: Access, b: Access) -> Access {
+    if rank(a) >= rank(b) { a } else { b }
+}
+
+priv fn parse_grants(header: str, cap_name: str) -> Vec<Grant> {
+    let grants = Vec.new<Grant>()
+    let .Some(json) = decode_header(header) else { return grants }
+    let bytes = std.bytes.of_str(json)
+    let root: Option<std.json.Value> = try { .Some(std.json.decode_value_bytes(bytes, MAX_CAPS_DEPTH)?) } catch {
+        std.json.Bad => .None,
+    }
+    let .Some(.Object { keys, values }) = root else { return grants }
+    let found: Option<u64> = .None
+    for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+        if keys[i] != cap_name { continue }
+        if found.is_some() { return grants }
+        found = .Some(i)
+    }
+    let .Some(at) = found else { return grants }
+    let .List { items } = values[at] else { return grants }
+    if items.len() > MAX_GRANTS { return grants }
+    for i in 0..items.len() {
+        match parse_grant(items[i]) {
+            .Some(g) => grants.push(g),
+            .None => {},
+        }
+    }
+    grants
+}
+
+// Strict on purpose: a misspelt `repos` must not turn a narrow grant into one for every repo.
+priv fn parse_grant(v: std.json.Value) -> Option<Grant> {
+    let .Object { keys, values } = v else { return .None }
+    let access: Option<Access> = .None
+    let repos: Option<Vec<str>> = .None
+    for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+        if keys[i] == "access" && access.is_none() {
+            let .Str { value } = values[i] else { return .None }
+            access = access_named(value)
+            if access.is_none() { return .None }
+        } else if keys[i] == "repos" && repos.is_none() {
+            repos = string_list(values[i])
+            if repos.is_none() { return .None }
+        } else {
+            return .None
+        }
+    }
+    let .Some(level) = access else { return .None }
+    .Some(Grant { access: level, repos })
+}
+
+priv fn access_named(name: str) -> Option<Access> {
+    if name == "read" { .Some(Access.Read) }
+    else if name == "worker" { .Some(Access.Worker) }
+    else if name == "keeper" { .Some(Access.Keeper) }
+    else { .None }
+}
+
+priv fn string_list(v: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = v else { return .None }
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let .Str { value } = items[i] else { return .None }
+        out.push(value.clone())
+    }
+    .Some(out)
+}
+
+/// serve sends non-ASCII JSON as RFC 2047 Q words (`mime.QEncoding`), several when long.
+priv fn decode_header(header: str) -> Option<str> {
+    if header.len() > MAX_CAPS_BYTES { return .None }
+    if !header.starts_with("=?") { return .Some(header.clone()) }
+    let out = std.bytes.Bytes.new()
+    for word in header.split(" ") {
+        if word.is_empty() { continue }
+        if !decode_word(word, mut out) { return .None }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed => .None }
+}
+
+priv fn decode_word(word: str, mut out: std.bytes.Bytes) -> bool {
+    let open = "=?utf-8?q?"
+    if word.len() < open.len() + 2 || !word.ends_with("?=") { return false }
+    for i in 0..open.len() {
+        if std.text.ascii_lower(word.byte(i)) != open.byte(i) { return false }
+    }
+    let end = word.len() - 2
+    let i = open.len()
+    while i < end {
+        let b = word.byte(i)
+        if b == '_' {
+            out.push_byte(' ')
+        } else if b == '=' {
+            if i + 2 >= end { return false }
+            let .Some(high) = hex_digit(word.byte(i + 1)) else { return false }
+            let .Some(low) = hex_digit(word.byte(i + 2)) else { return false }
+            out.push_byte(high * 16 + low)
+            i += 2
+        } else if b == '?' {
+            return false
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    let c = std.text.ascii_lower(b)
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else { .None }
+}
+
+// ---- decisions ----
+
+/// `repo` is the repo name without `.git`. A pattern is an exact name, or a prefix ending in `*`.
+pub fn access_to(caller: Caller, repo: str) -> Access {
+    if caller.local { return Access.Keeper }
+    let best = Access.None
+    for g in caller.grants {
+        if covers(g.repos, repo) { best = stronger(best, g.access) }
+    }
+    best
+}
+
+priv fn covers(repos: Option<Vec<str>>, repo: str) -> bool {
+    match repos {
+        .None => true,
+        .Some(patterns) => {
+            for p in patterns {
+                let hit = if p.ends_with("*") { repo.starts_with(p[0..p.len() - 1]) } else { repo == p }
+                if hit { return true }
+            }
+            false
+        },
+    }
+}
+
+pub fn may_read(caller: Caller, repo: str) -> bool {
+    access_to(caller, repo) != Access.None
+}
+
+/// Whether one ref update is allowed. Keepers and the local user may create, delete and force any
+/// ref (the refs module keeps overwritten tips), except that only keepers touch `refs/gitd/`. A
+/// worker may do the same, but only under its own `refs/heads/agent/<machine>/`.
+pub fn may_update(caller: Caller, repo: str, r#ref: str, is_delete: bool, is_force: bool) -> bool {
+    if !valid_ref(r#ref) { return false }
+    let level = access_to(caller, repo)
+    if is_internal(r#ref) { return !caller.local && level == Access.Keeper }
+    match level {
+        Access.Keeper => true,
+        Access.Worker => own_branch(caller, r#ref),
+        _ => false,
+    }
+}
+
+// Case-insensitive: on a case-folding filesystem `refs/GitD/x` is the same file.
+priv fn is_internal(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "refs/gitd" || low.starts_with("refs/gitd/")
+}
+
+priv fn own_branch(caller: Caller, name: str) -> bool {
+    let .Some(machine) = caller.machine else { return false }
+    if !gitd.config.valid_node_name(machine) { return false }
+    name.starts_with("refs/heads/agent/$machine/")
+}
+
+/// The `git check-ref-format` rules, for names under `refs/`.
+priv fn valid_ref(name: str) -> bool {
+    if name.len() > MAX_REF_BYTES || !name.starts_with("refs/") { return false }
+    if name.contains("..") || name.contains("@{") || name.ends_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= ' ' || b == 127 { return false }
+        if b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false }
+    }
+    for part in name.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    true
+}
+
+// ---- policy ----
+
+/// A tailnet policy fragment (grants go port-first: `ip` opens the port, `app` says what for).
+pub fn policy_example(cap_name: str) -> str {
+    let cap = std.json.encode(cap_name.clone())
+    let out = "{\n"
+    out.push("  \"tagOwners\": {\n")
+    out.push("    \"$TAG_NODE\": [\"autogroup:admin\"],\n")
+    out.push("    \"$TAG_KEEPER\": [\"autogroup:admin\"]\n")
+    out.push("  },\n")
+    out.push("  \"grants\": [\n")
+    out.push(grant_json(TAG_NODE, cap, "worker"))
+    out.push(",\n")
+    out.push(grant_json(TAG_KEEPER, cap, "keeper"))
+    out.push("\n  ]\n}\n")
+    out
+}
+
+priv fn grant_json(src: str, cap: str, access: str) -> str {
+    let out = "    {\n"
+    out.push("      \"src\": [\"$src\"],\n")
+    out.push("      \"dst\": [\"$TAG_KEEPER\"],\n")
+    out.push("      \"ip\": [\"tcp:$SERVE_PORT\"],\n")
+    out.push("      \"app\": {$cap: [{\"access\": \"$access\"}]}\n")
+    out.push("    }")
+    out
+}

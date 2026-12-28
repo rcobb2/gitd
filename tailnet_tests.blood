@@ -1,0 +1,323 @@
+namespace gitd.tailnet
+
+// Invented names and addresses with the shape of `tailscale status --json`.
+
+priv const CAP: str = "example.com/cap/gitd"
+
+priv fn fixture() -> str {
+    r#"{
+  "Version": "1.0", "MagicDNSSuffix": "tail0000.ts.net",
+  "CurrentTailnet": {"MagicDNSSuffix": "tail0000.ts.net"},
+  "Self": {"HostName": "localhost", "DNSName": "desk.tail0000.ts.net.", "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"], "Online": true, "Tags": ["tag:gitd-keeper"]},
+  "Peer": {
+    "nodekey:aa": {"HostName": "localhost", "DNSName": "Builder-1.tail0000.ts.net.", "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "Online": true, "Tags": ["tag:gitd"], "CapMap": {"a": {"b": [[1]]}}},
+    "nodekey:bb": {"HostName": "desk", "DNSName": "desk.tail9999.ts.net.", "TailscaleIPs": ["100.64.0.3"], "Online": false, "Tags": ["tag:gitd-keeper"]},
+    "nodekey:cc": {"HostName": "ghost", "DNSName": null, "TailscaleIPs": null, "Online": null, "Tags": null},
+    "nodekey:dd": {"DNSName": "vault.tail0000.ts.net.", "TailscaleIPs": ["100.64.0.4"], "Tags": ["tag:gitd-keeper", 7]},
+    "nodekey:ee": null
+  }
+}"#
+}
+
+priv fn net() -> Vec<Machine> fails { gitd.Error } {
+    parse_status(fixture())?
+}
+
+priv fn caps(value: str) -> str {
+    "{\"$CAP\":$value}"
+}
+
+priv fn from(ip: str, header: str) -> Caller fails { gitd.Error } {
+    caller_from_headers(.Some(ip.clone()), .Some(header.clone()), net()?, CAP)
+}
+
+priv fn builder(access: str) -> Caller fails { gitd.Error } {
+    from("100.64.0.2", caps("[{\"access\":\"$access\"}]"))?
+}
+
+test "status gives MagicDNS names, never HostName" {
+    let m = net()?
+    assert m.len() == 5
+    assert m[0].name == "desk" && m[0].is_self && m[0].online
+    assert m[1].name == "builder-1" && m[1].dns_name == "builder-1.tail0000.ts.net"
+    // Same label in another tailnet keeps the full name, so it is not our `desk`.
+    assert m[2].name == "desk.tail9999.ts.net" && !m[2].online
+    assert m[3].name == "" && m[3].ips.is_empty() && m[3].tags.is_empty() && !m[3].online
+    assert m[4].name == "vault" && m[4].tags.len() == 1
+}
+
+test "keepers are tagged machines of our own tailnet" {
+    let k = keepers(net()?)
+    assert k.len() == 2
+    assert k[0].name == "desk" && k[1].name == "vault"
+}
+
+test "the suffix falls back to CurrentTailnet, then Self, then full names" {
+    let nested = parse_status(r#"{"CurrentTailnet":{"MagicDNSSuffix":"t.ts.net"},"Peer":{"k":{"DNSName":"a.t.ts.net."}}}"#)?
+    assert nested[0].name == "a"
+    let own = parse_status(r#"{"Self":{"DNSName":"me.t.ts.net."},"Peer":{"k":{"DNSName":"a.t.ts.net."}}}"#)?
+    assert own[0].name == "me" && own[1].name == "a"
+    let none = parse_status(r#"{"Peer":{"k":{"DNSName":"a.t.ts.net."}}}"#)?
+    assert none[0].name == "a.t.ts.net"
+    assert parse_status("{}")?.is_empty()
+    assert parse_status(r#"{"Self":null,"Peer":null}"#)?.is_empty()
+    assert parse_status(r#"{"Self":[],"Peer":[1]}"#)?.is_empty()
+}
+
+test "unreadable status is Corrupt" {
+    let cases: Vec<str> = ["", "nope", "[]", "1", "{\"Self\":", "{} x"]
+    for text in cases {
+        let corrupt = try {
+            let _ = parse_status(text)?
+            false
+        } catch {
+            gitd.Error.Corrupt { .. } => true,
+            _ => ?,
+        }
+        assert corrupt
+    }
+}
+
+test "addresses match exactly, ignoring case" {
+    assert find_by_ip(net()?, "FD7A:115C:A1E0::2").is_some()
+    assert find_by_ip(net()?, " 100.64.0.2 ").is_some()
+    let misses: Vec<str> = ["", "100.64.0.20", "100.64.0.", "100.64.0.2, 100.64.0.1", "builder-1"]
+    for ip in misses {
+        assert find_by_ip(net()?, ip).is_none()
+    }
+}
+
+test "capability values pick the access level" {
+    let cases: Vec<(str, Access)> = [
+        ("[]", Access.None),
+        (r#"[{"access":"read"}]"#, Access.Read),
+        (r#"[{"access":"worker"}]"#, Access.Worker),
+        (r#"[{"access":"keeper"}]"#, Access.Keeper),
+        (r#"[{"access":"read"},{"access":"keeper"},{"access":"worker"}]"#, Access.Keeper),
+        (r#"[{"access":"admin"},{"access":"read"}]"#, Access.Read),
+        (r#"[{"access":"Keeper"}]"#, Access.None),
+        (r#"[{"Access":"keeper"}]"#, Access.None),
+        (r#"[{"access":1}]"#, Access.None),
+        (r#"[{"access":null}]"#, Access.None),
+        (r#"[{"access":["keeper"]}]"#, Access.None),
+        (r#"[{}]"#, Access.None),
+        (r#"["keeper", null, 3, []]"#, Access.None),
+        (r#"{"access":"keeper"}"#, Access.None),
+        (r#""keeper""#, Access.None),
+        (r#"[{"access":"read","access":"keeper"}]"#, Access.None),
+        (r#"[{"access":"keeper","repo":["a"]}]"#, Access.None),
+        (r#"[{"access":"keeper","repos":"a"}]"#, Access.None),
+        (r#"[{"access":"keeper","repos":null}]"#, Access.None),
+        (r#"[{"access":"keeper","repos":["a",1]}]"#, Access.None),
+        (r#"[{"access":"keeper","repos":["a"],"repos":["*"]}]"#, Access.None),
+    ]
+    for (value, want) in cases {
+        let got = from("100.64.0.2", caps(value))?.access
+        assert got == want
+    }
+}
+
+test "malformed, hostile and foreign headers grant nothing" {
+    let good = r#"[{"access":"keeper"}]"#
+    let cases: Vec<str> = [
+        "",
+        "{}",
+        "[]",
+        "null",
+        "not json",
+        "{\"$CAP\":$good",
+        "{\"$CAP\":$good}}",
+        "{\"other.example/cap/gitd\":$good}",
+        "{\"EXAMPLE.com/cap/gitd\":$good}",
+        "{\"$CAP\":[],\"$CAP\":$good}",
+        "{\"$CAP\":$good,\"$CAP\":$good}",
+        "[{\"$CAP\":$good}]",
+        "=?utf-8?q?",
+        "=?utf-8?q??=",
+        "=?utf-8?q?=?=",
+        "=?utf-8?q?=4?=",
+        "=?utf-8?q?=zz?=",
+        "=?utf-8?q?=ff=fe?=",
+        "=?utf-8?b?e30=?=",
+        "=?latin-1?q?{}?=",
+        "=?utf-8?q?{}?= trailing",
+    ]
+    for header in cases {
+        let c = from("100.64.0.2", header)?
+        assert c.access == Access.None && c.grants.is_empty()
+    }
+    assert caller_from_headers(.Some("100.64.0.2"), .None, net()?, CAP).access == Access.None
+}
+
+test "huge, deeply nested and over-long headers grant nothing" {
+    let huge = std.bytes.Bytes.new()
+    huge.push_str("{\"$CAP\":[{\"access\":\"keeper\"}],\"pad\":\"")
+    while huge.len() < MAX_CAPS_BYTES { huge.push_str("aaaaaaaaaaaaaaaa") }
+    huge.push_str("\"}")
+    assert from("100.64.0.2", huge.to_str()?)?.access == Access.None
+
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("{\"$CAP\":[{\"access\":\"keeper\"}],\"d\":")
+    for _ in 0..4000 { deep.push_byte('[') }
+    for _ in 0..4000 { deep.push_byte(']') }
+    deep.push_byte('}')
+    assert from("100.64.0.2", deep.to_str()?)?.access == Access.None
+
+    let many = std.bytes.Bytes.new()
+    many.push_byte('[')
+    for i in 0..MAX_GRANTS + 1 {
+        if i > 0 { many.push_byte(',') }
+        many.push_str(r#"{"access":"keeper"}"#)
+    }
+    many.push_byte(']')
+    assert from("100.64.0.2", caps(many.to_str()?))?.access == Access.None
+}
+
+test "Q-encoded headers decode, across several words" {
+    // What Go's mime.QEncoding produces for `{"example.com/cap/gitd":[{"access":"worker","repos":["é x"]}]}`.
+    let header = "=?utf-8?q?{\"example.com/cap/gitd\":[{\"access\":\"worker\",?= =?UTF-8?Q?\"repos\":[\"=C3=A9_x\"]}]}?="
+    let c = from("100.64.0.2", header)?
+    assert c.access == Access.Worker
+    assert access_to(c, "é x") == Access.Worker
+    let underscore = from("100.64.0.2", "=?utf-8?q?{\"example.com/cap/gitd\":[{\"access\":\"read\",\"repos\":[\"a=5Fb=3D\"]}]}?=")?
+    assert access_to(underscore, "a_b=") == Access.Read
+}
+
+test "the caller is named from X-Forwarded-For only" {
+    let header = caps(r#"[{"access":"worker"}]"#)
+    assert from("100.64.0.2", header)?.machine == .Some("builder-1")
+    assert from("fd7a:115c:a1e0::2", header)?.machine == .Some("builder-1")
+    let unknown: Vec<str> = ["", "100.64.9.9", "100.64.0.2, 100.64.0.4", "desk"]
+    for ip in unknown {
+        assert from(ip, header)?.machine.is_none()
+    }
+    assert caller_from_headers(.None, .Some(header.clone()), net()?, CAP).machine.is_none()
+    assert !from("100.64.0.2", header)?.local
+}
+
+test "repos narrow each grant separately" {
+    let c = from("100.64.0.2", caps(r#"[{"access":"read"},{"access":"keeper","repos":["tools","team/*"]},{"access":"worker","repos":["app"]}]"#))?
+    assert c.access == Access.Keeper
+    let cases: Vec<(str, Access)> = [
+        ("tools", Access.Keeper),
+        ("team/x", Access.Keeper),
+        ("team/", Access.Keeper),
+        ("team", Access.Read),
+        ("tools2", Access.Read),
+        ("Tools", Access.Read),
+        ("app", Access.Worker),
+        ("other", Access.Read),
+    ]
+    for (repo, want) in cases {
+        let got = access_to(c, repo)
+        assert got == want
+    }
+    let narrow = from("100.64.0.2", caps(r#"[{"access":"keeper","repos":["a*b"]}]"#))?
+    assert !may_read(narrow, "axb")
+    let none = from("100.64.0.2", caps(r#"[{"access":"keeper","repos":[]}]"#))?
+    assert !may_read(none, "tools")
+    let all = from("100.64.0.2", caps(r#"[{"access":"read","repos":["*"]}]"#))?
+    assert may_read(all, "anything")
+}
+
+test "what each caller may update" {
+    let keeper = builder("keeper")?
+    let worker = builder("worker")?
+    let reader = builder("read")?
+    let nobody = builder("root")?
+    let local = local_caller()
+    // ref, keeper, local, worker
+    let cases: Vec<(str, bool, bool, bool)> = [
+        ("refs/heads/main", true, true, false),
+        ("refs/tags/v1", true, true, false),
+        ("refs/notes/commits", true, true, false),
+        ("refs/heads/agent/builder-1/w1/topic", true, true, true),
+        ("refs/heads/agent/builder-1/x", true, true, true),
+        ("refs/heads/agent/builder-1", true, true, false),
+        ("refs/heads/agent/builder-1-evil/x", true, true, false),
+        ("refs/heads/agent/Builder-1/x", true, true, false),
+        ("refs/heads/Agent/builder-1/x", true, true, false),
+        ("refs/heads/agent/vault/x", true, true, false),
+        ("refs/tags/agent/builder-1/x", true, true, false),
+        ("refs/agent/builder-1/x", true, true, false),
+        ("refs/gitd/kept/1/abc", true, false, false),
+        ("refs/GitD/kept/1/abc", true, false, false),
+        ("refs/gitd", true, false, false),
+        ("refs/heads/agent/builder-1/", false, false, false),
+        ("refs/heads/agent/builder-1/../vault/x", false, false, false),
+        ("refs/heads/agent/builder-1/../../main", false, false, false),
+        ("refs/heads/agent/builder-1//x", false, false, false),
+        ("refs/heads/agent/builder-1/.x", false, false, false),
+        ("refs/heads/agent/builder-1/x.lock", false, false, false),
+        ("refs/heads/agent/builder-1/x.", false, false, false),
+        ("refs/heads/agent/builder-1/a b", false, false, false),
+        ("refs/heads/agent/builder-1/a\nrefs/heads/main", false, false, false),
+        ("refs/heads/agent/builder-1/a\\b", false, false, false),
+        ("refs/heads/agent/builder-1/x@{1}", false, false, false),
+        ("refs/heads/agent/builder-1/x^", false, false, false),
+        ("HEAD", false, false, false),
+        ("main", false, false, false),
+        ("", false, false, false),
+    ]
+    for (name, by_keeper, by_local, by_worker) in cases {
+        for delete in [false, true] {
+            for force in [false, true] {
+                assert may_update(keeper, "r", name, delete, force) == by_keeper
+                assert may_update(local, "r", name, delete, force) == by_local
+                assert may_update(worker, "r", name, delete, force) == by_worker
+                assert !may_update(reader, "r", name, delete, force)
+                assert !may_update(nobody, "r", name, delete, force)
+            }
+        }
+    }
+    assert may_read(reader, "r") && may_read(worker, "r") && may_read(local, "r")
+    assert !may_read(nobody, "r")
+}
+
+test "a worker without an identity cannot write" {
+    let c = from("100.64.9.9", caps(r#"[{"access":"worker"}]"#))?
+    assert may_read(c, "r")
+    assert !may_update(c, "r", "refs/heads/agent//x", false, false)
+    assert !may_update(c, "r", "refs/heads/agent/builder-1/x", false, false)
+}
+
+test "another tailnet's desk cannot write as our desk" {
+    let c = from("100.64.0.3", caps(r#"[{"access":"worker"}]"#))?
+    assert !may_update(c, "r", "refs/heads/agent/desk/x", false, false)
+}
+
+test "status is retried at most once per window, plus once for an unknown address" {
+    let c = Cache.new()
+    assert take_refresh(mut c, .Some("100.64.0.2"), 1000)
+    c.machines = net()?
+    assert !take_refresh(mut c, .Some("100.64.0.2"), 1001)
+    assert !take_refresh(mut c, .None, 10999)
+    assert take_refresh(mut c, .Some("100.64.0.2"), 11000)
+    assert take_refresh(mut c, .Some("100.64.9.9"), 11001)
+    assert !take_refresh(mut c, .Some("100.64.9.9"), 11002)
+    assert !take_refresh(mut c, .Some("100.64.8.8"), 20999)
+    assert take_refresh(mut c, .Some("100.64.8.8"), 21001)
+}
+
+test "a failed refresh keeps the last good list" {
+    let known = net()?
+    let cache = std.sync.Mutex.new(Cache.new())
+    cache.with { mut c => c.machines = known.clone() }
+    let seen: u64 = provide { std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        // The test process prints nothing, which is not a status.
+        machines(cache, .Some("100.64.0.2")).len()
+    }
+    let c = std.sync.Mutex.into_inner(move cache)
+    assert seen == 5
+    assert c.tried_at.is_some()
+}
+
+test "the policy example is valid JSON naming both tags and the port" {
+    let text = policy_example(CAP)
+    let bytes = std.bytes.of_str(text)
+    let _ = std.json.decode_value_bytes(bytes, 16)?
+    let wanted: Vec<str> = ["\"tag:gitd\"", "\"tag:gitd-keeper\"", "\"tcp:9418\"", "\"$CAP\": [{\"access\": \"worker\"}]", "\"$CAP\": [{\"access\": \"keeper\"}]"]
+    for part in wanted {
+        assert text.contains(part)
+    }
+}
