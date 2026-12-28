@@ -100,6 +100,29 @@ test "syncstate deleting one conflict side keeps other siblings and rejects stal
     assert resolve(both.siblings(MAIN), b, unrelated).primary == .Some(tip(1))
 }
 
+test "syncstate a write beside a conflict side keeps it and supersedes the rest" {
+    let a = Node.new("alpha", [0u8; 16])?
+    let b = Node.new("beta", [0u8; 16])?
+    let left = State.new()
+    let right = State.new()
+    record(mut left, a, MAIN, .Some(tip(0)))?
+    record(mut right, b, MAIN, .Some(tip(1)))?
+    let both = merge(left, right)?
+    let other = right.siblings(MAIN)
+    record_beside(mut both, a, MAIN, .Some(tip(2)), other)?
+    assert both.siblings(MAIN).len() == 2
+    assert merge(both, left)? == both
+    assert merge(both, right)? == both
+    assert decode(encode(both))? == both
+    let view = resolve(both.siblings(MAIN), a, unrelated)
+    assert view.primary == .Some(tip(2))
+    assert view.conflicts.len() == 1 && view.conflicts[0].entry.oid == .Some(tip(1))
+    // A writer never keeps its own earlier entry beside the new one.
+    let own = both.siblings(MAIN)
+    record_beside(mut both, a, MAIN, .None, own)?
+    assert both.siblings(MAIN).len() == 2
+}
+
 test "syncstate fresh incarnations label divergent writes after restore" {
     let old = Node.new("alpha", [0u8; 16])?
     let fresh = Node.new("alpha", [1u8; 16])?
