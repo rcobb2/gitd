@@ -3,11 +3,19 @@
 usage: python3 -I tests/worker.py GITD_BINARY [CASE ...]
 The secrets case needs age and age-keygen on PATH, and is reported as skipped without them.
 """
-import json, os, pathlib, pty, random, select, shutil, signal, subprocess, sys, tempfile, time
+import json, os, pathlib, pty, random, select, shutil, signal, socket, subprocess, sys, tempfile, time
 
 GITD = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2:]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-workers-")); BIN = TMP / "bin"; BIN.mkdir(); (BIN / "gitd").symlink_to(GITD)
-PORT = random.randint(20000, 40000)
+def free_ports():
+    while True:
+        p = random.randint(20000, 40000)
+        try:
+            for q in (p, p + 1):
+                with socket.socket() as s: s.bind(("127.0.0.1", q))
+            return p
+        except OSError: pass
+PORT = free_ports()
 ENV = {"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(TMP), "TMPDIR": str(TMP), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
        **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 KEEPER, A, B = TMP / "keeper", TMP / "alpha", TMP / "beta"
@@ -449,7 +457,7 @@ def written_while_closing():
     wk(A, "close", w["id"], "--discard-ignored")
 
 def stale_shallow_lock():
-    C = TMP / "gamma"; C.mkdir(); (C / "config").write_text((A / "config").read_text().replace("alpha", "gamma"))
+    C = TMP / "lockroot"; C.mkdir(); (C / "config").write_text((A / "config").read_text().replace("alpha", "lockroot"))
     w = start(C, "--task", "lock")["worker"]; co = pathlib.Path(wk(C, "path", w["id"]).out.strip())
     store = C / "work" / "proj" / "store.git"; lock = store / "shallow.lock"
     def age(): os.utime(lock, (time.time() - 600,) * 2)
@@ -469,7 +477,16 @@ def add_fails():
     r = wk(A, "save", w["id"], code=1); assert "permission denied:" in r.err and "big" in r.err, r.err
     (co / "big").unlink(); wk(A, "close", w["id"])
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails]
+def close_together():
+    root = TMP / "crowd"; root.mkdir(); (root / "config").write_text(f"node = crowd\npeer = k=http://localhost:{PORT}\n")
+    for _ in range(4):
+        ids = [start(root, "--task", f"c{i}")["worker"]["id"] for i in range(12)]
+        ps_ = [spawn(GITD, "--root", root, "worker", "close", i) for i in ids]
+        for p in ps_:
+            out, err = p.communicate(timeout=180); assert p.returncode == 0, (out + err).decode()
+    assert leftovers(root) == [] and ps(root) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
 passed, failed, skipped = 0, [], []
 try:
     setup()
