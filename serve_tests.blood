@@ -1,0 +1,14 @@
+namespace gitd.serve
+
+test "each caller has its own connection cap, and leaving frees a place" {
+    let open: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for _ in 0..MACHINE_CAP { assert claim(mut open, "100.64.0.1", MACHINE_CAP) }
+    assert !claim(mut open, "100.64.0.1", MACHINE_CAP)
+    assert claim(mut open, "100.64.0.2", MACHINE_CAP)
+    unclaim(mut open, "100.64.0.1")
+    assert claim(mut open, "100.64.0.1", MACHINE_CAP)
+    unclaim(mut open, "100.64.0.2")
+    assert open.get_cloned("100.64.0.2").is_none()
+    // One caller can never take every acceptor, on either door.
+    assert LOCAL_CALLER_CAP < ACCEPTORS && MACHINE_CAP < ACCEPTORS
+}

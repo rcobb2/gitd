@@ -108,7 +108,105 @@ def stale_locks():
     s.stop()
 
 
-SECTIONS = [stale_locks]
+def post_head(path, kind, length):
+    return (f"POST /{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-{kind}-pack-request\r\n"
+            f"Git-Protocol: version=2\r\nContent-Length: {length}\r\n\r\n").encode()
+
+
+def pkt(data):
+    return b"%04x" % (len(data) + 4) + data
+
+
+def connection_caps():
+    """One caller cannot take every acceptor, and is told to come back."""
+    s = Server("caps")
+    s.seed("a")
+    held = []
+    for _ in range(80):
+        c = socket.create_connection(("127.0.0.1", s.port), 10)
+        c.sendall(post_head("a/git-upload-pack", "upload", 100) + b"ff00")
+        held.append(c)
+    time.sleep(1)
+    web = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+    web.request("GET", "/a/info/refs?service=git-upload-pack", headers={"Host": "localhost", "Git-Protocol": "version=2"})
+    reply = web.getresponse()
+    assert reply.status == 503 and reply.getheader("Retry-After"), (reply.status, reply.headers)
+    assert "503" in git("ls-remote", s.url("a"), ok=False)
+    for c in held:
+        c.close()
+    wait(lambda: "refs/heads/main" in git("ls-remote", s.url("a"), ok=False), 20, "the places to be freed")
+    s.stop()
+
+
+def slow_clients():
+    """Trickling and stalled peers are dropped; a slow one that keeps moving is not. About 5 minutes."""
+    s = Server("slow")
+    w = s.seed("a")
+    commit(w, "blob", random.Random(1).randbytes(12 << 20))
+    git("push", "-q", "origin", "HEAD:main", cwd=w)
+    head = git("rev-parse", "HEAD", cwd=w).strip()
+    body = pkt(b"command=fetch\n") + b"0001" + pkt(f"want {head}\n".encode()) + pkt(b"done\n") + b"0000"
+    result = {}
+
+    def ask():
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        c.settimeout(400)
+        c.connect(("127.0.0.1", s.port))
+        c.sendall(post_head("a/git-upload-pack", "upload", len(body)) + body)
+        return c
+
+    def rest(c, got):
+        while True:
+            try:
+                data = c.recv(1 << 16)
+            except ConnectionError:
+                data = b""
+            if not data:
+                return got
+            got += data
+
+    def reader(name, rate, seconds):
+        c = ask()
+        got = bytearray()
+        start = time.monotonic()
+        while time.monotonic() - start < seconds:
+            if rate:
+                got += c.recv(max(1, int(rate * 0.5)))
+            time.sleep(0.5)
+        got = rest(c, got)
+        result[name] = (got.endswith(b"0\r\n\r\n"), len(got))
+
+    def trickle():
+        c = socket.create_connection(("127.0.0.1", s.port), 10)
+        c.sendall(post_head("a/git-upload-pack", "upload", 1000) + b"ff00")
+        start = time.monotonic()
+        c.settimeout(20)
+        while time.monotonic() - start < 300:
+            try:
+                reply = c.recv(100)
+                break
+            except socket.timeout:
+                c.sendall(b"0")
+        else:
+            reply = None
+        result["trickle"] = (time.monotonic() - start, reply)
+
+    threads = [threading.Thread(target=trickle), threading.Thread(target=reader, args=("slow", 1500, 230)),
+               threading.Thread(target=reader, args=("stalled", 0, 230))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    took, reply = result["trickle"]
+    assert reply is not None and 110 <= took <= 200, f"trickling sender: dropped after {took:.0f}s, {reply}"
+    assert result["slow"][0] and result["slow"][1] > 12 << 20, f"a 1.5 KB/s reader was cut: {result['slow']}"
+    assert not result["stalled"][0], "a reader that took nothing for 230 s was still served"
+    git("ls-remote", s.url("a"))
+    s.stop()
+
+
+SECTIONS = [stale_locks, connection_caps, slow_clients]
 
 if __name__ == "__main__":
     wanted = sys.argv[2:]

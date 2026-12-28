@@ -3,7 +3,14 @@ namespace gitd.httpd
 priv const HEAD_LIMIT: u64 = 16 * 1024
 priv const FIELD_LIMIT: u64 = 64
 priv const HEAD_TIMEOUT: u64 = 10_000_000_000
-priv const IDLE_TIMEOUT: u64 = 60_000_000_000
+// A peer must move RATE_FLOOR bytes for every RATE_SLOTS * RATE_SLOT the server spends blocked on
+// it, about 500 B/s. The window is long and the floor low because behind a loopback proxy
+// (tailscale serve) an honest 1 KB/s link delivers in 64 KiB segments, one a minute.
+priv const RATE_SLOT: u64 = 10_000_000_000
+priv const RATE_SLOTS: u64 = 12
+priv const RATE_FLOOR: u64 = 60_000
+// No shorter than the window, or the gap between two such segments would look like silence.
+priv const IDLE_TIMEOUT: u64 = 120_000_000_000
 priv const DRAIN_TIMEOUT: u64 = 250_000_000
 priv const DRAIN_LIMIT: u64 = 64 * 1024
 priv const BLOCK: u64 = 64 * 1024
@@ -307,6 +314,59 @@ priv fn io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.io(kind, "HTTP con
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 priv fn deadline(span: u64) -> u64 needs { std.sys.Clock } { now() + span }
 
+// Bytes moved in each slot of the latest window of time spent blocked on the peer.
+priv struct Pace {
+    bytes: [u64; 12] = [0; 12],
+    at: u64 = 0,
+    full: u64 = 0,
+    waited: u64 = 0,
+}
+
+priv fn Pace.moved(mut p: Pace, n: u64) { p.bytes[p.at] += n }
+
+/// Adds time spent blocked. True once a whole window of it has moved too little.
+priv fn Pace.too_slow(mut p: Pace, ns: u64) -> bool {
+    p.waited += ns
+    while p.waited >= RATE_SLOT {
+        p.waited -= RATE_SLOT
+        if p.full < RATE_SLOTS { p.full += 1 }
+        if p.full == RATE_SLOTS {
+            let total: u64 = 0
+            for i in 0..RATE_SLOTS { total += p.bytes[i] }
+            if total < RATE_FLOOR { return true }
+        }
+        p.at = (p.at + 1) % RATE_SLOTS
+        p.bytes[p.at] = 0
+    }
+    false
+}
+
+// Blocked for `seconds`, moving `bytes` every `every` seconds. True if the peer is dropped.
+priv fn dropped(mut p: Pace, seconds: u64, every: u64, bytes: u64) -> bool {
+    for second in 0..seconds {
+        if second % every == 0 { p.moved(bytes) }
+        if p.too_slow(1_000_000_000) { return true }
+    }
+    false
+}
+
+test "a peer is dropped for too little over a whole window of blocked time, and not sooner" {
+    let silent = Pace {}
+    assert !dropped(mut silent, 119, 1, 0)
+    assert dropped(mut silent, 1, 1, 0)
+    // 1 byte a second, and 40 s gaps, hold the idle timer off for ever; the floor does not care.
+    let trickle = Pace {}
+    assert dropped(mut trickle, 120, 40, 1)
+    // An honest 1 KB/s link seen through loopback: one 64 KiB segment a minute, for an hour.
+    let slow_link = Pace {}
+    assert !dropped(mut slow_link, 3600, 64, 65_483)
+    // A fast start does not excuse a later stall for longer than the window.
+    let stalls = Pace {}
+    assert !dropped(mut stalls, 1, 1, 100_000_000)
+    assert !dropped(mut stalls, 118, 1, 0)
+    assert dropped(mut stalls, 130, 1, 0)
+}
+
 priv linear struct Socket {
     fd: std.os.Fd,
     poll: std.sys.Poller,
@@ -315,6 +375,8 @@ priv linear struct Socket {
     rx: std.bytes.Bytes,
     at: u64,
     stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    inbound: Pace = Pace {},
+    outbound: Pace = Pace {},
 }
 
 priv fn Socket.until(s: Socket, until: u64) -> u64 {
@@ -332,7 +394,13 @@ priv fn Socket.wait(mut s: Socket, write: bool, until: u64) needs { Transport } 
         let t = now()
         let end = s.until(until)
         if t >= end { fail io(.TimedOut) }
-        if std.sys.Poll.wait(mut s.poll, mut s.events, .Some(std.num.min<u64>(end - t, ACCEPT_WAIT)))? > 0 { return }
+        let ready = std.sys.Poll.wait(mut s.poll, mut s.events, .Some(std.num.min<u64>(end - t, ACCEPT_WAIT)))?
+        let spent = now() - t
+        let slow = if write { s.outbound.too_slow(spent) } else { s.inbound.too_slow(spent) }
+        if slow { fail io(.TimedOut) }
+        // Poll calls a socket writable only once a third of its buffer is free, but a send goes
+        // through sooner, so a writer tries again after every slice.
+        if ready > 0 || write { return }
     }
 }
 
@@ -341,7 +409,7 @@ priv fn Socket.recv(mut s: Socket, mut into: std.bytes.Bytes, cap: u64, until: u
     loop {
         if now() >= s.until(until) { fail io(.TimedOut) }
         match try std.sys.Net.recv_upto(s.fd, mut into, cap) {
-            .Ok(n) => return n,
+            .Ok(n) => { s.inbound.moved(n); return n },
             .Err(e) if e.kind is .WouldBlock => s.wait(false, until)?,
             .Err(e) => fail e,
         }
@@ -357,6 +425,7 @@ priv fn Socket.send(mut s: Socket, bytes: [u8]) needs { Transport } fails { std.
             .Ok(n) => {
                 if n == 0 { fail io(.BrokenPipe) }
                 at += n
+                s.outbound.moved(n)
                 until = deadline(IDLE_TIMEOUT)
             },
             .Err(e) if e.kind is .WouldBlock => s.wait(true, until)?,
@@ -842,12 +911,17 @@ priv fn prepare_listener(listener: std.os.Fd, options: Options) needs { std.sys.
 
 priv fn run_pool(listener: std.os.Fd, options: Options, stop: std.sync.Shared<std.sync.Atomic<u64>>)
     needs { Transport, Handler, std.tasks.Tasks } {
-    std.tasks.for_n_unordered(options.acceptors, options.acceptors, { _ =>
-        while stop_at(stop) == 0 {
-            try { accept_connections(listener, options, stop)? } catch {
-                std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.Duration { ns: ACCEPT_BACKOFF }),
+    // One `for_n_unordered` runs at most 64 workers, however many are asked for.
+    let groups = (options.acceptors + 63) / 64
+    std.tasks.for_n_unordered(groups, groups, { g =>
+        let size = std.num.min<u64>(64, options.acceptors - g * 64)
+        std.tasks.for_n_unordered(size, size, { _ =>
+            while stop_at(stop) == 0 {
+                try { accept_connections(listener, options, stop)? } catch {
+                    std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.Duration { ns: ACCEPT_BACKOFF }),
+                }
             }
-        }
+        })
     })
 }
 
