@@ -188,6 +188,11 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
         gone.notes.push("the checkout was already missing; its last snapshot and commits are on the keeper")
         return gone
     }
+    // Autosaves wait for the other git; closing must not delete the checkout under it.
+    let gitdir = checkout_gitdir(co)?
+    if std.sys.Fs.exists("$gitdir/index.lock")? {
+        return kept(rec, "git is running in the checkout; if it is not, delete $gitdir/index.lock and close again")
+    }
     let note = rec.note.clone()
     let done = save_locked(ctx, mut rec, note, opts.allow_secrets)?
     if !done.result.branch_error.is_empty() { return kept(rec, done.result.branch_error) }
@@ -202,7 +207,8 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     let left = leftovers(ctx, rec, done.snap.head, ignored)?
     if !left.is_empty() && !opts.discard_local {
         let result = kept(rec, "stashes, side branches or nested repositories here were never uploaded; push them, or discard them explicitly")
-        result.local = left.lines()
+        result.local = left.doomed()
+        for line in left.staying() { result.local.push(line.clone()) }
         result.notes = done.result.warnings.clone()
         return result
     }
@@ -211,6 +217,7 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
         return kept(rec, "the checkout changed while it was being saved")
     }
     let notes = done.result.warnings.clone()
+    for line in left.staying() { notes.push(line.clone()) }
     drop_stashes(co, left)?
     // From here on the keeper is known to hold everything, so a removal cut short may be finished.
     rec.state = "closing"
@@ -228,7 +235,7 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     let result = kept(rec, "")
     result.removed = true
     result.ignored = move ignored
-    result.local = left.lines()
+    result.local = left.doomed()
     result.notes = move notes
     result
 }

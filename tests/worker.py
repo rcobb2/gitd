@@ -334,7 +334,26 @@ def removal():
     finally: serve()
     shutil.rmtree(co); wk(A, "close", w["id"]); assert show(saved(w), "only") == "only" and leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal]
+def shared_store():
+    """One worker's close never deletes what another made, and waits for a git that is running."""
+    def fresh():
+        w = start(A)["worker"]; return w, pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (a, ca), (b, cb) = fresh(), fresh()
+    git("switch", "-q", "main", cwd=cb); (cb / "shared.txt").write_text("stashed by b\n"); git("stash", "push", "-q", "-m", "b-work", cwd=cb)
+    (cb / "bm").write_text("b"); git("add", "bm", cwd=cb); git("commit", "-qm", "b-on-main", cwd=cb); git("switch", "-q", b["branch"], cwd=cb)
+    git("switch", "-q", "main", cwd=ca); git("switch", "-q", a["branch"], cwd=ca)
+    r = js(wk(A, "close", a["id"], "--discard-local", "--json"))
+    assert r["removed"] and r["local"] == [] and len(r["notes"]) == 2, r
+    assert "b-work" in git("stash", "list", cwd=cb) and git("log", "-1", "--format=%s", "main", cwd=cb) == "b-on-main"
+    lock = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=cb)) / "index.lock"; lock.write_text("")
+    assert "git is running" in wk(A, "close", b["id"], "--discard-local", code=1).out and cb.exists()
+    lock.unlink(); wk(A, "close", b["id"], "--discard-local")
+    w, co = fresh(); (co / "x").write_text("1"); git("add", "x", cwd=co); git("commit", "-qm", "one", cwd=co); git("push", "-q", cwd=co)
+    git("commit", "-q", "--amend", "-m", "amended", cwd=co)
+    assert "git push --force-with-lease" in wk(A, "close", w["id"], code=1).out
+    git("push", "-q", "--force-with-lease", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store]
 passed, failed, skipped = 0, [], []
 try:
     setup()

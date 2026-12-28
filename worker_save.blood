@@ -270,7 +270,12 @@ fn push_branch(ctx: Ctx, rec: Record) -> str
     let flags: Vec<str> = Vec.new()
     if !there.is_empty() && !is_ancestor(store, there, local)? {
         if there != rec.pushed || !owns_branch(rec) {
-            return "the keeper's ${rec.branch} was moved by someone else and was not overwritten"
+            let how = if owns_branch(rec) {
+                "if you rewrote it yourself, run `git push --force-with-lease` in the checkout"
+            } else {
+                "run `git pull --rebase` in the checkout"
+            }
+            return "the keeper's ${rec.branch} was moved by someone else and was not overwritten; $how, then try again"
         }
         flags.push("--force-with-lease=$branch:$there")
     }
