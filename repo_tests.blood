@@ -1,0 +1,116 @@
+namespace gitd.repo
+
+priv fn git_env(home: str) -> Vec<str> {
+    [
+        "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=$home", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+        "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
+    ]
+}
+
+/// Runs `git -C dir ...`, requiring success, and returns stdout.
+priv fn git_in(dir: str, words: Vec<str>) -> str needs { std.test.Asserts, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for w in words { std.sys.arg(mut cmd, w) }
+    cmd.env = .Some(git_env(dir))
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = out.status == .Code(0)
+    if !ok { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert ok
+    out.stdout.trim().clone()
+}
+
+test "names" {
+    for good in ["a", "a/b", "a/b/c", "A_1-2.x", "x.gitx", "lock", "git"] {
+        assert valid_name(good)
+    }
+    for bad in [
+        "", "/", "a/", "/a", "a//b", "a/b/c/d", ".a", "a/.b", "..", "a..b", "a b", "a\\b", "a\nb", "é",
+        "a.git", "a.GIT", "a.git/b", "a.lock", "a.lock/b", "../x", "a/../../b",
+    ] {
+        assert !valid_name(bad)
+    }
+    let long = std.bytes.Bytes.new()
+    for _ in 0..101 { long.push_byte('a') }
+    assert !valid_name(long.to_str()?)
+}
+
+test "init makes a repository stock git accepts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-repo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        init(root, "team/demo")?
+        let bare = "$root/repos/team/demo.git"
+        assert git_in(bare, ["rev-parse", "--is-bare-repository"])? == "true"
+        assert git_in(bare, ["symbolic-ref", "HEAD"])? == "refs/heads/main"
+        let _ = git_in(bare, ["fsck", "--strict"])?
+        for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "gitd/tmp"] {
+            assert std.sys.Fs.exists("$bare/$d")?
+        }
+
+        let work = "$root/work"
+        std.sys.Fs.make_dir_all(work)?
+        let _ = git_in(work, ["init", "-q", "-b", "main"])?
+        let _ = git_in(work, ["commit", "-q", "--allow-empty", "-m", "one"])?
+        let _ = git_in(work, ["push", "-q", bare.clone(), "main"])?
+        assert git_in(bare, ["rev-parse", "main"])? == git_in(work, ["rev-parse", "main"])?
+
+        let r = open(root, "team/demo")?
+        assert r.bare
+        assert quarantine_dir(r).ends_with("demo.git/gitd/tmp")
+
+        let again = try {
+            init(root, "team/demo")?
+            false
+        } catch {
+            gitd.Error.Conflict { .. } => true,
+            e => fail e,
+        }
+        assert again
+        for e in std.sys.Fs.list("$root/repos/team")? { assert e.name == "demo.git" }
+    }
+}
+
+/// How `open` answered.
+priv fn opened(root: str, name: str) -> str needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    try {
+        let _ = open(root, name)?
+        "ok"
+    } catch {
+        gitd.Error.NotFound { .. } => "not found",
+        gitd.Error.Refused { .. } => "refused",
+        e => fail e,
+    }
+}
+
+test "open and list stay inside the root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-repo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let outside = "$root/outside"
+        init(outside, "secret")?
+        init(root, "b")?
+        init(root, "a/x")?
+        init(root, "a/y/z")?
+        std.sys.Fs.symlink("$outside/repos", "$root/repos/link")?
+        std.sys.Fs.symlink("$outside/repos/secret.git", "$root/repos/alias.git")?
+        std.sys.Fs.make_dir_all("$root/repos/.init-1-2-3")?
+
+        assert opened(root, "a/x")? == "ok"
+        assert opened(root, "nope")? == "not found"
+        assert opened(root, "no/pe")? == "not found"
+        assert opened(root, "../outside")? == "refused"
+        assert opened(root, "link/secret")? == "refused"
+        assert opened(root, "alias")? == "not found"
+        assert list(root)? == ["a/x", "a/y/z", "b"]
+
+        // A repository placed by hand where a group should be hides nothing inside it.
+        std.sys.Fs.write("$root/repos/a/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+        assert opened(root, "a/x")? == "refused"
+        assert list(root)? == ["b"]
+    }
+}
