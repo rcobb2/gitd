@@ -101,7 +101,31 @@ def name_collisions():
             node.stop()
 
 
-SECTIONS = [push_over_conflict, name_collisions]
+def rename_under_prefix():
+    a, b, base = pair("rename")
+    u = commit(base)
+    a.push(u, "refs/heads/feature")
+    converged(u, "refs/heads/feature")
+    turn(False)
+    git("push", "-q", a.url(), ":refs/heads/feature", cwd=src)
+    captured(a, "refs/heads/feature", "-")
+    v = commit(u)
+    a.push(v, "refs/heads/feature/x")
+    captured(a, "refs/heads/feature/x", v)
+    turn(True)
+    converged(v, "refs/heads/feature/x")
+
+
+def killed_git_locks():
+    a, b, base = pair("locks")
+    (b.bare() / f"refs/gitd/peers/{a.name}/state.lock").touch()
+    u = commit(base)
+    a.push(u, "refs/heads/later")
+    converged(u, "refs/heads/later")
+    wait(lambda: b.status(a.name)["failures"] == 0)
+
+
+SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks]
 
 ran = 0
 for test in SECTIONS:

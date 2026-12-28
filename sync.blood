@@ -635,14 +635,25 @@ priv fn ensure_repo(root: str, name: str, head: Option<str>) -> git.Repo
     gitd.repo.open(root, name)?
 }
 
+// Only this peer's lane writes its namespace, so a lock found here was left by a git that was killed.
+priv fn clear_locks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind is .Dir { clear_locks("$dir/${e.name}")? }
+        else if e.name.ends_with(".lock") { std.sys.Fs.remove("$dir/${e.name}")? }
+    }
+}
+
 priv fn fetch_repo(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, name: str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, name)
     let advert = advertised(root, url)?
     let repo = ensure_repo(root, name, initial_head(root, peer, name, advert)?)?
     let prefix = "refs/gitd/peers/${peer.name}"
+    clear_locks("${repo.common_dir}/$prefix")?
+    // Not --atomic: one transaction cannot prune `a` and create `a/b`, so that fetch failed forever.
     let args: Vec<str> = [
-        "fetch", "--atomic", "--prune", "--no-prune-tags", "--no-tags", "--no-write-fetch-head",
+        "fetch", "--prune", "--no-prune-tags", "--no-tags", "--no-write-fetch-head",
         "--no-recurse-submodules", "--no-auto-gc", "--", url,
         "+refs/heads/*:$prefix/heads/*", "+refs/tags/*:$prefix/tags/*",
     ]
@@ -809,6 +820,8 @@ priv fn publish_secrets(root: str)
     if files.len() > gitd.secret.MAX_IMPORT_FILES { fail refusal("too many replicated secret files") }
     let repo = ensure_secret_repo(root)?
     let temp = "${sync_dir(repo)}/export-blob"
+    // Only this daemon's one local lane uses the index; a killed git would block every later export.
+    if std.sys.Fs.exists("${repo.common_dir}/index.lock")? { std.sys.Fs.remove("${repo.common_dir}/index.lock")? }
     let used: u64 = 0
     let _ = git_text(repo, ["read-tree", "--empty"])?
     for key in files {
@@ -874,6 +887,7 @@ priv fn fetch_secrets(root: str, peer: gitd.config.Peer)
     if text.is_empty() { return }
     let repo = ensure_secret_repo(root)?
     let dest = "refs/gitd/peers/${peer.name}/secrets"
+    clear_locks("${repo.common_dir}/refs/gitd/peers/${peer.name}")?
     let _ = network(repo.common_dir, ["fetch", "--no-tags", "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules",
         "--no-auto-gc", "--", url, "+$SECRET_REF:$dest"], MAX_LIST)?
     let id = ref_id(repo, dest)?
