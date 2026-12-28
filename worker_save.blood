@@ -196,7 +196,7 @@ fn snapshot_commit(co: str, rec: Record, snap: Snapshot, note: str) -> str
     let body = if text.is_empty() { "" } else { "$text\n\n" }
     let task = one_line(rec.task)
     let base = rec.base.clone()
-    let message = "gitd: snapshot of $id\n\n${body}Gitd-Version: 1\nGitd-Worker: $id\nGitd-Head: $head\nGitd-Head-Ref: $head_ref\nGitd-Index: $index\nGitd-Base: $base\nGitd-Task: $task\n"
+    let message = "gitd: snapshot of $id\n\n${body}Gitd-Version: 1\nGitd-Worker: $id\nGitd-Head: $head\nGitd-Head-Ref: $head_ref\nGitd-Index: $index\nGitd-Base: $base\nGitd-Branch: ${rec.branch}\nGitd-Task: $task\n"
     commit(co, snap.work_tree, [snap.head.clone(), index.clone()], message)?
 }
 
@@ -228,7 +228,7 @@ fn push_branch(ctx: Ctx, rec: Record) -> str
     if there == local || (!there.is_empty() && is_ancestor(store, local, there)?) { return "" }
     let flags: Vec<str> = Vec.new()
     if !there.is_empty() && !is_ancestor(store, there, local)? {
-        if there != rec.pushed {
+        if there != rec.pushed || !owns_branch(rec) {
             return "the keeper's ${rec.branch} was moved by someone else and was not overwritten"
         }
         flags.push("--force-with-lease=$branch:$there")
@@ -238,6 +238,38 @@ fn push_branch(ctx: Ctx, rec: Record) -> str
 
 struct Saved { result: SaveResult, snap: Snapshot }
 
+fn fingerprint(snap: Snapshot) -> str {
+    "${snap.head} ${snap.head_ref} ${snap.index_tree} ${snap.work_tree}"
+}
+
+/// Committed files that look like secrets: they travel with the branch, so only warn.
+fn committed_secrets(store: str, co: str, rec: Record, head: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out: Vec<str> = Vec.new()
+    if head.is_empty() { return out }
+    let known = !rec.base_oid.is_empty() && has_commit(store, rec.base_oid)?
+    let before = if known { rec.base_oid.clone() } else { EMPTY_TREE }
+    let changed = gitd.gitcmd.records(net(co, [
+        "diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=AM", before, head.clone(),
+    ])?.view_of())
+    if changed.is_empty() { return out }
+    let keys = key_paths(co, head)?
+    for p in changed {
+        if secret_name(p) || keys.contains(p) {
+            out.push("a committed file looks like a secret and is uploaded with the branch: $p")
+        }
+    }
+    out
+}
+
+// Without this the agent's next `git push --force-with-lease` would call its information stale.
+fn track(store: str, rec: Record, oid: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !oid.is_empty() { let _ = git(store, ["update-ref", "refs/remotes/origin/${rec.branch}", oid.clone()])? }
+}
+
 fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Saved
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
@@ -245,24 +277,42 @@ fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Sav
     let co = checkout_path(ctx, rec)
     if !std.sys.Fs.exists("$co/.git")? { fail gitd.Error.NotFound { msg: "the checkout $co is missing" } }
     let snap = snapshot(co)?
-    if !allow_secrets { refuse_secrets(co, snap)? }
+    upload(ctx, mut rec, move snap, note, Upload { allow_secrets, branch: true })?
+}
+
+struct Upload { allow_secrets: bool, branch: bool }
+
+fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload) -> Saved
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, rec)
+    if !how.allow_secrets { refuse_secrets(co, snap)? }
+    // A save without a note keeps the handoff note already left.
+    let note = if note.is_empty() { rec.note.clone() } else { note.clone() }
     let oid = snapshot_commit(co, rec, snap, note)?
     let store = store_of(ctx, rec.repo)
     let _ = git(store, ["update-ref", "refs/gitd/saved/${rec.id}", oid.clone()])?
-    let target = saved_ref(ctx, rec.id)
+    let target = saved_ref(rec)
     if push(store, url_of(ctx, rec.repo), [], "+$oid:$target")? is .Some(why) {
         fail refused("could not upload the snapshot: $why")
     }
-    let error = push_branch(ctx, rec)?
+    let error = if how.branch { push_branch(ctx, rec)? } else { "" }
     let local = rev(store, "refs/heads/${rec.branch}")?
-    if error.is_empty() { rec.pushed = local.clone() }
+    let pushed = how.branch && error.is_empty() && !local.is_empty()
+    if pushed {
+        rec.pushed = local.clone()
+        track(store, rec, local)?
+    }
     rec.last_saved = oid.clone()
+    rec.last_state = fingerprint(snap)
     rec.note = clip(note, MAX_NOTE)
     rec.last_active = now_secs()
     write_record(ctx, rec)?
     let result = SaveResult {
         worker: rec.id.clone(), branch: rec.branch.clone(), saved: oid, head: snap.head.clone(),
-        branch_pushed: error.is_empty() && !local.is_empty(), branch_error: error,
+        branch_pushed: pushed, branch_error: error,
+        warnings: committed_secrets(store, co, rec, snap.head)?,
     }
     Saved { result, snap }
 }
@@ -285,5 +335,31 @@ pub fn save(ctx: Ctx, worker: str, note: str, opts: SaveOpts) -> SaveResult
         let done = save_locked(ctx, mut rec, note, opts.allow_secrets)?
         let Saved { result, .. } = move done
         result
+    }?
+}
+
+/// One automatic save: uploads the snapshot, never the branch, and only when something changed.
+/// Skipped while the agent's own git holds the index. Reads through throwaway indexes only.
+pub fn autosave(ctx: Ctx, worker: str) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let found = find(ctx, worker)?
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        let co = checkout_path(ctx, rec)
+        let gitdir = checkout_gitdir(co)?
+        if std.sys.Fs.exists("$gitdir/index.lock")? {
+            "busy"
+        } else {
+            let snap = snapshot(co)?
+            if fingerprint(snap) == rec.last_state {
+                "unchanged"
+            } else {
+                let done = upload(ctx, mut rec, move snap, "", Upload { allow_secrets: false, branch: false })?
+                let _ = done
+                "saved"
+            }
+        }
     }?
 }

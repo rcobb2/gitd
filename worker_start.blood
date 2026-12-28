@@ -110,26 +110,31 @@ fn start_point(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Origin
     Origin { oid, base, parent: "", fetch_base: true }
 }
 
-struct NewCheckout { path: str, branch: str, oid: str }
+struct NewCheckout { path: str, branch: str, oid: str, existing: bool = false }
 
 // Locked so that `git worktree prune`, run by an automatic gc, can never drop it.
 fn add_worktree(store: str, at: NewCheckout, flags: Vec<str>)
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    let NewCheckout { path, branch, oid } = move at.clone()
-    let args: Vec<str> = ["worktree", "add", "--quiet", "--lock", "--reason", "gitd worker", "-b", branch.clone()]
+    let NewCheckout { path, branch, oid, existing } = move at.clone()
+    let args: Vec<str> = ["worktree", "add", "--quiet", "--lock", "--reason", "gitd worker"]
     for f in flags { args.push(f.clone()) }
-    if oid.is_empty() { args.push("--orphan") } else { args.push("--no-track") }
+    if !existing {
+        args.push("-b")
+        args.push(branch.clone())
+        if oid.is_empty() { args.push("--orphan") } else { args.push("--no-track") }
+    }
     args.push("--end-of-options")
     args.push(path.clone())
-    if !oid.is_empty() { args.push(oid.clone()) }
+    if existing { args.push(branch.clone()) } else if !oid.is_empty() { args.push(oid.clone()) }
     let _ = git(store, args)?
 }
 
-fn discard_checkout(store: str, path: str, branch: str) needs { std.sys.Env, std.sys.Process } {
+fn discard_checkout(store: str, path: str, branch: str, keep_branch: bool) needs { std.sys.Env, std.sys.Process } {
     // Already failing: the first error is the one worth reporting.
     let _ = try gitd.gitcmd.probe(store, ["worktree", "unlock", path.clone()])
     let _ = try gitd.gitcmd.probe(store, ["worktree", "remove", "--force", path.clone()])
+    if keep_branch { return }
     let _ = try gitd.gitcmd.probe(store, ["branch", "--quiet", "-D", "--end-of-options", branch.clone()])
 }
 
@@ -140,23 +145,71 @@ fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
     let store = ensure_store(ctx, repo)?
     let remote = ls_remote(ctx, repo, store)?
     let id = new_id(ctx, repo, opts.name, remote)?
-    let origin = start_point(ctx, repo, opts, remote)?
+    let opened = !opts.open.is_empty()
+    let origin = if opened {
+        open_point(ctx, repo, opts, remote)?
+    } else {
+        start_point(ctx, repo, opts, remote)?
+    }
     let topic_of = if opts.name.is_empty() { slug(opts.task, 32) } else { slug(opts.name, 32) }
     let topic = if topic_of.is_empty() { "work" } else { topic_of }
-    let branch = "agent/${machine_name(ctx)}/$id/$topic"
+    let branch = if opened { opts.open.clone() } else { "agent/${machine_name(ctx)}/$id/$topic" }
     let now = now_secs()
     let rec = Record {
         id, repo: repo.clone(), branch, base: origin.base.clone(), base_oid: origin.oid.clone(),
         task: clip(opts.task, MAX_TASK), parent: origin.parent.clone(), pid: 0, pid_start: 0,
         host: machine_name(ctx), created: now, last_active: now, last_saved: "", pushed: "",
-        note: "", state: "saved",
+        note: "", state: "saved", last_state: "",
     }
     let path = checkout_path(ctx, rec)
-    add_worktree(store, NewCheckout { path: path.clone(), branch: rec.branch.clone(), oid: origin.oid.clone() }, [])?
-    errdefer discard_checkout(store, path, rec.branch)
+    let existing = opened && !rev(store, "refs/heads/${rec.branch}")?.is_empty()
+    if existing { catch_up(store, rec.branch, origin.oid)? }
+    add_worktree(store, NewCheckout { path: path.clone(), branch: rec.branch.clone(), oid: origin.oid.clone(), existing }, [])?
+    errdefer discard_checkout(store, path, rec.branch, existing)
     configure_branch(ctx, rec, origin.fetch_base)?
+    if opened {
+        let b = rec.branch.clone()
+        add_refspec(store, "+refs/heads/$b:refs/remotes/origin/$b")?
+        track(store, rec, origin.oid)?
+    }
     write_record(ctx, rec)?
     rec
+}
+
+// A branch left in the store moves up to the keeper's tip unless it holds commits of its own.
+fn catch_up(store: str, branch: str, tip: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let local = rev(store, "refs/heads/$branch")?
+    let checked_out = git(store, ["for-each-ref", "--format=%(worktreepath)", "refs/heads/$branch"])?
+    if checked_out.is_empty() && local != tip && is_ancestor(store, local, tip)? {
+        let _ = git(store, ["update-ref", "refs/heads/$branch", tip.clone(), local])?
+    }
+}
+
+/// An existing branch arrives with the commits it has and the base branch lacks.
+fn open_point(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Origin
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, repo)
+    let branch = opts.open.clone()
+    let parts = branch.split("/")
+    if !valid_branch(store, branch)? || parts[parts.len() - 1].starts_with("_") {
+        fail refused("invalid branch name")
+    }
+    let tip = remote_oid(remote, "refs/heads/$branch")
+    if tip.is_empty() { fail gitd.Error.NotFound { msg: "no branch $branch on the keeper" } }
+    let base = if remote.default_branch.is_empty() { branch.clone() } else { remote.default_branch.clone() }
+    let fetch_base = !remote_oid(remote, "refs/heads/$base").is_empty()
+    if !has_commit(store, tip)? {
+        let since = if fetch_base && base != branch { base.clone() } else { "" }
+        if since.is_empty() {
+            let _ = fetch_tip(ctx, repo, branch, tip, opts.history)?
+        } else {
+            fetch_since(ctx, repo, since, ["+refs/heads/$branch:refs/remotes/origin/$branch"])?
+        }
+    }
+    Origin { oid: tip, base, parent: "", fetch_base }
 }
 
 /// Creates a worker: a new branch and a checkout holding only the tip of its base branch.
@@ -174,4 +227,13 @@ fn clip(text: str, max: u64) -> str {
     let clean = text.replace("\0", "")
     if clean.len() <= max { return clean }
     clean[0..clean.floor_char_boundary(max)].clone()
+}
+
+/// The repo's shared store, created if this machine has none yet.
+pub fn prepare_store(ctx: Ctx, repo: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
+    std.sys.Fs.make_dir_all(repo_dir(ctx, repo))?
+    std.sys.Fs.with_lock(store_lock(ctx, repo), std.os.FlockMode.Exclusive) { ensure_store(ctx, repo)? }?
 }

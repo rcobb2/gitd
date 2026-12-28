@@ -40,7 +40,7 @@ fn keeper_has(ctx: Ctx, rec: Record, saved: str) -> str
 {
     let store = store_of(ctx, rec.repo)
     let remote = ls_remote(ctx, rec.repo, store)?
-    if remote_oid(remote, saved_ref(ctx, rec.id)) != saved { return "the keeper does not have the snapshot" }
+    if remote_oid(remote, saved_ref(rec)) != saved { return "the keeper does not have the snapshot" }
     let branch = "refs/heads/${rec.branch}"
     let local = rev(store, branch)?
     let there = remote_oid(remote, branch)
@@ -53,7 +53,7 @@ fn keeper_has(ctx: Ctx, rec: Record, saved: str) -> str
 fn kept(rec: Record, reason: str) -> CloseResult {
     CloseResult {
         worker: rec.id.clone(), removed: false, reason: reason.clone(), saved: rec.last_saved.clone(),
-        ignored: Vec.new(), notes: Vec.new(),
+        ignored: Vec.new(), local: Vec.new(), notes: Vec.new(),
     }
 }
 
@@ -81,11 +81,15 @@ fn remove_locked(ctx: Ctx, rec: Record)
     let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/remotes/origin/$b"])?
     let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/gitd/saved/${rec.id}"])?
     let _ = gitd.gitcmd.probe(store, ["config", "--remove-section", "branch.$b"])?
-    let own = "agent/${machine_name(ctx)}/${rec.id}/*"
-    let _ = gitd.gitcmd.probe(store, [
-        "config", "--fixed-value", "--unset-all", "remote.origin.fetch",
-        "+refs/heads/$own:refs/remotes/origin/$own",
-    ])?
+    let own = "${own_prefix(rec)}*"
+    let mine: Vec<str> = [own.clone()]
+    if !owns_branch(rec) && rec.branch != rec.base { mine.push(rec.branch.clone()) }
+    for name in mine {
+        let _ = gitd.gitcmd.probe(store, [
+            "config", "--fixed-value", "--unset-all", "remote.origin.fetch",
+            "+refs/heads/$name:refs/remotes/origin/$name",
+        ])?
+    }
     std.sys.Fs.remove(record_path(ctx, rec.repo, rec.id))?
     drop_file(worker_lock(ctx, rec))
 }
@@ -116,18 +120,25 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
         result.ignored = move ignored
         return result
     }
+    let left = leftovers(ctx, rec, done.snap.head)?
+    if !left.is_empty() && !opts.discard_local {
+        let result = kept(rec, "stashes or side branches made here were never uploaded; push them, or discard them explicitly")
+        result.local = left.lines()
+        result.notes = done.result.warnings.clone()
+        return result
+    }
     let now = snapshot(co)?
     if now.head != done.snap.head || now.index_tree != done.snap.index_tree || now.work_tree != done.snap.work_tree {
         return kept(rec, "the checkout changed while it was being saved")
     }
-    let notes: Vec<str> = Vec.new()
-    if gitd.gitcmd.probe(co, ["rev-parse", "-q", "--verify", "refs/stash"])?.is_some() {
-        notes.push("stashes are not uploaded; they remain in the local store")
-    }
+    let notes = done.result.warnings.clone()
+    drop_stashes(co, left)?
     remove_worker(ctx, rec)?
+    delete_branches(store_of(ctx, rec.repo), left)?
     let result = kept(rec, "")
     result.removed = true
     result.ignored = move ignored
+    result.local = left.lines()
     result.notes = move notes
     result
 }

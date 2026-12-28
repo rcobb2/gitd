@@ -48,7 +48,9 @@ pub fn render_save_text(r: SaveResult) -> str {
     } else {
         "no commits to upload"
     }
-    "saved ${r.worker} as ${oid_short(r.saved)}\n$branch\n"
+    let out = "saved ${r.worker} as ${oid_short(r.saved)}\n$branch\n"
+    for w in r.warnings { out.push("warning: ${printable(w)}\n") }
+    out
 }
 
 pub fn render_save_json(r: SaveResult) -> str { std.json.encode(r) }
@@ -59,7 +61,11 @@ pub fn render_close_text(r: CloseResult) -> str {
         let verb = if r.removed { "discarded" } else { "ignored" }
         out.push("  $verb: ${printable(p)}\n")
     }
-    for n in r.notes { out.push("  note: $n\n") }
+    for l in r.local {
+        let verb = if r.removed { "discarded" } else { "only here" }
+        out.push("  $verb: ${printable(l)}\n")
+    }
+    for n in r.notes { out.push("  warning: ${printable(n)}\n") }
     out
 }
 

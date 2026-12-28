@@ -1,0 +1,48 @@
+// `gitd watch`: wait for refs to change on the keeper.
+namespace gitd.cli_watch
+
+const USAGE: str = """
+usage: gitd watch <repo> [--ref PATTERN] [--timeout SECS] [--json]
+
+Prints one line per ref change. PATTERN may use `*` and leave out refs/heads/. Exits with
+status 3 when the timeout passes; without one it runs until interrupted.
+"""
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE.trim())
+    2
+}
+
+pub fn command(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    if words.len() > 0 && words[0] == "help" {
+        std.sys.Stdio.eprintln(USAGE.trim())
+        return 0
+    }
+    let spec = gitd.cli_worker.Spec { values: ["--ref", "--timeout"] }
+    let .Some(w) = gitd.cli_worker.parse(words, spec) else { return usage() }
+    if w.args.len() != 1 || !w.run.is_empty() { return usage() }
+    let text = w.value("--timeout")
+    let timeout: u64 = if text.is_empty() {
+        0
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        let .Some(n) = parsed else { return usage() }
+        if n == 0 { return usage() }
+        n
+    }
+    try {
+        let ctx = gitd.cli_worker.with_keeper(root, w.args[0])?
+        gitd.results.watch(ctx, w.args[0], pattern: w.value("--ref"), timeout: timeout, json: w.has("--json"))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("gitd: ${std.sys.io(kind, path)}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("gitd: ${gitd.worker.printable(e.message())}")
+            1
+        },
+    }
+}

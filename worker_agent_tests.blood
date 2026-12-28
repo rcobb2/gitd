@@ -1,0 +1,175 @@
+namespace gitd.worker
+
+test "side branches and stashes made in a worker must be discarded explicitly" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "side")?
+        let other = start(r.a, "proj", task: "other")?
+        let _ = sh(checkout_path(r.a, other), "echo o > o\ngit add o\ngit stash push -q -m theirs")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "git checkout -q -b experiment\necho e > e\ngit add e\ngit commit -qm experiment\ngit checkout -q ${w.branch}\ngit branch bookmark\ngit checkout -q -b pushed\necho p > p\ngit add p\ngit commit -qm pushed\ngit push -q origin pushed\ngit checkout -q ${w.branch}\necho s > s\ngit add s\ngit stash push -q -m mine")?
+        let first = close(r.a, w.id, .{})?
+        assert !first.removed
+        assert first.local.len() == 2
+        assert first.local.contains("branch experiment has commits that were not uploaded")
+        assert first.local[1].ends_with(": On ${w.branch}: mine")
+        assert std.sys.Fs.exists(co)?
+        let second = close(r.a, w.id, discard_local: true)?
+        assert second.removed
+        let store = "${r.a.root}/work/proj/store.git"
+        assert sh(store, "git rev-parse -q --verify experiment || echo gone")? == "gone"
+        assert sh(store, "git log -1 --format=%s pushed")? == "pushed"
+        assert sh(checkout_path(r.a, other), "git stash list --format=%gs")? == "On ${other.branch}: theirs"
+        done(r)?
+    }
+}
+
+test "a committed secret is uploaded with a warning" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "leak")?
+        let _ = sh(checkout_path(r.a, w), "echo TOKEN=1 > .env\necho ok > fine\ngit add -A\ngit commit -qm oops")?
+        let saved = save(r.a, w.id, "", .{})?
+        assert saved.warnings.len() == 1
+        assert saved.warnings[0].ends_with(": .env")
+        let closed = close(r.a, w.id, .{})?
+        assert closed.removed
+        assert closed.notes == saved.warnings
+        assert render_close_text(closed).contains("warning: ")
+        done(r)?
+    }
+}
+
+test "a save without a note keeps the handoff note" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", .{})?
+        let _ = save(r.a, w.id, "read the parser first", .{})?
+        let _ = save(r.a, w.id, "", .{})?
+        assert find(r.a, w.id)?.note == "read the parser first"
+        assert resume(r.b, "proj", w.id)?.note == "read the parser first"
+        done(r)?
+    }
+}
+
+test "automatic saves upload changes only, leave the branch and yield to git" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "auto")?
+        let co = checkout_path(r.a, w)
+        let keeper = "${r.dir}/keeper/proj.git"
+        let _ = sh(co, "echo c > c\ngit add c\ngit commit -qm c\necho dirty > d")?
+        let index = private_state(co)?
+        assert autosave(r.a, w.id)? == "saved"
+        assert private_state(co)? == index
+        assert autosave(r.a, w.id)? == "unchanged"
+        assert sh(keeper, "git show agent/alpha/${w.id}/_saved:d")? == "dirty"
+        assert sh(keeper, "git rev-parse -q --verify ${w.branch} || echo none")? == "none"
+        let _ = sh(co, "echo more > d\ntouch \"$$(git rev-parse --absolute-git-dir)/index.lock\"")?
+        assert autosave(r.a, w.id)? == "busy"
+        assert sh(keeper, "git show agent/alpha/${w.id}/_saved:d")? == "dirty"
+        let _ = sh(co, "rm \"$$(git rev-parse --absolute-git-dir)/index.lock\"")?
+        assert autosave(r.a, w.id)? == "saved"
+        // The agent's own pushes still work afterwards, forced ones included.
+        let _ = sh(co, "git push -q\ngit commit -q --amend -m again\ngit push -q --force-with-lease")?
+        done(r)?
+    }
+}
+
+test "a subagent's commits merge into its parent only when that is clean" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let parent = start(r.a, "proj", task: "parent")?
+        let pco = checkout_path(r.a, parent)
+        let clean = start(r.a, "proj", from_worker: parent.id.clone(), task: "clean")?
+        let clash = start(r.a, "proj", from_worker: parent.id.clone(), task: "clash")?
+        let cco = checkout_path(r.a, clean)
+        let kco = checkout_path(r.a, clash)
+        let _ = sh(cco, "echo child > child.txt\ngit add -A\ngit commit -qm child-work\necho loose > loose")?
+        let _ = sh(kco, "echo theirs > src/main.c\ngit commit -qam clash-work")?
+        let _ = sh(pco, "echo ours > src/main.c\ngit commit -qam parent-work\necho wip > wip.txt")?
+        let dirty = finish_into_parent(r.a, clean.id, .{})?
+        assert !dirty.merged
+        assert dirty.reason.contains("uncommitted")
+        let _ = sh(cco, "rm loose")?
+        let before = observe(pco)?
+        let lost = finish_into_parent(r.a, clash.id, .{})?
+        assert !lost.merged
+        assert lost.conflicts == ["src/main.c"]
+        assert observe(pco)? == before
+        assert std.sys.Fs.exists(kco)?
+        assert render_merge_text(lost).contains("conflict: src/main.c")
+        let ok = finish_into_parent(r.a, clean.id, .{})?
+        assert ok.merged
+        assert ok.closed
+        assert !std.sys.Fs.exists(cco)?
+        assert sh(pco, "cat child.txt wip.txt src/main.c\ngit log -1 --format=%s")?.starts_with("child\nwip\nours\nMerge worker ${clean.id}: clean")
+        done(r)?
+    }
+}
+
+test "a parent with something else checked out still receives the merge" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let parent = start(r.a, "proj", task: "parent")?
+        let pco = checkout_path(r.a, parent)
+        let child = start(r.a, "proj", from_worker: parent.id.clone())?
+        let _ = sh(checkout_path(r.a, child), "echo child > child.txt\ngit add -A\ngit commit -qm child-work")?
+        let _ = sh(pco, "git checkout -q --detach")?
+        let before = observe(pco)?
+        assert finish_into_parent(r.a, child.id, .{})?.merged
+        assert observe(pco)? == before
+        assert sh(pco, "git log -1 --format=%s ${parent.branch}")? == "child-work"
+        done(r)?
+    }
+}
+
+test "an existing branch is opened with its own commits and never force-pushed" {
+    provide { std.sys.Host } {
+        let r = rig(5)?
+        let _ = sh("${r.dir}/seed", "git checkout -q -b feature\necho 1 > f1\ngit add -A\ngit commit -qm f1\necho 2 > f2\ngit add -A\ngit commit -qm f2\ngit push -q ../keeper/proj.git feature")?
+        let w = start(r.a, "proj", open: "feature")?
+        assert w.branch == "feature"
+        assert w.base == "main"
+        let co = checkout_path(r.a, w)
+        assert sh(co, "git symbolic-ref --short HEAD\ngit rev-list --count HEAD")? == "feature\n3"
+        let _ = sh(co, "echo 3 > f3\ngit add -A\ngit commit -qm f3")?
+        assert save(r.a, w.id, "", .{})?.branch_pushed
+        let keeper = "${r.dir}/keeper/proj.git"
+        assert sh(keeper, "git log -1 --format=%s feature")? == "f3"
+        let _ = sh(co, "git commit -q --amend -m rewritten")?
+        let closed = close(r.a, w.id, .{})?
+        assert !closed.removed
+        assert closed.reason.contains("moved by someone else")
+        assert sh(keeper, "git log -1 --format=%s feature")? == "f3"
+        // Elsewhere the same branch is taken over with the rewritten commit.
+        let back = resume(r.b, "proj", w.id)?
+        assert back.worker.branch == "feature"
+        assert sh(checkout_path(r.b, back.worker), "git log -1 --format=%s\ngit symbolic-ref --short HEAD")? == "rewritten\nfeature"
+        let _ = sh(co, "git reset -q --hard origin/feature")?
+        assert close(r.a, w.id, .{})?.removed
+        let again = start(r.a, "proj", open: "feature")?
+        assert sh(checkout_path(r.a, again), "git log -1 --format=%s")? == "f3"
+        for bad in ["nope", "agent/alpha/x/_saved", "-x"] {
+            let got: Option<Record> = try start(r.a, "proj", open: bad.clone())
+            assert got.is_none()
+        }
+        done(r)?
+    }
+}
+
+test "the keeper is localhost on a keeper, else a peer that answers" {
+    provide { std.sys.Host } {
+        let own = gitd.config.parse("role = keeper\nlocal_port = 1234\nnode = Box\n")?
+        assert keeper_url(own, "proj")? == "http://localhost:1234"
+        assert machine_of(own)? == "box"
+        let r = rig(1)?
+        let peers = gitd.config.parse("peer = gone=file://${r.dir}/nowhere/\npeer = here=file://${r.dir}/keeper/\n")?
+        assert keeper_url(peers, "proj")? == "file://${r.dir}/keeper"
+        let lost = gitd.config.parse("peer = gone=file://${r.dir}/nowhere/\n")?
+        assert keeper_url(lost, "proj")? == "file://${r.dir}/nowhere"
+        let none: Option<str> = try keeper_url(gitd.config.defaults(), "proj")
+        assert none.is_none()
+        done(r)?
+    }
+}

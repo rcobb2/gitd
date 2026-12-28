@@ -7,6 +7,8 @@ usage: gitd <command> [--root DIR]
   repos            list repositories
   serve            run the server on this machine
   worker ...       start, resume and close workers and their checkouts
+  result ...       record and read check results for a commit
+  watch <repo>     print ref changes as they happen
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
   publish ...      send finished branches to GitHub or another remote
@@ -66,6 +68,9 @@ pub fn main() -> u8 {
                     } { gitd.httpd.serve_signals(listener, .{}, watched)? }
                 }
                 "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "worker" => return gitd.cli_worker.command(a.root, a.words.slice(1, a.words.len())),
+                "result" => return gitd.cli_result.command(a.root, a.words.slice(1, a.words.len())),
+                "watch" => return gitd.cli_watch.command(a.root, a.words.slice(1, a.words.len())),
                 _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
             }
             0

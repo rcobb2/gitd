@@ -1,0 +1,472 @@
+// `gitd worker ...`: parses the words, builds a `Ctx` from the config and prints results.
+namespace gitd.cli_worker
+
+const USAGE: str = """
+usage: gitd worker <command> [--json] [--root DIR]
+
+  start <repo> [--task T] [--base B] [--name N] [--from WORKER] [--history N] [-- cmd args...]
+  open <repo> <branch> [-- cmd args...]      work on an existing branch
+  resume <repo> <worker|branch> [-- cmd ...] take over saved work, here or from another machine
+      with a command: [--secret NAME]... [--no-mask] [--autosave SECS (default 120, 0 = off)]
+  save [worker] [--note T] [--allow-secrets]
+  note [worker] [--set T]                    read or leave a handoff note
+  close [worker] [--allow-secrets] [--discard-ignored] [--discard-local]
+  finish [worker] [--into-parent]            close, merging into the parent worker first
+  history [worker]                           download the rest of the history
+  path [worker]
+  ps
+  reap                                       save and close workers whose process died
+
+[worker] defaults to the checkout you are in, else $$GITD_WORKER.
+"""
+
+const DEFAULT_AUTOSAVE: u64 = 120
+
+// Runs under `secret run`, which starts commands in our own directory with no hook: records the
+// process that becomes the command, then moves into the checkout.
+const LAUNCH: str = r#""$1" worker attach "$2" --pid "$$" --root "$3" >/dev/null || exit 126
+cd "$4" || exit 126
+export GITD_WORKER="$2" GITD_ROOT="$3" GITD_REPO="$5" GITD_BRANCH="$6"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
+shift 6
+exec "$@"
+"#
+
+pub struct Words {
+    args: Vec<str> = [],
+    values: Map<str, str> = Map.new(),
+    switches: Set<str> = Set.new(),
+    secrets: Vec<str> = [],
+    /// What followed `--`.
+    run: Vec<str> = [],
+}
+
+pub struct Spec { values: Vec<str> = [], switches: Vec<str> = [] }
+
+pub fn Words.value(w: Words, flag: str) -> str { w.values.lookup(flag) ?? "" }
+pub fn Words.has(w: Words, flag: str) -> bool { w.switches.contains(flag) }
+
+/// `.None` for a flag the command does not take, or one missing its value. `--json` is always
+/// accepted, and `--secret` collects when listed among the values.
+pub fn parse(words: Vec<str>, spec: Spec) -> Option<Words> {
+    let out = Words {}
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--" {
+            for j in i + 1..words.len() { out.run.push(words[j].clone()) }
+            if out.run.is_empty() { return .None }
+            break
+        }
+        if w == "--json" || spec.switches.contains(w) {
+            let _ = out.switches.insert(w.clone())
+        } else if spec.values.contains(w) {
+            if i + 1 >= words.len() { return .None }
+            i += 1
+            if w == "--secret" {
+                out.secrets.push(words[i].clone())
+            } else {
+                out.values.insert(w.clone(), words[i].clone())
+            }
+        } else if w.starts_with("-") {
+            return .None
+        } else {
+            out.args.push(w.clone())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// JSON goes to stdout alone; with it, the human text goes to stderr.
+pub fn show(json: bool, text: str, value: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("$value\n")?
+        std.sys.Stdio.eprintln(text.trim())
+    } else {
+        std.sys.Stdio.write_out(text)?
+    }
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.starts_with("/") { return path.clone() }
+    let here = std.sys.Fs.resolve(".")?
+    "$here/$path"
+}
+
+/// A context with no keeper, for what only reads this machine.
+pub fn local(root: str) -> gitd.worker.Ctx needs { std.sys.Fs } fails { std.sys.IoError } {
+    gitd.worker.Ctx { root: absolute(root)?, machine: "", keeper: "" }
+}
+
+pub fn with_keeper(root: str, repo: str) -> gitd.worker.Ctx
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let ctx = local(root)?
+    let config = gitd.config.load(ctx.root)?
+    ctx.keeper = gitd.worker.keeper_url(config, repo)?
+    ctx
+}
+
+// Only creating a worker needs this machine's name; existing ones keep theirs in the record.
+fn with_name(root: str, repo: str) -> gitd.worker.Ctx
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let ctx = with_keeper(root, repo)?
+    ctx.machine = gitd.worker.machine_of(gitd.config.load(ctx.root)?)?
+    ctx
+}
+
+/// The worker whose checkout holds the current directory, else `$GITD_WORKER`. The directory
+/// wins: an agent inside a subagent's checkout means that one, not itself.
+pub fn current(ctx: gitd.worker.Ctx) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
+{
+    let here = std.sys.Fs.resolve(".")?
+    for rec in gitd.worker.ps(ctx)? {
+        let checkout = gitd.worker.checkout_path(ctx, rec)
+        if !std.sys.Fs.exists(checkout)? { continue }
+        let at = std.sys.Fs.resolve(checkout)?
+        if here == at || here.starts_with("$at/") { return .Some(rec.id.clone()) }
+    }
+    std.sys.Env.var("GITD_WORKER")
+}
+
+fn named(ctx: gitd.worker.Ctx, w: Words) -> gitd.worker.Record
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
+{
+    let id = if w.args.len() > 0 {
+        w.args[0].clone()
+    } else {
+        let .Some(found) = current(ctx)? else {
+            fail gitd.Error.NotFound { msg: "which worker? give its id or run this inside its checkout" }
+        }
+        found
+    }
+    gitd.worker.find(ctx, id)?
+}
+
+/// The record of the named worker, and a context that can reach its keeper.
+fn reached(root: str, w: Words) -> (gitd.worker.Ctx, gitd.worker.Record)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let here = local(root)?
+    let rec = named(here, w)?
+    (with_keeper(root, rec.repo)?, rec)
+}
+
+@derive(std.Json)
+struct Placed { worker: gitd.worker.Record, dir: str }
+
+@derive(std.Json)
+struct Resumed { resumed: gitd.worker.ResumeResult, dir: str }
+
+struct Launch { seconds: u64, mask: bool }
+
+fn launch_options(w: Words) -> Option<Launch> {
+    let text = w.value("--autosave")
+    let seconds = if text.is_empty() {
+        DEFAULT_AUTOSAVE
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        let .Some(n) = parsed else { return .None }
+        n
+    }
+    .Some(Launch { seconds, mask: !w.has("--no-mask") })
+}
+
+fn autosave_helper(ctx: gitd.worker.Ctx, id: str, seconds: u64) -> Vec<str>
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    if seconds == 0 { return [] }
+    [
+        std.sys.Process.self_path()?, "worker", "autosave", id.clone(), "--every", "$seconds",
+        "--runner", "${std.sys.Process.pid()}", "--root", ctx.root.clone(),
+    ]
+}
+
+fn run_with_secrets(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, argv: Vec<str>, how: Launch) -> gitd.worker.RunResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let wrapped: Vec<str> = [
+        "sh", "-c", LAUNCH, "gitd-launch", std.sys.Process.self_path()?, rec.id.clone(),
+        ctx.root.clone(), gitd.worker.checkout_path(ctx, rec), rec.repo.clone(), rec.branch.clone(),
+    ]
+    for a in argv { wrapped.push(a.clone()) }
+    let secrets = gitd.secret.Ctx.load(ctx.root, std.sys.Clock.wall().ns / 1_000_000_000)?
+    let helper = autosave_helper(ctx, rec.id, how.seconds)?
+    let outer = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    let ran: Option<u64> = .None
+    let why = ""
+    let held: Result<(), std.sys.IoError> = try {
+        let running = gitd.worker.start_autosave(helper)?
+        try {
+            provide { gitd.secret.Console.Live } {
+                let ended = gitd.secret.run(secrets, rec.repo, w.secrets, wrapped, how.mask)?
+                ran = .Some(gitd.gitcmd.exit_code(ended))
+            }
+        } catch {
+            std.sys.IoError { kind, path } => why = "${std.sys.io(kind, path)}",
+            e => why = e.message(),
+        }
+        gitd.worker.stop_autosave(ctx, rec, move running)?
+        gitd.worker.drain_signals(outer)?
+    }
+    std.sys.Signals.close(move outer)?
+    held?
+    let result = gitd.worker.finish_run(ctx, rec, ran ?? 127)
+    if !why.is_empty() { result.close.notes.push("the command could not be run: $why") }
+    result
+}
+
+/// Runs the command after `--` as `rec`'s process and returns the exit status to leave with.
+fn launch(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, how: Launch) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let json = w.has("--json")
+    // With --json our stdout carries only the result, so the command's goes to stderr.
+    let argv: Vec<str> = if json { ["sh", "-c", r#"exec "$@" 1>&2"#, "gitd"] } else { [] }
+    for a in w.run { argv.push(a.clone()) }
+    let result = if w.secrets.is_empty() {
+        let helper = autosave_helper(ctx, rec.id, how.seconds)?
+        gitd.worker.run(ctx, rec.id, argv, [], helper: helper)?
+    } else {
+        run_with_secrets(ctx, rec, w, argv, how)?
+    }
+    if json { std.sys.Stdio.write_out("${gitd.worker.render_run_json(result)}\n")? }
+    std.sys.Stdio.eprintln(gitd.worker.render_close_text(result.close).trim())
+    let kept = if result.close.removed { 0u8 } else { 1u8 }
+    if result.status == 0 { kept } else { std.num.min<u64>(result.status, 255).to_u8() }
+}
+
+fn create(root: str, words: Vec<str>, opening: bool) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let values: Vec<str> = if opening {
+        ["--task", "--history", "--secret", "--autosave"]
+    } else {
+        ["--task", "--history", "--secret", "--autosave", "--base", "--name", "--from"]
+    }
+    let .Some(w) = parse(words, Spec { values, switches: ["--no-mask"] }) else { return usage() }
+    let .Some(how) = launch_options(w) else { return usage() }
+    if w.args.len() != (if opening { 2 } else { 1 }) || (w.run.is_empty() && !w.secrets.is_empty()) { return usage() }
+    let history: Option<u64> = if w.value("--history").is_empty() {
+        .Some(1u64)
+    } else {
+        try std.num.parse_u64(w.value("--history"))
+    }
+    let .Some(history) = history else { return usage() }
+    let ctx = with_name(root, w.args[0])?
+    let from = w.value("--from")
+    let rec = gitd.worker.start(ctx, w.args[0], gitd.worker.StartOpts {
+        task: w.value("--task"), base: w.value("--base"), name: w.value("--name"), from_worker: from,
+        open: if opening { w.args[1].clone() } else { "" }, history,
+    })?
+    if !w.run.is_empty() { return launch(ctx, rec, w, how)? }
+    let dir = gitd.worker.checkout_path(ctx, rec)
+    if w.has("--json") {
+        show(true, gitd.worker.render_start_text(ctx, rec), std.json.encode(Placed { worker: rec, dir }))?
+    } else {
+        std.sys.Stdio.eprintln(gitd.worker.render_start_text(ctx, rec).trim())
+        std.sys.Stdio.write_out("$dir\n")?
+    }
+    0
+}
+
+fn resume(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec { values: ["--secret", "--autosave"], switches: ["--no-mask"] }) else { return usage() }
+    let .Some(how) = launch_options(w) else { return usage() }
+    if w.args.len() != 2 || (w.run.is_empty() && !w.secrets.is_empty()) { return usage() }
+    let ctx = with_name(root, w.args[0])?
+    let back = gitd.worker.resume(ctx, w.args[0], w.args[1])?
+    let text = gitd.worker.render_resume_text(ctx, back)
+    if !w.run.is_empty() {
+        std.sys.Stdio.eprintln(text.trim())
+        return launch(ctx, back.worker, w, how)?
+    }
+    let dir = gitd.worker.checkout_path(ctx, back.worker)
+    if w.has("--json") {
+        show(true, text, std.json.encode(Resumed { resumed: back, dir }))?
+    } else {
+        std.sys.Stdio.eprintln(text.trim())
+        std.sys.Stdio.write_out("$dir\n")?
+    }
+    0
+}
+
+fn close_flags() -> Vec<str> { ["--allow-secrets", "--discard-ignored", "--discard-local"] }
+
+fn close_options(w: Words) -> gitd.worker.CloseOpts {
+    gitd.worker.CloseOpts {
+        allow_secrets: w.has("--allow-secrets"), discard_ignored: w.has("--discard-ignored"),
+        discard_local: w.has("--discard-local"),
+    }
+}
+
+fn close(root: str, words: Vec<str>, finishing: bool) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let switches = close_flags()
+    if finishing { switches.push("--into-parent") }
+    let .Some(w) = parse(words, Spec { switches }) else { return usage() }
+    if w.args.len() > 1 || !w.run.is_empty() { return usage() }
+    let (ctx, rec) = reached(root, w)?
+    if w.has("--into-parent") {
+        let merged = gitd.worker.finish_into_parent(ctx, rec.id, close_options(w))?
+        show(w.has("--json"), gitd.worker.render_merge_text(merged), gitd.worker.render_merge_json(merged))?
+        return if merged.merged && merged.closed { 0 } else { 1 }
+    }
+    let result = gitd.worker.close(ctx, rec.id, close_options(w))?
+    show(w.has("--json"), gitd.worker.render_close_text(result), gitd.worker.render_close_json(result))?
+    if result.removed { 0 } else { 1 }
+}
+
+fn save(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec { values: ["--note"], switches: ["--allow-secrets"] }) else { return usage() }
+    if w.args.len() > 1 || !w.run.is_empty() { return usage() }
+    let (ctx, rec) = reached(root, w)?
+    let saved = gitd.worker.save(ctx, rec.id, w.value("--note"), allow_secrets: w.has("--allow-secrets"))?
+    show(w.has("--json"), gitd.worker.render_save_text(saved), gitd.worker.render_save_json(saved))?
+    if saved.branch_error.is_empty() { 0 } else { 1 }
+}
+
+@derive(std.Json)
+struct Note { worker: str, note: str }
+
+fn note(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec { values: ["--set"] }) else { return usage() }
+    if w.args.len() > 1 || !w.run.is_empty() { return usage() }
+    let text = w.value("--set")
+    if !text.is_empty() {
+        let (ctx, rec) = reached(root, w)?
+        let saved = gitd.worker.save(ctx, rec.id, text, .{})?
+        show(w.has("--json"), gitd.worker.render_save_text(saved), gitd.worker.render_save_json(saved))?
+        return 0
+    }
+    let ctx = local(root)?
+    let rec = named(ctx, w)?
+    let text = if rec.note.is_empty() { "" } else { "${gitd.worker.printable(rec.note)}\n" }
+    show(w.has("--json"), text, std.json.encode(Note { worker: rec.id.clone(), note: rec.note.clone() }))?
+    0
+}
+
+@derive(std.Json)
+struct Path { worker: str, dir: str }
+
+fn one(root: str, verb: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec {}) else { return usage() }
+    if w.args.len() > 1 || !w.run.is_empty() { return usage() }
+    if verb == "path" {
+        let ctx = local(root)?
+        let rec = named(ctx, w)?
+        let dir = gitd.worker.checkout_path(ctx, rec)
+        show(w.has("--json"), "$dir\n", std.json.encode(Path { worker: rec.id.clone(), dir: dir.clone() }))?
+        return 0
+    }
+    let (ctx, rec) = reached(root, w)?
+    let got = gitd.worker.deepen(ctx, rec.id)?
+    show(w.has("--json"), gitd.worker.render_deepen_text(got), gitd.worker.render_deepen_json(got))?
+    0
+}
+
+fn all(root: str, verb: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec {}) else { return usage() }
+    if !w.args.is_empty() || !w.run.is_empty() { return usage() }
+    let ctx = local(root)?
+    let found = gitd.worker.ps(ctx)?
+    if verb == "ps" {
+        show(w.has("--json"), gitd.worker.render_ps_text(found), gitd.worker.render_ps_json(found))?
+        return 0
+    }
+    for rec in found {
+        if rec.state == "orphan" {
+            ctx = with_keeper(root, rec.repo)?
+            break
+        }
+    }
+    let results = gitd.worker.reap(ctx)?
+    show(w.has("--json"), gitd.worker.render_reap_text(results), gitd.worker.render_reap_json(results))?
+    let stuck = for r in results { if !r.removed { break true } } else { false }
+    if stuck { 1 } else { 0 }
+}
+
+fn number(w: Words, flag: str) -> u64 { std.num.parse_u64(w.value(flag)) ?? 0 }
+
+// The two commands gitd runs itself while a worker's command is running.
+fn helper(root: str, verb: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec { values: ["--every", "--runner", "--pid"] }) else { return 2 }
+    if w.args.len() != 1 { return 2 }
+    if verb == "attach" {
+        gitd.worker.attach(local(root)?, w.args[0], number(w, "--pid"))?
+    } else {
+        let here = local(root)?
+        let rec = gitd.worker.find(here, w.args[0])?
+        gitd.worker.autosave_loop(with_keeper(root, rec.repo)?, rec.id, number(w, "--every"), number(w, "--runner"))?
+    }
+    0
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE.trim())
+    2
+}
+
+fn dispatch(root: str, verb: str, rest: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    match verb {
+        "start" => create(root, rest, false)?,
+        "open" => create(root, rest, true)?,
+        "resume" => resume(root, rest)?,
+        "save" => save(root, rest)?,
+        "note" => note(root, rest)?,
+        "close" => close(root, rest, false)?,
+        "finish" => close(root, rest, true)?,
+        "path" | "history" => one(root, verb, rest)?,
+        "ps" | "reap" => all(root, verb, rest)?,
+        "attach" | "autosave" => helper(root, verb, rest)?,
+        "help" => {
+            std.sys.Stdio.eprintln(USAGE.trim())
+            0
+        },
+        _ => usage(),
+    }
+}
+
+pub fn command(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+{
+    if words.is_empty() { return usage() }
+    try { dispatch(root, words[0], words.slice(1, words.len()))? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("gitd: ${std.sys.io(kind, path)}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("gitd: ${gitd.worker.printable(e.message())}")
+            1
+        },
+    }
+}

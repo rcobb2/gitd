@@ -6,7 +6,7 @@ namespace gitd.worker
 
 struct Source { id: str, branch: str, tip: str, saved_ref: str, saved: str }
 
-struct Trailers { head: str, head_ref: str, index: str, base: str, task: str, note: str }
+struct Trailers { head: str, head_ref: str, index: str, base: str, task: str, note: str, branch: str = "" }
 
 /// The worker id in `from`, a worker id or an agent branch.
 fn source_id(from: str) -> str {
@@ -65,6 +65,7 @@ pub fn parse_snapshot(object: str) -> Option<Trailers> {
         index: trailer(lines, "Gitd-Index"),
         base: trailer(lines, "Gitd-Base"),
         task: trailer(lines, "Gitd-Task"),
+        branch: trailer(lines, "Gitd-Branch"),
         note: std.text.join(note, "\n\n"),
     }
     let head_ok = head == "unborn" || valid_oid(head)
@@ -151,26 +152,49 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
         read_snapshot(ctx, repo, id, src)?
     }
     let base_tip = remote_oid(remote, "refs/heads/${t.base}")
+    // A worker on an opened branch is taken over on that same branch.
+    let opened = if !t.branch.is_empty() && !t.branch.starts_with("agent/") && valid_branch(store, t.branch)? {
+        t.branch.clone()
+    } else {
+        ""
+    }
+    if !opened.is_empty() {
+        src.branch = opened.clone()
+        src.tip = remote_oid(remote, "refs/heads/$opened")
+    }
     let specs: Vec<str> = Vec.new()
     if !src.saved.is_empty() { specs.push("+${src.saved_ref}:refs/gitd/resume/$id") }
     if !src.tip.is_empty() { specs.push("+refs/heads/${src.branch}:refs/remotes/origin/${src.branch}") }
     fetch_since(ctx, repo, if base_tip.is_empty() { "" } else { t.base }, specs)?
+    // The history fetch may leave the snapshot commit itself shallow, hiding its parents.
+    let needed: Vec<str> = Vec.new()
+    for oid in [t.head.clone(), t.index.clone()] {
+        if !oid.is_empty() && !has_commit(store, oid)? { needed.push(oid.clone()) }
+    }
+    if !needed.is_empty() { fetch(ctx, repo, ["--depth=1"], needed)? }
     if !base_tip.is_empty() { let _ = fetch_tip(ctx, repo, t.base, base_tip, 1)? }
     let saved = if src.saved.is_empty() { src.tip.clone() } else { src.saved.clone() }
     let p = plan(store, Source { id: src.id.clone(), branch: src.branch.clone(), tip: src.tip.clone(), saved_ref: src.saved_ref.clone(), saved }, t)?
     let now = now_secs()
     let rec = Record {
-        id: id.clone(), repo: repo.clone(), branch: "agent/${machine_name(ctx)}/$id/$topic",
+        id: id.clone(), repo: repo.clone(),
+        branch: if opened.is_empty() { "agent/${machine_name(ctx)}/$id/$topic" } else { opened.clone() },
         base: t.base.clone(), base_oid: base_tip.clone(), task: t.task.clone(), parent: src.id.clone(),
         pid: 0, pid_start: 0, host: machine_name(ctx), created: now, last_active: now,
-        last_saved: "", pushed: "", note: t.note.clone(), state: "saved",
+        last_saved: "", pushed: "", note: t.note.clone(), state: "saved", last_state: "",
     }
     let co = checkout_path(ctx, rec)
     let flags: Vec<str> = if p.start.is_empty() { [] } else { ["--no-checkout"] }
-    add_worktree(store, NewCheckout { path: co.clone(), branch: rec.branch.clone(), oid: p.start.clone() }, flags)?
-    errdefer discard_checkout(store, co, rec.branch)
+    let existing = !opened.is_empty() && !rev(store, "refs/heads/$opened")?.is_empty()
+    if existing { catch_up(store, opened, p.start)? }
+    if existing && rev(store, "refs/heads/$opened")? != p.start {
+        fail refused("the local branch $opened differs from the saved one; push or rename it first")
+    }
+    add_worktree(store, NewCheckout { path: co.clone(), branch: rec.branch.clone(), oid: p.start.clone(), existing }, flags)?
+    errdefer discard_checkout(store, co, rec.branch, existing)
     restore(co, p)?
     configure_branch(ctx, rec, !base_tip.is_empty())?
+    if !opened.is_empty() { add_refspec(store, "+refs/heads/$opened:refs/remotes/origin/$opened")? }
     write_record(ctx, rec)?
     let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/gitd/resume/$id"])?
     let Plan { notes, .. } = move p
