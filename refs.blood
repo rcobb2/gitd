@@ -486,7 +486,8 @@ priv fn walk_loose(dir: str, prefix: str, depth: u64, mut found: Vec<Seen>)
 /// Loose refs over packed ones, sorted by name. Loose is read first: `git pack-refs` writes
 /// `packed-refs` before it removes a loose file, so this order cannot miss a ref being packed.
 /// Sorting instead of hashing: ref names are chosen by clients.
-priv fn merged(repo: git.Repo) -> Vec<git.refs.Ref> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+// Read physical ref values even when the object store is incomplete.
+pub fn merged(repo: git.Repo) -> Vec<git.refs.Ref> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let seen: Vec<Seen> = []
     walk_loose("${repo.common_dir}/refs", "refs", 0, mut seen)?
     for r in packed_entries(read_packed(repo)?.view_of()) {

@@ -1,6 +1,6 @@
 """Keeper fault regressions: python3 -I tests/sync_faults.py BIN [section ...].
 
-Uses the cluster harness of tests/sync.py, one fresh pair of keepers per section.
+Uses the cluster harness of tests/sync.py, one fresh cluster per section.
 """
 import os
 import pathlib
@@ -17,11 +17,11 @@ exec(head)
 exec(middle)
 
 
-def pair(name):
-    """Two fresh keepers holding `project` at one base commit."""
+def pair(name, count=2):
+    """Fresh keepers holding `project` at one base commit."""
     global nodes, links
-    nodes = [Keeper(f"{name}-a"), Keeper(f"{name}-b")]
-    a, b = nodes
+    nodes = [Keeper(f"{name}-{letter}") for letter in "abc"[:count]]
+    a = nodes[0]
     links = {(x.name, y.name): Proxy(y.tail) for x in nodes for y in nodes if x != y}
     for x in nodes:
         x.configure({y.name: links[x.name, y.name] for y in nodes if x != y})
@@ -31,7 +31,7 @@ def pair(name):
     base = commit()
     a.push(base)
     converged(base)
-    return a, b, base
+    return (*nodes, base)
 
 
 def contains(node, oid, repo="project"):
@@ -269,9 +269,172 @@ def conflict_on_a_very_long_name():
     assert a.ref(name) == x and b.ref(name) == y
 
 
+def unrelated_delete(mode):
+    a, b, c, base = pair(f"removed-{mode}", 3)
+    old = "refs/heads/old-topic"
+    tip = commit(base)
+    a.push(tip, old)
+    converged(tip, old)
+    for node in nodes:
+        captured(node, old, tip)
+    if mode == "both":
+        # Both disconnected keepers remove the same observed version.
+        turn(False)
+        a.push("", old)
+        b.push("", old)
+        captured(a, old, "-")
+        captured(b, old, "-")
+        writer, ref = a, "refs/heads/main"
+    else:
+        for key, link in links.items():
+            if b.name in key:
+                link.enabled = False
+        a.push("", old)
+        captured(a, old, "-")
+        c.now()
+        captured(c, old, "-")
+        writer, ref = b, "refs/heads/" + ("main" if mode == "ff" else "feature")
+    new = commit(base)
+    git("push", "-q", writer.url(), f"{new}:{ref}", cwd=src)
+    captured(writer, ref, new)
+    turn(True)
+    converged(new, ref)
+    converged("", old)
+    for node in nodes:
+        captured(node, ref, new)
+        captured(node, old, "-")
+
+
+def unrelated_delete_ff():
+    unrelated_delete("ff")
+
+
+def unrelated_delete_new():
+    unrelated_delete("new")
+
+
+def unrelated_delete_both():
+    unrelated_delete("both")
+
+
+def rolled_back_root_writes_offline():
+    a, b, base = pair("rollback")
+    ref = "refs/heads/w"
+    seed = commit(base)
+    b.push(seed, ref)
+    converged(seed, ref)
+    b.stop()
+    backup = tmp / "rollback-snapshot"
+    shutil.copytree(b.root, backup)
+    b.start()
+    writer = (b.root / "node").read_text()
+    original = commit(seed)
+    b.push(original, ref)
+    captured(b, ref, original)
+    converged(original, ref)
+    b.stop()
+    turn(False)
+    inode = b.root.stat().st_ino
+    for child in b.root.iterdir():
+        shutil.rmtree(child) if child.is_dir() else child.unlink()
+    shutil.copytree(backup, b.root, dirs_exist_ok=True)
+    assert b.root.stat().st_ino == inode
+    b.start()
+    assert (b.root / "node").read_text() != writer
+    restored = commit(seed)
+    b.push(restored, ref)
+    captured(b, ref, restored)
+    turn(True)
+    for node in nodes:
+        wait(lambda: contains(node, original) and contains(node, restored))
+    probe = commit(base)
+    a.push(probe, "refs/heads/probe")
+    converged(probe, "refs/heads/probe")
+
+
+def projects_only_usable_versions():
+    a, b, base = pair("unusable")
+    turn(False)
+    links[a.name, b.name].enabled = True
+    genuine = sync_state(b)
+    header, versions = genuine.split("\n\n", 1)
+    index = len(header.splitlines()) - 1
+    future = commit(base)
+    actor = "zz-fixture@" + "1" * 32
+    lines = sorted(versions.splitlines() + [
+        f"refs/gitd/evil\t{index}\t1\t{base}",
+        f"refs/heads/../../escape\t{index}\t2\t{base}",
+        f"refs/heads/future\t{index}\t3\t{future}",
+    ])
+    offered = (f"{header}\n{actor}\t3\n\n" + "\n".join(lines) + "\n").encode()
+    state = git("hash-object", "-w", "--stdin", cwd=b.bare(), inp=offered)
+    git("update-ref", "refs/gitd/state", state, cwd=b.bare())
+    a.now()
+    captured(a, "refs/heads/future", future)
+    for name in ("refs/gitd/evil", "refs/heads/../../escape", "refs/heads/future"):
+        assert name + "\t" in sync_state(a)
+        assert not a.ref(name)
+    held = json.loads(a.cli("sync", "status", "--json"))["held"]
+    assert {item["ref"] for item in held} >= {"refs/gitd/evil", "refs/heads/../../escape", "refs/heads/future"}
+    b.push(future, "refs/heads/public")
+    turn(True)
+    converged(future, "refs/heads/future")
+    symbolic = "refs/heads/symbolic"
+    git("symbolic-ref", symbolic, "refs/heads/main", cwd=a.bare())
+    b.push(future, symbolic)
+    captured(b, symbolic, future)
+    a.now()
+    captured(a, symbolic, future)
+    wait(lambda: {"repo": "project", "ref": symbolic} in json.loads(a.cli("sync", "status", "--json"))["held"])
+    assert git("symbolic-ref", symbolic, cwd=a.bare()) == "refs/heads/main"
+    git("symbolic-ref", "--delete", symbolic, cwd=a.bare())
+    a.now()
+    converged(future, symbolic)
+
+
+def upgrades_local_v1():
+    a, b, base = pair("upgrade")
+    turn(False)
+    a.stop()
+    old = git("hash-object", "-w", "--stdin", cwd=a.bare(), inp=b"gitd-syncstate 1\n")
+    git("update-ref", "refs/gitd/state", old, cwd=a.bare())
+    extra = commit(base)
+    git("push", "-q", a.bare(), f"{extra}:refs/heads/stock", cwd=src)
+    a.start()
+    captured(a, "refs/heads/main", base)
+    captured(a, "refs/heads/stock", extra)
+    turn(True)
+    converged(extra, "refs/heads/stock")
+
+
+def one_repo_backs_off():
+    a, b, base = pair("repo-backoff")
+    link = links[a.name, b.name]
+    link.refused_repo = "broken"
+    b.cli("init", "broken")
+    b.push(base, repo="broken")
+    for attempt in (1, 2, 3):
+        a.now()
+        wait(lambda: a.status(b.name)["failures"] >= attempt, 20)
+    old_attempts = link.refused_count
+    healthy = commit(base)
+    b.push(healthy, "refs/heads/healthy")
+    wait(lambda: a.ref("refs/heads/healthy") == healthy, 8)
+    assert link.refused_count == old_attempts
+
+
+def secret_mutation_wakes_sync():
+    a, b, _ = pair("secret-wake")
+    a.cli("secret", "init")
+    assert (a.root / "sync-secret-dirty").exists()
+    wait(lambda: (b.root / "secret/data/machines" / a.name).exists(), 12)
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
              broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
-             one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name]
+             one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name,
+             unrelated_delete_ff, unrelated_delete_new, unrelated_delete_both, rolled_back_root_writes_offline,
+             projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync]
 
 ran = 0
 for test in SECTIONS:

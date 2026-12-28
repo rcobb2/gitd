@@ -152,7 +152,9 @@ priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool, allowed: str)
 priv fn advertised_ref(name: str, internal: bool, allowed: str) -> bool {
     if allowed == gitd.sync.SECRET_REF { return internal && name == allowed }
     let low = std.text.ascii_lower_str(name)
-    if low == "refs/gitd" || low.starts_with("refs/gitd/") { return internal && name == allowed }
+    if low == "refs/gitd" || low.starts_with("refs/gitd/") {
+        return internal && (name == allowed || (allowed == gitd.sync.STATE_REF && name.starts_with(gitd.sync.TIP_PREFIX)))
+    }
     true
 }
 

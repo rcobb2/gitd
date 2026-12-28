@@ -35,9 +35,9 @@ def http_(path, headers, method="GET", body=None, host=(OWN,), at=None):
     c.endheaders(body); r = c.getresponse(); return r.status, r.read()
 def info(repo, service="upload"): return f"/{repo}/info/refs?service=git-{service}-pack"
 def refs(repo="a"):
-    """Every ref except the server's own sync state, which background rounds rewrite at any time."""
+    """Every ref except the state and tip anchors maintained by background rounds."""
     out = git("for-each-ref", "--format=%(refname) %(objectname)", cwd=ROOT / "repos" / f"{repo}.git")
-    return "".join(l + "\n" for l in out.splitlines() if not l.startswith("refs/gitd/state "))
+    return "".join(l + "\n" for l in out.splitlines() if not l.startswith(("refs/gitd/state ", "refs/gitd/tips/")))
 URL = f"http://127.0.0.1:{TAIL}/a"
 def refused(by, *specs, word="not allowed"):
     """A push git reports as refused and that changes nothing."""
@@ -87,14 +87,25 @@ def internal_refs():
     head = git("rev-parse", "main", cwd=ROOT / "repos/a.git").strip()
     assert "refs/gitd" in refs(), "nothing internal to hide"
     for by in (W1, None): assert "refs/gitd" not in git("ls-remote", URL if by else f"http://localhost:{LOCAL}/a", by=by)
-    seen = [l.split()[1] for l in git("ls-remote", URL, by=KEEP2).splitlines() if "refs/gitd" in l]; assert set(seen) <= {"refs/gitd/state"}, seen
+    tip = f"refs/gitd/tips/{head}"
+    deadline = time.monotonic() + 8
+    while True:
+        seen = {l.split()[1] for l in git("ls-remote", URL, by=KEEP2).splitlines() if "refs/gitd" in l}
+        assert all(name == "refs/gitd/state" or name.startswith("refs/gitd/tips/") for name in seen), seen
+        if tip in seen:
+            break
+        assert time.monotonic() < deadline, seen
+        time.sleep(0.1)
     for by in (W1, KEEP2):
-        for ref in ("refs/gitd/state", "refs/gitd/kept/1/" + head, "refs/gitd/peers/x/heads/main", "refs/GitD/x"): refused(by, f"HEAD:{ref}", word="")
+        for ref in ("refs/gitd/state", tip, "refs/gitd/kept/1/" + head, "refs/gitd/peers/x/heads/main", "refs/GitD/x"):
+            refused(by, f"+HEAD~1:{ref}", word="")
 def keeper_endpoints():
     n = [("Content-Type", "application/x-gitd-notify")]
     assert http_("/_gitd/repos", KEEP2)[0] == 200; assert http_("/_gitd/repos", W1)[0] == 404; assert http_("/_gitd/repos", [])[0] == 404
     assert http_("/_gitd/notify", W1 + n, "POST", b"a")[0] == 404; assert http_("/_gitd/notify", KEEP2 + [("Content-Type", "text/plain")], "POST", b"a")[0] == 415
     assert http_("/_gitd/notify", n, "POST", b"a", host=(f"localhost:{LOCAL}",), at=LOCAL)[0] == 404
+    assert http_("/_gitd/notify", who("100.0.0.5", {"access": "keeper", "repos": ["a"]}) + n, "POST", b".secrets")[0] == 404
+    assert http_("/_gitd/notify", KEEP2 + n, "POST", b".secrets")[0] == 200
 def secret_store():
     import re; route = re.search(r'SECRET_ROUTE: str = "([^"]+)"', (pathlib.Path(__file__).resolve().parent.parent / "sync.blood").read_text())[1]
     missing = http_(info("nope"), W1)

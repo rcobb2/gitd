@@ -50,10 +50,19 @@ printf '%s\\n' '{"Self":{"DNSName":"test.example.ts.net.","TailscaleIPs":["100.0
 fake.chmod(0o755)
 
 
+allocated_ports = set()
+
+
 def unused_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Keeper listeners are opened later. Do not hand the same port to two
+    # keepers (or a proxy) while neither has started listening yet.
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in allocated_ports:
+            allocated_ports.add(port)
+            return port
 
 
 def run(*argv, cwd=tmp, inp=None, ok=True):
@@ -88,11 +97,13 @@ class Proxy(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, upstream):
-        super().__init__(("127.0.0.1", 0), Forward)
+        super().__init__(("127.0.0.1", unused_port()), Forward)
         self.upstream = upstream
         self.enabled = True
         self.mode = "normal"
         self.hits = 0
+        self.refused_repo = ""
+        self.refused_count = 0
         self.entered = threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -111,6 +122,10 @@ class Forward(http.server.BaseHTTPRequestHandler):
             target = urlsplit(self.path)
             assert target.netloc == "newcomer.example.ts.net:9418"
             self.path = target.path + (f"?{target.query}" if target.query else "")
+        if self.server.refused_repo and self.path.startswith(f"/{self.server.refused_repo}/"):
+            self.server.refused_count += 1
+            self.send_error(503)
+            return
         if not self.server.enabled:
             self.send_error(503)
             return
@@ -278,12 +293,19 @@ def converged(oid, ref="refs/heads/main", repo="project", seconds=40):
     wait(lambda: all(node.ref(ref, repo) == oid for node in nodes), seconds)
 
 
+def sync_state(node, repo="project"):
+    if not node.ref("refs/gitd/state", repo):
+        return ""
+    return git("cat-file", "blob", "refs/gitd/state", cwd=node.bare(repo), ok=None)
+
+
 def captured(node, ref, oid, repo="project"):
     def saved():
-        if not node.ref("refs/gitd/state", repo):
+        blob = sync_state(node, repo)
+        if not blob.startswith("gitd-syncstate 2"):
             return False
-        blob = git("cat-file", "blob", "refs/gitd/state", cwd=node.bare(repo), ok=None)
-        return any(line.startswith(ref + "\t") and f"\t{oid}\t" in line for line in blob.splitlines())
+        versions = [line.rsplit("\t", 1)[-1] for line in blob.splitlines() if line.startswith(ref + "\t")]
+        return not versions if oid == "-" else oid in versions
     wait(saved, 12)
 
 
@@ -426,21 +448,22 @@ try:
     before_state = c.ref(state_ref)
     before_head = a.ref()
     actor = "gamma@" + "1" * 32
-    def hostile(blob):
+    def hostile(blob, message=None):
         source = c.bare()
         offered = git("hash-object", "-w", "--stdin", cwd=source, inp=blob)
         git("update-ref", state_ref, offered, cwd=source)
         a.now()
         wait(lambda: a.status(c.name)["failures"] > 0, 25)
+        if message:
+            assert message in a.status(c.name)["error"]
         assert a.ref() == before_head
         assert not a.ref("refs/heads/hidden") and not a.ref("refs/gitd/bad")
         git("update-ref", state_ref, before_state, cwd=source)
         a.now()
         wait(lambda: a.status(c.name)["failures"] == 0, 25)
     hostile(b"incompatible state\n")
-    hostile(f"gitd-syncstate 1\nrefs/heads/hidden\t{actor}\t{'a' * 40}\t{actor}=1\n".encode())
-    hostile(f"gitd-syncstate 1\nrefs/gitd/bad\t{actor}\t{before_head}\t{actor}=1\n".encode())
-    hostile(f"gitd-syncstate 1\nrefs/heads/../../escape\t{actor}\t{before_head}\t{actor}=1\n".encode())
+    hostile(b"gitd-syncstate 1\n", "using sync state v1")
+    hostile(f"gitd-syncstate 2\n{actor}\t1\n\nrefs/heads/hidden\t0\t2\t{before_head}\n".encode())
     assert not any(tmp.rglob("escape"))
     link.mode = "stall"
     a.now()
@@ -449,7 +472,7 @@ try:
     link.mode = "normal"
     turn(True)
     wait(lambda: a.status(c.name)["failures"] == 0, 25)
-    section("malformed state, missing objects, hostile refs and endless response")
+    section("malformed and v1 peer state, and endless response")
 
     # Finish the previous partition's independent backoff before stalling a different lane.
     wait(lambda: a.status(b.name)["failures"] == 0 and b.status(a.name)["failures"] == 0, 55)
