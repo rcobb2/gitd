@@ -615,11 +615,65 @@ pub fn Store.read_header_snapshot(mut s: Store, oid: git.Oid) -> git.object.Head
     hdr
 }
 
-pub fn Store.read_commit(mut s: Store, oid: git.Oid) -> git.object.Commit
+/// What history walks need from a commit.
+pub struct Links {
+    pub tree: git.Oid
+    pub parents: Vec<git.Oid>
+    /// Committer time in seconds; zero when the line has none that can be read, as in Git.
+    pub time: i64
+}
+
+pub fn Store.read_commit(mut s: Store, oid: git.Oid) -> Links
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let obj = s.read(oid)?
     if obj.kind != git.ObjectKind.Commit { fail git.Error.BadObject { at: 0 } }
-    git.object.parse_commit(s.format, obj.data.view_of())?
+    commit_links(obj.data.view_of())?
+}
+
+// The stdlib parser rejects what old histories hold (odd time zones, missing e-mail) and Git
+// accepts unless asked to fsck, so only the links are checked here.
+priv fn commit_links(data: [u8]) -> Links fails { git.Error } {
+    let at: u64 = 0
+    let .Some(tree) = linked(data, "tree ", mut at) else { fail git.Error.BadObject { at: 0 } }
+    let parents: Vec<git.Oid> = []
+    while linked(data, "parent ", mut at) is .Some(parent) { parents.push(parent) }
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, '\n')
+        if end == at { break }
+        if starts(data[at..end], "committer ") { return Links { tree, parents, time: stamp(data[at..end]) } }
+        at = if end < data.len { end + 1 } else { end }
+    }
+    Links { tree, parents, time: 0 }
+}
+
+priv fn starts(line: [u8], prefix: str) -> bool {
+    line.len >= prefix.len() && std.bytes.eq(line[0..prefix.len()], prefix)
+}
+
+// A `<key><40 hex>\n` line at `at`, which moves past it.
+priv fn linked(data: [u8], key: str, mut at: u64) -> Option<git.Oid> {
+    let from = at + key.len()
+    if data.len - at < key.len() + 41 || !starts(data[at..data.len], key) || data[from + 40] != '\n' {
+        return .None
+    }
+    let id = git.Oid.try_from_hex(data[from..from + 40])
+    if id is .Some(_) { at = from + 41 }
+    id
+}
+
+// The number after the last `>`.
+priv fn stamp(line: [u8]) -> i64 {
+    let at = line.len
+    while at > 0 && line[at - 1] != '>' { at -= 1 }
+    if at == 0 { return 0 }
+    while at < line.len && line[at] == ' ' { at += 1 }
+    let time: i64 = 0
+    while at < line.len && line[at] >= '0' && line[at] <= '9' {
+        if time > 100_000_000_000_000 { return std.i64.MAX }
+        time = time * 10 + (line[at] - '0').to_i64()
+        at += 1
+    }
+    time
 }
 
 pub fn Store.read_tag(mut s: Store, oid: git.Oid) -> git.object.Tag

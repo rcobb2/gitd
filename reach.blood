@@ -261,7 +261,7 @@ priv fn select_commits(
         let at = enqueue[i]
         i += 1
         let c = store.read_commit(at.oid)?
-        if since is .Some(cutoff) && c.committer.timestamp < cutoff { continue }
+        if since is .Some(cutoff) && c.time < cutoff { continue }
         seen.insert(Key { oid: at.oid }, at.depth)
         if at.depth == depth || store.is_shallow(at.oid) { continue }
         for p in c.parents {

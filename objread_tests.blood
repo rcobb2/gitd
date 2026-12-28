@@ -96,3 +96,29 @@ test "decoded-base cache evicts the least recently used entry" {
     assert cache.get(BASE_CACHE_COUNT).is_some()
     assert cache.ages.len() == BASE_CACHE_COUNT
 }
+
+priv fn links(text: str) -> Links fails { git.Error } { commit_links(std.bytes.of_str(text).view_of())? }
+
+priv fn refused(text: str) -> bool {
+    try { let _ = links(text)?; false } catch { git.Error.BadObject { .. } => true, _ => false }
+}
+
+test "commit links survive what old histories hold, and broken links are refused" {
+    let tree = "tree 1111111111111111111111111111111111111111\n"
+    let parent = "parent 2222222222222222222222222222222222222222\n"
+    let bare = links(tree.clone())?
+    assert bare.parents.is_empty() && bare.time == 0
+    let two = links("${tree}${parent}${parent}author a\ncommitter c <c@e> 17 +051800\n\nm\n")?
+    assert two.parents.len() == 2 && two.time == 17
+    assert links("${tree}committer no-email 1700000000 +0000\n")?.time == 0
+    assert links("${tree}committer c <c@e> -100 +0000\n")?.time == 0
+    assert links("${tree}committer c <c@e> 99999999999999999999999 +0000\n")?.time == std.i64.MAX
+    assert links("${tree}committer c <c@e>")?.time == 0
+    // A committer line in the message is not a header.
+    assert links("${tree}\ncommitter c <c@e> 17 +0000\n")?.time == 0
+    for broken in ["", "tree ", "tree 1111\n", "tree 1111111111111111111111111111111111111111", "tree zz11111111111111111111111111111111111111\n", parent.clone()] {
+        assert refused(broken.clone())
+    }
+    // A truncated parent line is not a parent.
+    assert links("${tree}parent 2222")?.parents.is_empty()
+}
