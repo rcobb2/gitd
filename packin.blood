@@ -9,6 +9,12 @@ priv const MAX_DELTA_DEPTH: u64 = gitd.objread.MAX_DELTA_DEPTH
 priv const WINDOW_BYTES: u64 = 65_536
 priv const STAGING_ATTEMPTS: u64 = 64
 priv const KEEP_TRIES: u64 = 100
+// Written into our own `.keep` files, so that the sweep never removes anybody else's.
+priv const KEEP_MARK: str = "gitd\n"
+// A push holds its keep from installing the pack to updating the refs.
+priv const STALE_KEEP_NS: i64 = 3_600 * 1_000_000_000
+// Long enough for the slowest push that is still running.
+priv const STALE_TMP_NS: i64 = 86_400 * 1_000_000_000
 
 pub struct Ingested {
     pub pack_path: str
@@ -102,7 +108,10 @@ pub fn install_kept(repo: git.Repo, move i: Ingested) -> Option<str>
 priv fn create_keep(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     for _ in 0..KEEP_TRIES {
         try {
-            std.sys.Fs.close(std.sys.Fs.open(path, .CreateNew)?)?
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            let marked: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, KEEP_MARK)? }
+            std.sys.Fs.close(move fd)?
+            marked?
             return true
         } catch {
             std.sys.IoError { kind: .Exists, .. } => std.time.sleep(std.time.millis(20)),
@@ -110,6 +119,43 @@ priv fn create_keep(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails
         }
     }
     false
+}
+
+/// Removes what a killed server left behind: old `.keep` files of ours, which would stop
+/// `git repack` from ever consolidating their packs, and old quarantine files. `now` is in
+/// nanoseconds. Best effort, and safe while other processes use the repository.
+pub fn sweep_stale(repo: git.Repo, now: i64) needs { std.sys.Fs } {
+    let packs = repo.packs_dir()
+    for e in entries_of(packs) {
+        let path = path_in(packs, e.name)
+        if e.name.ends_with(".keep") && older_than(path, now, STALE_KEEP_NS) && is_ours(path) {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+    let tmp = path_in(repo.common_dir, "gitd/tmp")
+    for e in entries_of(tmp) {
+        let path = path_in(tmp, e.name)
+        if !older_than(path, now, STALE_TMP_NS) { continue }
+        if e.kind is .Dir { let _ = remove_stage(path) }
+        else { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+priv fn entries_of(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn older_than(path: str, now: i64, age: i64) -> bool needs { std.sys.Fs } {
+    try {
+        let then = std.sys.Fs.stat(path)?.modified.ns
+        now > then && now - then > age
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_ours(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.bytes.eq(std.sys.Fs.read_regular_bounded(path, 64)?.view_of(), KEEP_MARK)
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Discards a staged pair, returning whether the quarantine directory was removed.
