@@ -6,6 +6,8 @@ priv const MAX_OBJECTS: u64 = 4_000_000
 priv const MAX_PENDING: u64 = 1_000_000
 priv const MAX_INPUTS: u64 = 100_000
 priv const MAX_TAG_CHAIN: u64 = 256
+// The depth `git fetch --unshallow` asks for.
+priv const INFINITE_DEPTH: u64 = 0x7fff_ffff
 
 pub struct Want {
     pub wants: Vec<git.Oid>
@@ -308,6 +310,18 @@ priv fn shallow_plan(
     }
     if w.depth != 0 && dated {
         fail gitd.Error.Refused { msg: "depth cannot be combined with deepen-since or deepen-not" }
+    }
+    // As upload-pack: every boundary the client lists goes, also those no current want reaches
+    // (another branch, rewritten history). Otherwise the client is left shallow without knowing.
+    if w.depth == INFINITE_DEPTH && !store.has_shallow() {
+        for id in client.keys_view() {
+            out.remove.push(id.oid)
+            for p in store.read_commit(id.oid)?.parents {
+                bounded(out.extra.len(), MAX_PENDING)?
+                out.extra.push(p)
+            }
+        }
+        return out
     }
     let empty: std.SecureMap<Key, u64> = std.SecureMap.with_key(key)
     let excludes = commit_roots(mut store, w.deepen_not)?

@@ -206,6 +206,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 }
 
 pub fn Store.is_shallow(s: Store, oid: git.Oid) -> bool { s.shallow.contains(oid) }
+pub fn Store.has_shallow(s: Store) -> bool { !s.shallow.is_empty() }
 
 priv fn read_exact(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes)
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
