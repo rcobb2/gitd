@@ -10,6 +10,7 @@ pub struct Site {
     pub root: str
     pub capability: str
     pub door: Door
+    pub keeper: bool
 }
 
 priv enum Endpoint { Advertise { push: bool }, Fetch, Push }
@@ -33,7 +34,7 @@ priv fn route(req: gitd.httpd.Request) -> Option<Route> {
     if path.len() <= tail.len() + 1 { return .None }
     let repo = path[1..path.len() - tail.len()].clone()
     if repo.ends_with(".git") { repo = repo[0..repo.len() - 4].clone() }
-    if !gitd.repo.valid_name(repo) { return .None }
+    if repo != gitd.sync.SECRET_ROUTE && !gitd.repo.valid_name(repo) { return .None }
     .Some(Route { repo, endpoint })
 }
 
@@ -60,6 +61,11 @@ priv fn local_host(req: gitd.httpd.Request) -> bool {
 
 priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str): gitd.receive.Policy {
     fn may_update(name: str, is_delete: bool) -> bool {
+        let low = std.text.ascii_lower_str(name)
+        if low == "refs/gitd" || low.starts_with("refs/gitd/") { return false }
+        if low.starts_with("refs/heads/conflict/") || low.starts_with("refs/tags/conflict/") {
+            if !is_delete { return false }
+        }
         gitd.tailnet.may_update(caller, repo, name, is_delete, true)
     }
 }
@@ -67,10 +73,11 @@ priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str): gitd.receive.Po
 pub layer App(site: Site): gitd.httpd.Handler
     needs { gitd.httpd.Transport, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let seen: std.sync.Mutex<gitd.tailnet.Cache> = std.sync.Mutex.new(gitd.tailnet.Cache.new())
+    let last_notice: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn handle(req: gitd.httpd.Request, exchange: gitd.httpd.Exchange) fails { gitd.Error, std.sys.IoError } {
         provide { gitd.httpd.Input(exchange), gitd.httpd.Output(exchange), gitd.httpd.ResponseControl(exchange) } {
             let caller = identify(site, seen, req)
-            answer(site, caller, req)?
+            answer(site, caller, req, last_notice)?
         }
     }
 }
@@ -82,6 +89,9 @@ priv fn identify(site: Site, seen: std.sync.Mutex<gitd.tailnet.Cache>, req: gitd
     }
     let from = only(req, "x-forwarded-for")
     let known = gitd.tailnet.machines(seen, from)
+    // Tailscale already refuses other names. This covers a web page that rebinds its own name to
+    // 127.0.0.1 and talks to the loopback port directly: its scripts can set the identity headers.
+    if !gitd.tailnet.is_own_host(known, only(req, "host") ?? "") { return .None }
     .Some(gitd.tailnet.caller_from_headers(from, only(req, "tailscale-app-capabilities"), known, site.capability))
 }
 
@@ -96,21 +106,38 @@ priv fn missing() needs { gitd.Out, gitd.httpd.Response } fails { std.sys.IoErro
     plain(404, "repository not found\n")?
 }
 
-priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.Request)
+priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.Request, last_notice: std.sync.Atomic<u64>)
     needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { gitd.Error, std.sys.IoError } {
     let .Some(who) = caller else { plain(403, "forbidden\n")?; return }
+    if req.path == "/_gitd/repos" && req.method == "GET" {
+        repositories(site, who)?
+        return
+    }
+    if req.path == "/_gitd/notify" && req.method == "POST" {
+        notify(site, who, req, last_notice)?
+        return
+    }
     let .Some(r) = route(req) else { plain(404, "not found\n")?; return }
-    if !gitd.tailnet.may_read(who, r.repo) { missing()?; return }
-    let opened: Option<git.Repo> = try { .Some(gitd.repo.open(site.root, r.repo)?) } catch { _ => .None }
+    let secret = r.repo == gitd.sync.SECRET_ROUTE
+    if secret {
+        if who.local || !(who.grants.find { g => g.access == .Keeper && g.repos.is_none() }).is_some() {
+            missing()?
+            return
+        }
+        if r.endpoint is .Push || r.endpoint is .Advertise { push: true } { missing()?; return }
+    } else if !gitd.tailnet.may_read(who, r.repo) { missing()?; return }
+    let opened: Option<git.Repo> = if secret { try gitd.sync.secret_repo(site.root) }
+        else { try gitd.repo.open(site.root, r.repo) }
     let .Some(repo) = opened else { missing()?; return }
     gitd.httpd.Response.header("Cache-Control", "no-cache")?
-    let internal = who.access == .Keeper && !who.local
+    let internal = gitd.tailnet.access_to(who, r.repo) == .Keeper && !who.local
     match r.endpoint {
         .Advertise { push } => {
             let kind = if push { "receive" } else { "upload" }
             gitd.httpd.Response.header("Content-Type", "application/x-git-${kind}-pack-advertisement")?
-            if push { gitd.receive.advertise_or_error(repo, internal)? }
+            if internal && !secret && !push { default_header(repo)? }
+            if push { gitd.receive.advertise_or_error(repo, false)? }
             else if v2(req) { gitd.upload.advertise()? }
             else { gitd.upload.refuse_old_protocol()? }
         }
@@ -118,12 +145,31 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
             // Requiring Git's own type means a web page cannot send this without a CORS preflight.
             if !has_type(req, "upload") { plain(415, "wrong content type\n")?; return }
             gitd.httpd.Response.header("Content-Type", "application/x-git-upload-pack-result")?
-            gitd.upload.respond(repo, internal)?
+            if secret { gitd.upload.respond_only(repo, internal, gitd.sync.SECRET_REF)? }
+            else { gitd.upload.respond(repo, internal)? }
         }
         .Push => {
             if !has_type(req, "receive") { plain(415, "wrong content type\n")?; return }
             gitd.httpd.Response.header("Content-Type", "application/x-git-receive-pack-result")?
-            provide { CallerPolicy(who.clone(), r.repo.clone()) } { gitd.receive.respond(repo, unix_now())? }
+            let changed: Vec<str> = provide { CallerPolicy(who.clone(), r.repo.clone()) } {
+                try { gitd.receive.serve(repo, unix_now())? } catch {
+                    gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+                        | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => { gitd.upload.send_error(msg)?; [] },
+                    std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+                    _ => { gitd.upload.send_error("the repository could not be read")?; [] },
+                }
+            }
+            if site.keeper && !changed.is_empty() { let _ = try gitd.sync.wake(site.root, r.repo, true) }
+        }
+    }
+}
+
+// `git ls-remote --symref` omits an unborn HEAD. Send it as keeper-only discovery metadata.
+priv fn default_header(repo: git.Repo) needs { std.sys.Fs, gitd.httpd.Response } fails { std.sys.IoError } {
+    let head: Option<git.refs.Ref> = try git.refs.read_head(repo)
+    if head is .Some(r) && r.target is .Symbolic { target } {
+        if target.starts_with("refs/heads/") && gitd.refs.valid_ref_name(target) {
+            gitd.httpd.Response.header("X-Gitd-Default-Branch", target)?
         }
     }
 }
@@ -139,3 +185,87 @@ priv fn has_type(req: gitd.httpd.Request, kind: str) -> bool {
 }
 
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn repositories(site: Site, who: gitd.tailnet.Caller)
+    needs { std.sys.Fs, gitd.Out, gitd.httpd.Response } fails { gitd.Error, std.sys.IoError } {
+    if !who.local && who.access != .Keeper { missing()?; return }
+    let repos = gitd.repo.list(site.root) catch {
+        git.Error.NotARepo => [],
+        _ => fail gitd.Error.Refused { msg: "cannot list repositories" },
+    }
+    if repos.len() > gitd.sync.MAX_REPOS { plain(503, "repository list too large\n")?; return }
+    gitd.httpd.Response.header("Content-Type", "text/plain; charset=utf-8")?
+    for name in repos {
+        if who.local || gitd.tailnet.access_to(who, name) == .Keeper { gitd.Out.write("$name\n")? }
+    }
+}
+
+priv fn notify(site: Site, who: gitd.tailnet.Caller, req: gitd.httpd.Request, last: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Clock, gitd.In, gitd.Out, gitd.httpd.Response } fails { std.sys.IoError } {
+    if !site.keeper || who.local || who.access != .Keeper { missing()?; return }
+    if (only(req, "content-type") ?? "") != gitd.sync.NOTIFY_TYPE { plain(415, "wrong content type\n")?; return }
+    let body = std.bytes.Bytes.new()
+    while body.len() <= 302 {
+        if gitd.In.read(mut body, 303 - body.len())? == 0 { break }
+    }
+    let name = body.to_str() ?? ""
+    if !gitd.repo.valid_name(name) { plain(400, "invalid repository name\n")?; return }
+    if gitd.tailnet.access_to(who, name) != .Keeper { missing()?; return }
+    let now = std.sys.Clock.now()
+    let last_at = std.sync.Atomic.load(last, .Acquire)
+    if (last_at == 0 || now >= last_at + 500_000_000) &&
+        std.sync.Atomic.compare_exchange(last, last_at, now, .AcqRel, .Acquire).1 {
+        gitd.sync.wake(site.root, name, false)?
+    }
+    plain(200, "ok\n")?
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 256 })?
+}
+
+pub fn run(root: str, watched: std.sys.SignalWatcher)
+    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { gitd.Error, std.sys.IoError } {
+    let cfg = gitd.config.load(root)?
+    let local = listen(cfg.local_port)?
+    defer std.sys.Net.close_quiet(move local)
+    let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")
+    let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local, keeper: cfg.role == .Keeper }
+    if cfg.role == .Keeper { keeper(site, cfg, local, watched)? }
+    else { provide { App(site) } { gitd.httpd.serve_signals(local, .{}, watched)? } }
+}
+
+priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: std.sys.SignalWatcher)
+    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { gitd.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(site.root)?
+    let lock = std.sys.Fs.try_lock_path("${site.root}/sync-daemon-lock")?
+    let .Some(held) = move lock else { fail gitd.Error.Conflict { msg: "keeper already running for this root" } }
+    defer std.sys.Fs.Lock.release(move held)
+    let tail = listen(cfg.tailnet_port)?
+    defer std.sys.Net.close_quiet(move tail)
+    let node = gitd.sync.start(site.root, cfg)?
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move stop)
+    let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet, keeper: true }
+    let env = gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
+    std.sys.Stdio.eprintln("tailscale serve --bg --http=9418 --accept-app-caps=${cfg.capability} ${cfg.tailnet_port}")
+    scope {
+        let local_pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, .{}, stop)? } }
+        let tail_pool = fork { provide { App(tail_site) } { gitd.httpd.serve_until(tail, .{}, stop)? } }
+        let scheduler = fork {
+            provide { gitd.sync.GitProcess(env, stop), gitd.publish.KeeperCommands(env, stop) } {
+                gitd.sync.run(site.root, node, cfg, stop)
+            }
+        }
+        let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
+        gitd.httpd.request_stop(stop)
+        std.tasks.Task.cancel(move scheduler)
+        let l = std.tasks.Task.join(move local_pool)
+        let t = std.tasks.Task.join(move tail_pool)
+        watched_result?
+        l?
+        t?
+    }
+}
