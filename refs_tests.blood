@@ -1,0 +1,477 @@
+namespace gitd.refs
+
+/// The oid of git's empty tree.
+priv const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+priv fn run(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--git-dir=$dir")
+    for w in words { std.sys.arg(mut cmd, w) }
+    cmd.env = .Some([
+        "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+        "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
+    ])
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Runs git, requiring success, and returns trimmed stdout.
+priv fn git_do(dir: str, words: Vec<str>) -> str needs { std.test.Asserts, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = run(dir, words)?
+    let ok = out.status == .Code(0)
+    if !ok { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert ok
+    out.stdout.trim().clone()
+}
+
+priv struct Fixture {
+    dir: str
+    repo: git.Repo
+    /// Distinct commits; `c[i + 1]` is a child of `c[i]`.
+    c: Vec<git.Oid>
+}
+
+priv fn fixture(root: str, commits: u64) -> Fixture
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { gitd.Error, git.Error, std.sys.IoError } {
+    gitd.repo.init(root, "p/demo")?
+    let repo = gitd.repo.open(root, "p/demo")?
+    let dir = repo.common_dir.clone()
+    assert git_do(dir, ["hash-object", "-w", "-t", "tree", "/dev/null"])? == EMPTY_TREE
+    let c: Vec<git.Oid> = []
+    for i in 0..commits {
+        let words: Vec<str> = ["commit-tree", EMPTY_TREE, "-m", "c$i"]
+        if i > 0 {
+            words.push("-p")
+            words.push(c[i - 1].to_hex())
+        }
+        c.push(git.Oid.parse(git_do(dir, words)?)?)
+    }
+    Fixture { dir: dir, repo: repo, c: c }
+}
+
+priv fn zero() -> git.Oid { git.Oid.zero(.Sha1) }
+
+priv fn up(name: str, old: git.Oid, new: git.Oid) -> Update {
+    Update { name: name.clone(), old: old, new: new }
+}
+
+/// `""` for success, else the error variant.
+priv fn kinds(results: Vec<Result<(), gitd.Error>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in results {
+        out.push(match r {
+            .Ok(_) => "",
+            .Err(e) => match e {
+                .Conflict { .. } => "conflict",
+                .Refused { .. } => "refused",
+                .Corrupt { .. } => "corrupt",
+                .NotFound { .. } | .Protocol { .. } => "other",
+            },
+        })
+    }
+    out
+}
+
+priv fn one(f: Fixture, u: Update) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    kinds(apply(f.repo, [u.clone()], false, 0)?)[0].clone()
+}
+
+/// Our listing in `git for-each-ref` form.
+priv fn listing(f: Fixture) -> str needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let out = ""
+    for r in list(f.repo, true)? {
+        if r.target is .Direct { oid } {
+            out.push("$oid ${r.name}")
+            if r.peeled is .Some(p) { out.push(" $p") }
+            out.push("\n")
+        }
+    }
+    out.trim().clone()
+}
+
+priv fn lock_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        if e.name.ends_with(".lock") { out.push(path.clone()) }
+        if e.kind is .Dir && depth < 16 { lock_files(path, depth + 1, mut out)? }
+    }
+}
+
+/// Stock git sees exactly what we see, the repository is sound and nothing is left locked.
+priv fn agree(f: Fixture)
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { gitd.Error, git.Error, std.sys.IoError } {
+    let ours = listing(f)?
+    let theirs = git_do(f.dir, ["for-each-ref", "--format=%(objectname) %(refname) %(*objectname)"])?
+    let trimmed: Vec<str> = []
+    for l in theirs.lines() { trimmed.push(l.trim().clone()) }
+    assert ours == std.text.join(trimmed, "\n")
+    let shown = run(f.dir, ["show-ref", "-d"])?
+    for l in ours.lines() {
+        let words = l.split(" ")
+        assert shown.stdout.contains("${words[0]} ${words[1]}\n")
+        if words.len() == 3 { assert shown.stdout.contains("${words[2]} ${words[1]}^{}\n") }
+    }
+    let _ = git_do(f.dir, ["fsck", "--strict", "--no-dangling"])?
+    let locks: Vec<str> = []
+    lock_files(f.dir, 0, mut locks)?
+    assert locks.len() == 0
+}
+
+priv fn exists(f: Fixture, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("${f.dir}/$rel")?
+}
+
+test "create, update and delete are compare-and-swap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 4)?
+        let (a, b, c) = (f.c[0], f.c[1], f.c[2])
+        agree(f)?
+
+        assert one(f, up("refs/heads/main", zero(), a))? == ""
+        assert one(f, up("refs/heads/agent/box/w1/topic", zero(), b))? == ""
+        agree(f)?
+        assert one(f, up("refs/heads/main", zero(), b))? == "conflict"
+        assert one(f, up("refs/heads/main", b, c))? == "conflict"
+        assert one(f, up("refs/heads/main", b, zero()))? == "conflict"
+        assert one(f, up("refs/heads/gone", a, b))? == "conflict"
+        assert one(f, up("refs/heads/gone", a, zero()))? == "conflict"
+        assert git_do(f.dir, ["rev-parse", "refs/heads/main"])? == a.to_hex()
+        assert one(f, up("refs/heads/main", a, b))? == ""
+        agree(f)?
+
+        let got = apply(f.repo, [
+            up("refs/heads/one", zero(), a),
+            up("refs/heads/main", a, c),
+            up("refs/heads/two", zero(), c),
+        ], false, 0)?
+        assert kinds(got) == ["", "conflict", ""]
+        agree(f)?
+
+        assert one(f, up("refs/heads/agent/box/w1/topic", b, zero()))? == ""
+        assert !exists(f, "refs/heads/agent")?
+        assert exists(f, "refs/heads")?
+        assert one(f, up("refs/heads/nothing", zero(), zero()))? == ""
+        for n in ["main", "one", "two"] {
+            let cur = git.Oid.parse(git_do(f.dir, ["rev-parse", "refs/heads/$n"])?)?
+            assert one(f, up("refs/heads/$n", cur, zero()))? == ""
+        }
+        assert exists(f, "refs/heads")?
+        agree(f)?
+    }
+}
+
+test "packed refs are updated and deleted without resurfacing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 4)?
+        let (a, b, c) = (f.c[0], f.c[1], f.c[2])
+        let _ = git_do(f.dir, ["tag", "-a", "-m", "v1", "v1", a.to_hex()])?
+        let _ = git_do(f.dir, ["tag", "-a", "-m", "v2", "v2", "v1"])?
+        let v1 = git.Oid.parse(git_do(f.dir, ["rev-parse", "refs/tags/v1"])?)?
+        assert one(f, up("refs/heads/main", zero(), a))? == ""
+        assert one(f, up("refs/heads/deep/er/x", zero(), a))? == ""
+        assert one(f, up("refs/heads/keep", zero(), b))? == ""
+        agree(f)?
+        let _ = git_do(f.dir, ["pack-refs", "--all"])?
+        assert !exists(f, "refs/heads/main")?
+        agree(f)?
+
+        // Loose over a stale packed value, then delete: the old value must not come back.
+        assert one(f, up("refs/heads/main", b, c))? == "conflict"
+        assert one(f, up("refs/heads/main", a, c))? == ""
+        agree(f)?
+        assert one(f, up("refs/heads/main", c, zero()))? == ""
+        assert run(f.dir, ["rev-parse", "--verify", "-q", "refs/heads/main"])?.status == .Code(1)
+        agree(f)?
+
+        // Only in packed-refs, under directories that no longer exist.
+        assert one(f, up("refs/heads/deep/er/x", a, zero()))? == ""
+        assert !exists(f, "refs/heads/deep")?
+        assert one(f, up("refs/tags/v1", v1, zero()))? == ""
+        agree(f)?
+        let packed = std.sys.Fs.read_text("${f.dir}/packed-refs")?
+        assert packed.starts_with("# pack-refs with:")
+        // v2's peel line survives; v1's goes with it.
+        assert packed.split("\n^").len() == 2
+        assert !packed.contains("refs/tags/v1\n")
+    }
+}
+
+test "directory and file names cannot both be refs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 2)?
+        let a = f.c[0]
+        assert one(f, up("refs/heads/a", zero(), a))? == ""
+        assert one(f, up("refs/heads/d/e/f", zero(), a))? == ""
+        for packed in [false, true] {
+            if packed { let _ = git_do(f.dir, ["pack-refs", "--all"])? }
+            assert one(f, up("refs/heads/a/b", zero(), a))? == "conflict"
+            assert one(f, up("refs/heads/a/b/c", zero(), a))? == "conflict"
+            assert one(f, up("refs/heads/d", zero(), a))? == "conflict"
+            assert one(f, up("refs/heads/d/e", zero(), a))? == "conflict"
+            agree(f)?
+            assert git_do(f.dir, ["rev-parse", "refs/heads/a"])? == a.to_hex()
+            assert git_do(f.dir, ["rev-parse", "refs/heads/d/e/f"])? == a.to_hex()
+        }
+        // Empty directories left by someone else are not in the way.
+        std.sys.Fs.make_dir_all("${f.dir}/refs/heads/s/t/u")?
+        assert one(f, up("refs/heads/s", zero(), a))? == ""
+        // A batch may free a name and take it over.
+        let got = apply(f.repo, [up("refs/heads/a", a, zero()), up("refs/heads/a/b", zero(), a)], false, 0)?
+        assert kinds(got) == ["", ""]
+        agree(f)?
+    }
+}
+
+test "names outside refs, malformed names and symbolic refs are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 2)?
+        let a = f.c[0]
+        for bad in [
+            "HEAD", "config", "refs", "refs/heads", "refs/x", "objects/aa/bb", "refs/../config",
+            "refs/heads/../../HEAD", "/refs/heads/x", "refs/heads/x.lock", "refs/heads/x.lock/y",
+            "refs/heads/a b", "refs/heads/a@{1}", "refs/heads//x", "refs/heads/x/", "refs/heads/.x",
+        ] {
+            assert one(f, up(bad, zero(), a))? == "refused"
+        }
+        let sha256 = git.Oid.zero(.Sha256)
+        assert one(f, up("refs/heads/x", sha256, a))? == "refused"
+        assert git_do(f.dir, ["symbolic-ref", "HEAD"])? == "refs/heads/main"
+
+        assert one(f, up("refs/heads/main", zero(), a))? == ""
+        let _ = git_do(f.dir, ["symbolic-ref", "refs/heads/alias", "refs/heads/main"])?
+        assert one(f, up("refs/heads/alias", a, f.c[1]))? == "refused"
+        assert one(f, up("refs/heads/alias", a, zero()))? == "refused"
+        assert git_do(f.dir, ["symbolic-ref", "refs/heads/alias"])? == "refs/heads/main"
+        agree(f)?
+    }
+}
+
+test "broken refs are left out of the listing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 2)?
+        let a = f.c[0]
+        assert one(f, up("refs/heads/main", zero(), a))? == ""
+        assert one(f, up("refs/heads/shadow", zero(), a))? == ""
+        let _ = git_do(f.dir, ["pack-refs", "--all"])?
+        std.sys.write_text("${f.dir}/refs/heads/shadow", "garbage\n")?
+        std.sys.write_text("${f.dir}/refs/heads/empty", "")?
+        std.sys.write_text("${f.dir}/refs/heads/missing", "1111111111111111111111111111111111111111\n")?
+        std.sys.write_text("${f.dir}/refs/heads/dangling", "ref: refs/heads/nope\n")?
+        std.sys.write_text("${f.dir}/refs/heads/loop", "ref: refs/heads/loop\n")?
+        std.sys.write_text("${f.dir}/refs/heads/held.lock", "${a}\n")?
+        assert listing(f)? == "$a refs/heads/main"
+        // The broken file hides the packed value, so no update may rely on either.
+        assert one(f, up("refs/heads/shadow", a, f.c[1]))? == "corrupt"
+    }
+}
+
+test "replaced and deleted tips are kept for 30 days" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 3)?
+        let (a, b, c) = (f.c[0], f.c[1], f.c[2])
+        let day: i64 = 86_400
+        let start: i64 = 1_000_000_000
+        assert kinds(apply(f.repo, [up("refs/heads/main", zero(), a)], true, start)?) == [""]
+        assert kinds(apply(f.repo, [up("refs/heads/main", a, b)], true, start)?) == [""]
+        assert kinds(apply(f.repo, [up("refs/heads/main", b, zero())], true, start + 2 * day)?) == [""]
+        // Nothing is recorded for a change that does not happen.
+        assert kinds(apply(f.repo, [up("refs/heads/main", c, b)], true, start)?) == ["conflict"]
+        assert list(f.repo, false)?.len() == 0
+        let early = "$a refs/gitd/kept/$start/$a"
+        let later = "$b refs/gitd/kept/${start + 2 * day}/$b"
+        assert listing(f)? == "$early\n$later"
+        agree(f)?
+
+        let _ = git_do(f.dir, ["pack-refs", "--all"])?
+        let _ = git_do(f.dir, ["gc", "-q", "--prune=now"])?
+        expire_kept(f.repo, start + 30 * day)?
+        assert listing(f)? == "$early\n$later"
+        expire_kept(f.repo, start + 31 * day)?
+        assert listing(f)? == later
+        agree(f)?
+        expire_kept(f.repo, start + 33 * day)?
+        assert listing(f)? == ""
+        assert !exists(f, "refs/gitd/kept")?
+        agree(f)?
+    }
+}
+
+test "a lock held by someone else is respected and left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 2)?
+        let (a, b) = (f.c[0], f.c[1])
+        assert one(f, up("refs/heads/main", zero(), a))? == ""
+        let _ = git_do(f.dir, ["pack-refs", "--all"])?
+
+        std.sys.write_text("${f.dir}/packed-refs.lock", "theirs")?
+        assert one(f, up("refs/heads/main", a, zero()))? == "conflict"
+        assert std.sys.Fs.read_text("${f.dir}/packed-refs.lock")? == "theirs"
+        assert !exists(f, "refs/heads/main.lock")?
+        assert git_do(f.dir, ["rev-parse", "refs/heads/main"])? == a.to_hex()
+        std.sys.Fs.remove("${f.dir}/packed-refs.lock")?
+
+        std.sys.write_text("${f.dir}/refs/heads/main.lock", "theirs")?
+        let got = apply(f.repo, [up("refs/heads/main", a, b), up("refs/heads/other", zero(), b)], false, 0)?
+        assert kinds(got) == ["conflict", ""]
+        assert std.sys.Fs.read_text("${f.dir}/refs/heads/main.lock")? == "theirs"
+        std.sys.Fs.remove("${f.dir}/refs/heads/main.lock")?
+        assert one(f, up("refs/heads/main", a, b))? == ""
+        agree(f)?
+    }
+}
+
+/// A failed attempt to create below a ref file must never remove that file.
+test "pruning cannot unlink a ref file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("file")?
+        std.sys.write_text(file, "x")?
+        let removed = try {
+            std.sys.Fs.remove("$file/")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !removed
+        assert std.sys.Fs.exists(file)?
+    }
+}
+
+/// Names built from fragments that sit on the edges of the rules.
+priv fn generated_names() -> Vec<str> {
+    let parts = [
+        "a", "b-1", ".", "..", ".a", "a.", "a.lock", "a.lockx", ".lock", "@", "@{", "a@{b", "{", "}",
+        "~", "^", ":", "?", "*", "[", "]", "\\", " ", "\t", "\u{7f}", "\u{1}", "é", "-", "-x", "",
+        "a..b", "a.b", "HEAD", "lock", "x y", "!", "$$", "'", "\"", "<", ">", "|", "&", ";", "#", "%",
+        "=", "+", ",", "`", "(", ")",
+    ]
+    let out: Vec<str> = []
+    for p in parts {
+        out.push("refs/heads/$p")
+        out.push("refs/heads/x$p")
+        out.push("refs/heads/${p}x")
+        out.push("refs/heads/$p/x")
+        out.push("refs/heads/x/$p")
+        out.push("refs/heads/x$p/y")
+        out.push("refs/$p/y")
+        out.push("$p/heads/x")
+        out.push("refs/heads/x$p$p")
+    }
+    for n in ["refs", "refs/", "refs/heads", "refs/heads/", "refs/x", "/refs/heads/x", "refs//x/y", "HEAD", "@", "a/b/c"] {
+        out.push(n.clone())
+    }
+    out
+}
+
+test "ref names agree with git check-ref-format" {
+    provide { std.sys.Host } {
+        let names = generated_names()
+        assert names.len() > 400
+        for name in names {
+            let cmd = std.sys.command("git")
+            std.sys.arg(mut cmd, "check-ref-format")
+            std.sys.arg(mut cmd, name)
+            let git_ok = std.sys.Process.run_status(cmd)?.status == .Code(0)
+            let want = git_ok && git.refs.is_safe_ref_name(name) && name.starts_with("refs/")
+                && name.split("/").len() >= 3
+            if valid_ref_name(name) != want { std.sys.Stdio.eprintln("differs: '$name' git=$git_ok") }
+            assert valid_ref_name(name) == want
+            // Never looser than git.
+            assert !valid_ref_name(name) || git_ok
+        }
+    }
+}
+
+/// Advances `name` along the chain until it reaches the end; returns how many steps were ours.
+priv fn climb(f: Fixture, name: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let mine: u64 = 0
+    loop {
+        let cur = git.refs.read_ref_fmt(f.repo, .Sha1, name)?
+        let .Direct { oid } = cur.target else { break }
+        let at: u64 = 0
+        for i in 0..f.c.len() {
+            if f.c[i] == oid { at = i }
+        }
+        if at + 1 == f.c.len() { break }
+        if one(f, up(name, oid, f.c[at + 1]))? == "" { mine += 1 }
+    }
+    mine
+}
+
+test "concurrent writers lose no update" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 60)?
+        assert one(f, up("refs/heads/counter", zero(), f.c[0]))? == ""
+        let _ = git_do(f.dir, ["pack-refs", "--all"])?
+        let wins = std.sync.Atomic.new<u64>(0)
+        std.tasks.for_n_unordered(8, 8, { _ =>
+            try {
+                let n = climb(f, "refs/heads/counter")?
+                let _ = std.sync.Atomic.fetch_add(wins, n, std.sync.Ordering.SeqCst)
+            } catch {
+                _ => std.sys.Stdio.eprintln("worker failed"),
+            }
+        })
+        // A lost update would let more steps succeed than the chain has.
+        assert std.sync.Atomic.load(wins, std.sync.Ordering.SeqCst) == 59
+        agree(f)?
+    } }
+}
+
+/// `git pack-refs` copies loose refs while holding `packed-refs.lock`; a delete that let go of it
+/// before the loose file was gone would see the ref come back.
+test "deleted refs stay deleted while git packs refs" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("gitd-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = fixture(tmp.path(), 1)?
+        let done = std.sync.Atomic.new<u64>(0)
+        let failures = std.sync.Atomic.new<u64>(0)
+        std.tasks.for_n_unordered(6, 6, { worker =>
+            try {
+                if worker != 5 {
+                    while std.sync.Atomic.load(done, std.sync.Ordering.SeqCst) == 0 {
+                        let _ = run(f.dir, ["pack-refs", "--all"])?
+                    }
+                } else {
+                    for i in 0..600 {
+                        let name = "refs/heads/short/r$i"
+                        if one(f, up(name, zero(), f.c[0]))? != "" || one(f, up(name, f.c[0], zero()))? != "" {
+                            let _ = std.sync.Atomic.fetch_add(failures, 1, std.sync.Ordering.SeqCst)
+                        }
+                    }
+                }
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("worker $worker failed")
+                    let _ = std.sync.Atomic.fetch_add(failures, 1, std.sync.Ordering.SeqCst)
+                },
+            }
+            if worker == 5 { std.sync.Atomic.store(done, 1, std.sync.Ordering.SeqCst) }
+        })
+        assert std.sync.Atomic.load(failures, std.sync.Ordering.SeqCst) == 0
+        assert listing(f)? == ""
+        agree(f)?
+    } }
+}

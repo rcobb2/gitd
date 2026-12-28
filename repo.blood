@@ -1,0 +1,208 @@
+// Naming, creating and finding bare repositories under `<root>/repos`.
+namespace gitd.repo
+
+const MAX_SEGMENTS: u64 = 3
+const MAX_SEGMENT_BYTES: u64 = 100
+const MAX_NAME_BYTES: u64 = 302
+/// Stale `.init-*` directories left by crashes are skipped, not reused.
+const MAX_TEMP_TRIES: u64 = 64
+
+const HEAD_TEXT: str = "ref: refs/heads/main\n"
+const CONFIG_TEXT: str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+const REPO_DIRS: [str; 8] = ["objects", "objects/info", "objects/pack", "refs", "refs/heads", "refs/tags", "gitd", "gitd/tmp"]
+
+/// 1-3 segments of `[a-zA-Z0-9._-]`. A segment may not start with `.`, contain `..`, or end in
+/// `.git` or `.lock`, so no name can point inside another repository or at a lock file.
+pub fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME_BYTES { return false }
+    let parts = name.split("/")
+    if parts.len() > MAX_SEGMENTS { return false }
+    for p in parts {
+        if !valid_segment(p) { return false }
+    }
+    true
+}
+
+priv fn valid_segment(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > MAX_SEGMENT_BYTES || s.byte(0) == '.' { return false }
+    for i in 0..n {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.'
+        if !ok || (c == '.' && i + 1 < n && s.byte(i + 1) == '.') { return false }
+    }
+    !has_suffix_nocase(s, ".git") && !has_suffix_nocase(s, ".lock")
+}
+
+priv fn has_suffix_nocase(s: str, suffix: str) -> bool {
+    let n = s.len()
+    let m = suffix.len()
+    n >= m && std.bytes.eq_ignore_ascii_case(s, n - m, n, suffix)
+}
+
+priv fn check_name(name: str) fails { gitd.Error } {
+    if !valid_name(name) { fail gitd.Error.Refused { msg: "invalid repository name" } }
+}
+
+priv fn repos_dir(root: str) -> str {
+    std.path.join(root, "repos")
+}
+
+priv fn repo_path(root: str, name: str) -> str {
+    "${repos_dir(root)}/$name.git"
+}
+
+/// The kind of the entry at `path` itself (links are not followed), or `.None` when absent.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Every group directory above the repository must be a real directory (a link could leave
+/// the root) and must not itself be a repository.
+priv fn check_parents(root: str, name: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let parts = name.split("/")
+    let dir = repos_dir(root)
+    for i in 0..parts.len() - 1 {
+        dir = "$dir/${parts[i]}"
+        match kind_of(dir)? {
+            .None => return,
+            .Some(k) => if !(k is .Dir) { fail gitd.Error.Refused { msg: "repository name is not usable" } },
+        }
+        if kind_of("$dir/HEAD")? is .Some(_) {
+            fail gitd.Error.Refused { msg: "repository name is inside another repository" }
+        }
+    }
+}
+
+pub fn open(root: str, name: str) -> git.Repo needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    check_name(name)?
+    check_parents(root, name)?
+    let path = repo_path(root, name)
+    let missing = gitd.Error.NotFound { msg: "repository not found: $name" }
+    if !(kind_of(path)? is .Some(.Dir)) { fail missing }
+    try {
+        git.open_bare(path)?
+    } catch {
+        git.Error.NotARepo => fail missing,
+        e => fail e,
+    }
+}
+
+/// The directory that holds `<last segment>.git`.
+priv fn holder_of(root: str, name: str) -> str {
+    let parts = name.split("/")
+    let dir = repos_dir(root)
+    for i in 0..parts.len() - 1 {
+        dir = "$dir/${parts[i]}"
+    }
+    dir
+}
+
+/// Creates the repository under a temporary name and renames it into place, so no other
+/// process ever sees a half-made one.
+pub fn init(root: str, name: str) needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    check_name(name)?
+    check_parents(root, name)?
+    let path = repo_path(root, name)
+    let holder = holder_of(root, name)
+    std.sys.Fs.make_dir_all(holder)?
+    let exists = gitd.Error.Conflict { msg: "repository already exists: $name" }
+    if kind_of(path)? is .Some(_) { fail exists }
+    let tmp = make_temp_dir(holder)?
+    let built: Result<(), std.sys.IoError> = try {
+        build_bare(tmp)?
+        std.sys.Fs.rename(tmp, path)?
+    }
+    if built is .Err(e) {
+        // The first error is the one worth reporting.
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        // rename(2) refuses a non-empty target: somebody else created it first.
+        if e.kind is .Exists | .NotEmpty | .NotDir | .IsDir { fail exists }
+        fail e.clone()
+    }
+    sync_entries(root, name)?
+}
+
+/// Makes the new directory entries durable, from the repository's holder up to the root (the
+/// group directories may be new too).
+priv fn sync_entries(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sync_dir(root)?
+    let dir = repos_dir(root)
+    sync_dir(dir)?
+    let parts = name.split("/")
+    for i in 0..parts.len() - 1 {
+        dir = "$dir/${parts[i]}"
+        sync_dir(dir)?
+    }
+}
+
+priv fn make_temp_dir(holder: str) -> str needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("init")
+    for i in 0..MAX_TEMP_TRIES {
+        let path = "$holder/.init-$pid-$nonce-$i"
+        let made = try {
+            std.sys.Fs.create_dir(path)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            _ => ?,
+        }
+        if made { return path }
+    }
+    fail gitd.Error.Conflict { msg: "cannot create a temporary directory" }
+}
+
+priv fn build_bare(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for sub in REPO_DIRS {
+        std.sys.Fs.create_dir("$dir/$sub")?
+    }
+    std.sys.Fs.write_durable("$dir/HEAD", HEAD_TEXT, .Stable)?
+    std.sys.Fs.write_durable("$dir/config", CONFIG_TEXT, .Stable)?
+    for sub in REPO_DIRS {
+        sync_dir("$dir/$sub")?
+    }
+    sync_dir(dir)?
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Every repository name under `root`, sorted bytewise. Links are not followed.
+pub fn list(root: str) -> Vec<str> needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let out: Vec<str> = []
+    scan(repos_dir(root), "", 1, mut out)?
+    out.sort()
+    out
+}
+
+priv fn scan(dir: str, prefix: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return,
+        _ => ?,
+    }
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let child = "$dir/${e.name}"
+        let is_repo = kind_of("$child/HEAD")? is .Some(.File)
+        if e.name.ends_with(".git") {
+            let name = "$prefix${e.name[0..e.name.len() - 4]}"
+            if is_repo && valid_name(name) { out.push(name) }
+        } else if depth < MAX_SEGMENTS && !is_repo && valid_segment(e.name) {
+            scan(child, "$prefix${e.name}/", depth + 1, mut out)?
+        }
+    }
+}
+
+/// Where incoming packs are written and checked before they join the object store.
+pub fn quarantine_dir(repo: git.Repo) -> str {
+    std.path.join(repo.common_dir, "gitd/tmp")
+}
