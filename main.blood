@@ -6,6 +6,12 @@ usage: gitd <command> [--root DIR]
   init <repo>      create an empty repository
   repos            list repositories
   serve            run the server on this machine
+  worker ...       start, resume and close workers and their checkouts
+  secret ...       store secrets and run commands with them
+  sync ...         keeper-to-keeper replication
+  publish ...      send finished branches to GitHub or another remote
+
+Run `gitd <command> help` for details.
 """
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
@@ -17,8 +23,11 @@ priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
     let words: Vec<str> = []
     let argv = std.os.args()
     let i: u64 = 0
+    // Everything after `--` belongs to the command being run, including its own `--root`.
+    let ours = true
     while i < argv.len() {
-        if argv[i] == "--root" {
+        if argv[i] == "--" { ours = false }
+        if ours && argv[i] == "--root" {
             if i + 1 >= argv.len() { return .None }
             root = argv[i + 1].clone()
             i += 1
