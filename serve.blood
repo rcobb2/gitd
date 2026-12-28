@@ -210,12 +210,10 @@ priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoE
     std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 256 })?
 }
 
-pub fn run(root: str)
+pub fn run(root: str, watched: std.sys.SignalWatcher)
     needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { gitd.Error, std.sys.IoError } {
     let cfg = gitd.config.load(root)?
-    let watched = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    defer { let _ = try std.sys.Signals.close(move watched) }
     let local = listen(cfg.local_port)?
     defer std.sys.Net.close_quiet(move local)
     let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")

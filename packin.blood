@@ -8,6 +8,7 @@ priv const MAX_COMPRESSED_BYTES: u64 = gitd.objread.MAX_COMPRESSED_BYTES
 priv const MAX_DELTA_DEPTH: u64 = gitd.objread.MAX_DELTA_DEPTH
 priv const WINDOW_BYTES: u64 = 65_536
 priv const STAGING_ATTEMPTS: u64 = 64
+priv const KEEP_TRIES: u64 = 100
 
 pub struct Ingested {
     pub pack_path: str
@@ -81,6 +82,34 @@ pub fn install(repo: git.Repo, move i: Ingested)
     std.sys.Fs.rename(i.pack_path, path_in(dir, "${stem}.pack"))?
     std.sys.Fs.rename(i.idx_path, path_in(dir, "${stem}.idx"))?
     if i.durable { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+}
+
+/// `install` under a `.keep` file, which stops `git repack -d` deleting the pack while no ref
+/// reaches it yet. The caller removes the returned file after updating refs. `.None` means a
+/// keep that is not ours already covers the pack.
+pub fn install_kept(repo: git.Repo, move i: Ingested) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = repo.packs_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let keep = path_in(dir, "pack-${i.hash.to_hex()}.keep")
+    let mine = create_keep(keep)?
+    errdefer { if mine { let _ = try std.sys.Fs.remove(keep) } }
+    install(repo, move i)?
+    if mine { .Some(keep) } else { .None }
+}
+
+// The same pack may be arriving in another push, whose keep goes away when it finishes.
+priv fn create_keep(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..KEEP_TRIES {
+        try {
+            std.sys.Fs.close(std.sys.Fs.open(path, .CreateNew)?)?
+            return true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => std.time.sleep(std.time.millis(20)),
+            _ => ?,
+        }
+    }
+    false
 }
 
 /// Discards a staged pair, returning whether the quarantine directory was removed.
@@ -547,9 +576,9 @@ priv fn write_index(path: str, mut entries: Vec<Entry>, hash: [u8; 20], fsync: b
     let prior: Option<Resolved> = .None
     for e in entries {
         let .Some(obj) = e.resolved else { fail corrupt("unresolved pack object") }
-        if prior is .Some(old) && old.oid == obj.oid && (old.size != obj.size || old.kind != obj.kind) {
-            fail corrupt("conflicting objects in pack")
-        }
+        // As `git index-pack --strict`. Two copies are more than waste: when each copy's delta chain can
+        // lead to the other, a reader that looks the base up by name goes round forever.
+        if prior is .Some(old) && old.oid == obj.oid { fail corrupt("the same object appears twice in the pack") }
         for i in 0..20 { out.push_byte(obj.oid.byte(i)) }
         prior = .Some(obj)
     }

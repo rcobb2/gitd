@@ -2,7 +2,7 @@
 
 usage: python3 -I tests/e2e.py GITD_BINARY [REPO_TO_MIRROR ...]
 """
-import http.client, os, pathlib, random, shutil, signal, subprocess, sys, tempfile, time
+import hashlib, http.client, os, pathlib, random, shutil, signal, subprocess, sys, tempfile, time, zlib
 
 GITD = os.path.abspath(sys.argv[1]); MIRRORS = [os.path.abspath(p) for p in sys.argv[2:]]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-e2e-")); ROOT = TMP / "root"; ROOT.mkdir()
@@ -90,6 +90,27 @@ def interrupted():
     w = TMP / "r0"; (w / "z").write_bytes(os.urandom(60 << 20)); git("add", "-A", cwd=w); git("commit", "-qm", "z", cwd=w)
     p = subprocess.Popen(["git", "push", "-q", "origin", "HEAD:cut"], cwd=w, env=ENV, stderr=subprocess.DEVNULL, start_new_session=True); time.sleep(1.2); os.killpg(p.pid, signal.SIGKILL); time.sleep(1.5)
     assert not list((bare("a") / "gitd/tmp").glob("*")); git("fsck", cwd=bare("a")); git("ls-remote", f"{URL}/a")
+def loose():
+    run(GITD, "init", "l"); git("clone", "-q", f"{URL}/l", "l1"); w = TMP / "l1"; commit(w, "f", "1\n"); git("push", "-q", "origin", "HEAD:main", cwd=w)
+    b = bare("l"); new = git("commit-tree", "main^{tree}", "-p", "main", "-m", "by stock git", cwd=b).strip(); git("update-ref", "refs/heads/main", new, cwd=b)
+    git("fetch", "-q", cwd=w); git("clone", "-q", f"{URL}/l", "l2"); assert git("rev-parse", "HEAD", cwd=TMP / "l2").strip() == new
+def repack_during_push():
+    w = TMP / "l1"; b = bare("l"); tip = commit(w, "k", "kept\n"); lock = b / "refs/heads/rp.lock"; lock.write_text(""); packs = lambda: set((b / "objects/pack").glob("*.pack")); before = packs()
+    p = subprocess.Popen(["git", "push", "-q", "origin", "HEAD:rp"], cwd=w, env=ENV, stderr=subprocess.DEVNULL)
+    while packs() == before and p.poll() is None: time.sleep(0.002)
+    git("repack", "-adq", cwd=b); lock.unlink(); assert p.wait() == 0; git("cat-file", "-e", tip, cwd=b); git("fsck", "--strict", cwd=b); assert not list((b / "objects/pack").glob("*.keep"))
+def delta_loop():
+    """Two objects stored as deltas of each other, one of them already in the repo, must not make it unreadable."""
+    b = bare("l"); victim = git("rev-parse", "main:f", cwd=b).strip(); old = b"1\n"
+    def entry(kind, size, rest): return bytes([kind << 4 | size]) + rest   # sizes under 16 only
+    def delta(base, src, dst): d = bytes([len(src), len(dst), len(dst)]) + dst; return entry(7, len(d), bytes.fromhex(base) + zlib.compress(d))
+    def oid(kind, data): return hashlib.sha1(b"%s %d\0" % (kind, len(data)) + data).hexdigest()
+    for i in range(6):
+        new = b"n%d\n" % i; body = b"PACK\0\0\0\2\0\0\0\2" + delta(victim, old, new) + delta(oid(b"blob", new), new, old); body += hashlib.sha1(body).digest()
+        line = f"{'0'*40} {oid(b'blob', new)} refs/tags/loop{i}\0report-status".encode()
+        r = http_("POST", "/l/git-receive-pack", {"Content-Type": "application/x-git-receive-pack-request"}, b"%04x" % (len(line) + 4) + line + b"0000" + body)[1]
+        assert b"unpack ok" not in r, r
+    assert git("cat-file", "blob", victim, cwd=b) == "1\n"; git("fsck", "--strict", cwd=b)
 def mirror(src):
     def go():
         n = "m" + str(MIRRORS.index(src)); git("clone", "-q", "--mirror", "--no-local", src, n + ".src"); s = TMP / (n + ".src"); run(GITD, "init", n)
@@ -103,7 +124,7 @@ def mirror(src):
 server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
 try:
     time.sleep(0.5)
-    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted): check(f.__name__, f)
+    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push, delta_loop): check(f.__name__, f)
     for m in MIRRORS: check("mirror " + os.path.basename(m), mirror(m))
     assert server.poll() is None, "server died"; print("     peak memory", [l for l in open(f"/proc/{server.pid}/status") if "VmHWM" in l][0].split()[1:])
     server.send_signal(signal.SIGTERM); assert server.wait(10) == 0; passed += 1

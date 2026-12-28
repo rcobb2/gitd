@@ -236,7 +236,7 @@ priv fn fetch(repo: git.Repo, args: Vec<str>)
     defer gitd.objread.Store.close(move store)
     if f.want.wants.is_empty() { fail gitd.Error.Protocol { msg: "fetch without wants" } }
     for id in f.want.wants {
-        if !has_object(mut store, id)? { fail gitd.Error.NotFound { msg: "not our ref ${id.to_hex()}" } }
+        if !present(mut store, id)? { fail gitd.Error.NotFound { msg: "not our ref ${id.to_hex()}" } }
     }
     let out = std.bytes.Bytes.new()
     if !f.done {
@@ -277,18 +277,16 @@ priv fn acknowledge(mut store: gitd.objread.Store, haves: Vec<git.Oid>, mut out:
     gitd.pkt.put_str(mut out, "acknowledgments\n")?
     let any = false
     for id in haves {
-        if has_object(mut store, id)? { any = true; gitd.pkt.put_str(mut out, "ACK ${id.to_hex()}\n")? }
+        if present(mut store, id)? { any = true; gitd.pkt.put_str(mut out, "ACK ${id.to_hex()}\n")? }
     }
     if !any { gitd.pkt.put_str(mut out, "NAK\n")? }
 }
 
-priv fn has_object(mut store: gitd.objread.Store, id: git.Oid) -> bool
+// `locate` answers only for packed objects, and stock git writes loose ones.
+priv fn present(mut store: gitd.objread.Store, id: git.Oid) -> bool
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if store.locate(id)?.is_some() { return true }
-    try {
-        let _ = store.read_header_snapshot(id)?
-        true
-    } catch {
+    try { let _ = store.read_header(id)?; true } catch {
         git.Error.ObjectNotFound => false,
         _ => ?,
     }
