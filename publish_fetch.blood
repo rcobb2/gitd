@@ -1,0 +1,278 @@
+// Fetching a remote into the keeper, and the periodic `tick`. Nothing here loses a commit.
+namespace gitd.publish
+
+// ---- fetching ------------------------------------------------------------------------------------
+
+/// Only this module writes these refs, and only under the repository lock, so a `.lock` file
+/// found there was left by a git that was killed.
+priv fn clear_stale_locks(dir: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 32 { return }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return,
+        _ => ?,
+    }
+    for e in entries {
+        if e.kind is .Dir { clear_stale_locks("$dir/${e.name}", depth + 1)? }
+        else if e.name.ends_with(".lock") { std.sys.Fs.remove("$dir/${e.name}")? }
+    }
+}
+
+priv fn fetch_tracking(site: Site, timeout_ns: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let r = site.remote
+    clear_stale_locks("${site.dir}/${tracking(r)}", 0)?
+    clear_stale_locks("${site.dir}/${sent_prefix(r)}", 0)?
+    let args: Vec<str> = ["fetch", "--no-tags", "--prune", "--no-write-fetch-head", "--no-recurse-submodules", "--quiet"]
+    for a in far_side(r, "upload-pack", "git-upload-pack") { args.push(a.clone()) }
+    for a in ["--end-of-options", r.url.clone(), "+refs/heads/*:${tracking(r)}/heads/*", "+refs/tags/*:${tracking(r)}/tags/*"] {
+        args.push(a.clone())
+    }
+    let done = network(site.dir, args, timeout_ns)?
+    if done.code != 0 { fail remote_failure(r, "fetching from", done.stderr) }
+}
+
+priv fn refs_of(site: Site) -> Vec<git.refs.Ref>
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    gitd.refs.list(site.repo, true)?
+}
+
+/// Binary search in the name-sorted list `refs.list` returns.
+priv fn lookup(all: Vec<git.refs.Ref>, name: str) -> Option<git.Oid> {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match all[mid].name.cmp(name) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return if all[mid].target is .Direct { oid } { .Some(oid) } else { .None },
+        }
+    }
+    .None
+}
+
+priv fn under(all: Vec<git.refs.Ref>, prefix: str) -> Vec<(str, git.Oid)> {
+    let out: Vec<(str, git.Oid)> = []
+    for r in all {
+        if !r.name.starts_with(prefix) { continue }
+        if r.target is .Direct { oid } { out.push((r.name[prefix.len()..r.name.len()].clone(), oid)) }
+    }
+    out
+}
+
+priv fn change(name: str, old: Option<git.Oid>, new: Option<git.Oid>) -> gitd.refs.Update {
+    gitd.refs.Update { name: name.clone(), old: old ?? git.Oid.zero(.Sha1), new: new ?? git.Oid.zero(.Sha1) }
+}
+
+/// The ref changes a fetch calls for. `plain` only creates and fast-forwards; `keeping` replaces or
+/// deletes, so the old value is kept.
+priv struct Changes {
+    plain: Vec<gitd.refs.Update> = [],
+    keeping: Vec<gitd.refs.Update> = [],
+    notes: Vec<str> = [],
+}
+
+/// Every commit on `tip` is on the remote branch or in something this keeper published.
+priv fn safe_to_follow(site: Site, tip: git.Oid, theirs: git.Oid) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let unsent = local_text(site.dir, ["rev-list", "--count", "$tip", "--not", "$theirs", glob(sent_prefix(site.remote))])?
+    count_of(unsent)? == 0
+}
+
+priv fn plan_branch(site: Site, all: Vec<git.refs.Ref>, branch: str, theirs: git.Oid, mut c: Changes)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let r = site.remote
+    let head = "refs/heads/$branch"
+    let conflict = "refs/heads/conflict/${r.name}/$branch"
+    let diverged: Option<git.Oid> = .None
+    match lookup(all, head) {
+        .None => if r.allows(branch) {
+            c.plain.push(change(head, .None, .Some(theirs)))
+            c.notes.push("imported $branch")
+        },
+        .Some(ours) => if ours != theirs {
+            if ancestor(site.dir, ours, theirs)? {
+                c.plain.push(change(head, .Some(ours), .Some(theirs)))
+                c.notes.push("fast-forwarded $branch")
+            } else if !ancestor(site.dir, theirs, ours)? {
+                if r.follow == .Remote && safe_to_follow(site, ours, theirs)? {
+                    c.keeping.push(change(head, .Some(ours), .Some(theirs)))
+                    c.notes.push("$branch now follows ${r.name}; the old tip $ours is kept")
+                } else {
+                    diverged = .Some(theirs)
+                    c.notes.push("$branch has diverged from ${r.name}: see conflict/${r.name}/$branch")
+                }
+            }
+        },
+    }
+    let current = lookup(all, conflict)
+    if current != diverged { c.keeping.push(change(conflict, current, diverged)) }
+}
+
+/// Brings the keeper's branches and tags in line with the tracking refs, never losing a commit.
+priv fn integrate(site: Site, now: i64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let r = site.remote
+    let all = refs_of(site)?
+    let c = Changes {}
+    let theirs = under(all, "${tracking(r)}/heads/")
+    for (branch, oid) in theirs {
+        if !reserved(branch) { plan_branch(site, all, branch, oid, mut c)? }
+    }
+    for (branch, oid) in under(all, "refs/heads/conflict/${r.name}/") {
+        if !theirs.any({ e => e.0 == branch }) {
+            c.keeping.push(change("refs/heads/conflict/${r.name}/$branch", .Some(oid), .None))
+        }
+    }
+    for (tag, oid) in under(all, "${tracking(r)}/tags/") {
+        match lookup(all, "refs/tags/$tag") {
+            .None => { c.plain.push(change("refs/tags/$tag", .None, .Some(oid))); c.notes.push("imported tag $tag") }
+            .Some(ours) => if ours != oid { c.notes.push("tag $tag differs on ${r.name}; tags are never moved") },
+        }
+    }
+    // Deletions first, so a removed conflict branch cannot block a new one with a clashing name.
+    apply(site, c.keeping, true, now, mut c.notes)?
+    apply(site, c.plain, false, now, mut c.notes)?
+    c.notes.clone()
+}
+
+priv fn apply(site: Site, updates: Vec<gitd.refs.Update>, keep: bool, now: i64, mut notes: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    if updates.is_empty() { return }
+    for result in gitd.refs.apply(site.repo, updates, keep, now)? {
+        if result is .Err(e) { notes.push("not updated (will retry): ${e.message()}") }
+    }
+}
+
+priv fn describe_io(kind: std.sys.IoKind, path: str) -> str {
+    if kind is .TimedOut { "the remote did not answer in time" } else { "$path: $kind" }
+}
+
+priv fn fetch_locked(site: Site, now: i64, timeout_ns: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    fetch_tracking(site, timeout_ns)?
+    integrate(site, now)?
+}
+
+/// `fetch_locked` with every failure turned into one kind, so that it can be recorded.
+priv fn fetch_flat(site: Site, now: i64, timeout_ns: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { gitd.Error }
+{
+    try {
+        fetch_locked(site, now, timeout_ns)?
+    } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => fail gitd.Error.Refused { msg },
+        std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: describe_io(kind, path) },
+        _ => fail gitd.Error.Corrupt { msg: "the repository could not be read" },
+    }
+}
+
+/// Fetches one repository's remote and applies the result, recording the outcome for `status` and
+/// the backoff of `tick`.
+priv fn fetch_recorded(site: Site, now: i64, timeout_ns: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, std.sys.IoError }
+{
+    let held = lock(site)?
+    defer std.sys.Fs.close_quiet(move held)
+    let got: Result<Vec<str>, gitd.Error> = try { fetch_flat(site, now, timeout_ns)? }
+    let state = load_state(site)?
+    state.last_attempt = now
+    match got {
+        .Ok(_) => {
+            state.last_fetch = now
+            state.failures = 0
+            state.error = ""
+            state.next_try = now + site.remote.fetch_seconds.to_i64()
+        }
+        .Err(e) => {
+            state.failures += 1
+            state.error = e.message()
+            state.next_try = now + backoff(site.remote, state.failures)
+        }
+    }
+    save_state(site, state)?
+    match got {
+        .Ok(notes) => notes.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// `gitd publish fetch <repo>`.
+pub fn fetch(root: str, repo: str, now: i64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    fetch_recorded(open_site(root, repo)?, now, net_ns())?
+}
+
+/// A repository whose periodic fetch is due.
+priv struct Due { repo: str, last_attempt: i64, broken: bool }
+
+priv fn due_sites(root: str, now: i64) -> Vec<Due>
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let due: Vec<Due> = []
+    for r in remotes(gitd.config.load(root)?)? {
+        if r.fetch_seconds == 0 { continue }
+        if !exists_repo(root, r.repo)? { continue }
+        let state = load_state(open_site(root, r.repo)?)?
+        if state.next_try <= now {
+            due.push(Due { repo: r.repo.clone(), last_attempt: state.last_attempt, broken: state.failures > 0 })
+        }
+    }
+    // The longest-waiting first, so one slow remote cannot starve the rest.
+    due.sort_by { (a: Due, b: Due) -> std.Ordering => a.last_attempt.cmp(b.last_attempt) }
+    due
+}
+
+/// Fetches one repository; a failure comes back as the line to log.
+priv fn tick_one(root: str, repo: str, now: i64, timeout_ns: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    try {
+        let _ = fetch_recorded(open_site(root, repo)?, now, timeout_ns)?
+        .None
+    } catch {
+        // Another process is fetching or publishing it right now.
+        gitd.Error.Conflict { .. } => .None,
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } => .Some(scrub(msg)),
+        std.sys.IoError { kind, path } => .Some(scrub(describe_io(kind, path))),
+        e => .Some("the repository could not be read: $e"),
+    }
+}
+
+/// Periodic fetches, for the server's scheduler to call with unix seconds. Never prompts, never
+/// fails, takes about two minutes at most, and backs off from a remote that does not work.
+pub fn tick(root: str, now: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let due: Vec<Due> = try {
+        due_sites(root, now)?
+    } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => { std.sys.Stdio.eprintln("gitd: publish: ${scrub(msg)}"); return },
+        _ => { std.sys.Stdio.eprintln("gitd: publish: cannot read the configuration or repositories"); return },
+    }
+    let started = std.sys.Clock.now()
+    for d in due {
+        let spent = std.sys.Clock.now() - started
+        if spent >= TICK_BUDGET_NS { return }
+        let failed = tick_one(root, d.repo, now, std.num.min(TICK_NET_NS, TICK_BUDGET_NS - spent))
+        // A remote that stays broken is logged when it breaks, not on every attempt.
+        if failed is .Some(msg) && !d.broken { std.sys.Stdio.eprintln("gitd: publish ${d.repo}: $msg") }
+    }
+}

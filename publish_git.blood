@@ -1,0 +1,211 @@
+// One configured repository: the two ways git is run on it, its lock, and its fetch state.
+namespace gitd.publish
+
+// ---- running git ---------------------------------------------------------------------------------
+
+/// One configured repository, opened.
+pub struct Site {
+    remote: Remote,
+    repo: git.Repo,
+    dir: str,
+}
+
+pub fn open_site(root: str, repo: str) -> Site
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    if !gitd.repo.valid_name(repo) { fail gitd.Error.Refused { msg: "invalid repository name" } }
+    let all = remotes(gitd.config.load(root)?)?
+    let .Some(i) = position(all, repo) else {
+        fail gitd.Error.NotFound { msg: "no remote for $repo: add `remote.$repo = <url>` to <root>/config" }
+    }
+    let opened = gitd.repo.open(root, repo)?
+    Site { remote: all[i].clone(), dir: opened.common_dir.clone(), repo: opened }
+}
+
+/// A config line may name a repository that has not been created yet.
+pub fn exists_repo(root: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$root/repos/$name.git")?
+}
+
+priv fn tracking(r: Remote) -> str { "refs/gitd/remote/${r.name}" }
+
+priv fn sent_prefix(r: Remote) -> str { "refs/gitd/sent/${r.name}" }
+
+priv fn glob(prefix: str) -> str { "--glob=$prefix" }
+
+/// Git on this repository alone: no user configuration, no replace refs, no lazy fetches.
+priv fn local(dir: str, args: Vec<str>) -> gitd.gitcmd.Finished
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let env: Vec<str> = [
+        "GIT_DIR=$dir", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
+    ]
+    gitd.gitcmd.exec(dir, args, env, gitd.gitcmd.LOCAL_TIMEOUT_NS, MAX_LIST_BYTES)?
+}
+
+/// Stdout of a local command that must succeed and fit in memory.
+priv fn local_text(dir: str, args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let done = local(dir, args)?
+    if done.truncated { fail gitd.Error.Refused { msg: "too much to check at once: publish an earlier commit first" } }
+    if done.code != 0 { fail gitd.gitcmd.failure(args, done) }
+    std.sys.decode_utf8_lossy(done.stdout)
+}
+
+priv fn count_of(text: str) -> u64 fails { gitd.Error } {
+    try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed => fail gitd.Error.Corrupt { msg: "unexpected output from git" },
+        std.Overflow => fail gitd.Error.Corrupt { msg: "unexpected output from git" },
+    }
+}
+
+priv fn ancestor(dir: str, a: git.Oid, b: git.Oid) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["merge-base", "--is-ancestor", "$a", "$b"]
+    let done = local(dir, args)?
+    if done.code > 1 { fail gitd.gitcmd.failure(args, done) }
+    done.code == 0
+}
+
+priv fn sq(word: str) -> str { "'${std.text.join(word.split("'"), "'\\''")}'" }
+
+/// The user's own ssh command, told never to prompt and to give up on a dead connection.
+priv fn ssh_command(dir: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let base: Option<str> = std.sys.Env.var("GIT_SSH_COMMAND")
+    if base is .None {
+        let found = gitd.gitcmd.exec(dir, ["config", "--get", "core.sshCommand"], ["GIT_DIR=$dir"],
+            gitd.gitcmd.LOCAL_TIMEOUT_NS, 4096)?
+        if found.code == 0 { base = .Some(std.sys.decode_utf8_lossy(found.stdout).trim()) }
+    }
+    let program = sq(std.sys.Env.var("GIT_SSH") ?? "ssh")
+    "${base ?? program} -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+}
+
+/// Git talking to the remote with the user's configuration and credentials, but nothing that can
+/// prompt, run a helper transport, add refs to the command, or wait for ever.
+priv fn network(dir: str, args: Vec<str>, timeout_ns: u64) -> gitd.gitcmd.Finished
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let env: Vec<str> = [
+        "GIT_DIR=$dir", "GIT_ASKPASS=", "SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=never",
+        "GCM_INTERACTIVE=never", "GIT_ALLOW_PROTOCOL=https:ssh:file:http", "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_SSH_COMMAND=${ssh_command(dir)?}",
+    ]
+    let all: Vec<str> = []
+    for setting in [
+        "http.lowSpeedLimit=1000", "http.lowSpeedTime=60", "gc.auto=0", "maintenance.auto=false",
+        "push.followTags=false", "push.gpgSign=false", "push.recurseSubmodules=no", "push.pushOption=",
+        "fetch.prune=false", "fetch.pruneTags=false", "credential.interactive=false", "color.ui=false",
+    ] {
+        all.push("-c")
+        all.push(setting.clone())
+    }
+    for a in args { all.push(a.clone()) }
+    gitd.gitcmd.exec(dir, all, env, timeout_ns, MAX_NETWORK_OUTPUT)?
+}
+
+/// Git hands its `-c` settings to the far side of a `file:` remote, where `core.hooksPath` would
+/// switch off that repository's own hooks. This drops them there; other transports never see them.
+pub fn far_side(r: gitd.publish.Remote, option: str, program: str) -> Vec<str> {
+    if !r.url.starts_with("file://") { return [] }
+    ["--$option=env -u GIT_CONFIG_PARAMETERS $program"]
+}
+
+priv fn net_ns() -> u64 needs { std.sys.Env } {
+    let seconds: u64 = NET_SECONDS
+    if std.sys.Env.var("GITD_NET_TIMEOUT") is .Some(text) {
+        let parsed: u64 = try { std.num.parse_u64(text)? } catch {
+            std.Malformed => 0,
+            std.Overflow => 0,
+        }
+        if parsed > 0 && parsed < 86_400 { seconds = parsed }
+    }
+    seconds * 1_000_000_000
+}
+
+priv fn remote_failure(r: Remote, what: str, stderr: str) -> gitd.Error {
+    let why = scrub(stderr)
+    if why.len() > MAX_REPORTED { why = why[why.floor_char_boundary(why.len() - MAX_REPORTED)..why.len()].clone() }
+    let low = std.text.ascii_lower_str(why)
+    let auth = low.contains("terminal prompts disabled") || low.contains("authentication failed")
+        || low.contains("permission denied") || low.contains("could not read username")
+        || low.contains("unable to get password")
+    let hint = if auth { "\ngitd never prompts: set up a git credential helper or an ssh key for this user" } else { "" }
+    gitd.Error.Refused { msg: "$what ${scrub(r.url)} failed:\n$why$hint" }
+}
+
+// ---- locking and state -----------------------------------------------------------------------
+
+/// Makes the caller the only publish or fetch of this repository on this machine until it closes
+/// the returned descriptor. It is an `flock`, so a killed process leaves nothing behind.
+pub fn lock(site: Site) -> std.os.Fd needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${site.dir}/gitd")?
+    let fd = std.sys.Fs.open("${site.dir}/gitd/publish.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let got: Result<(), std.sys.IoError> = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)? }
+    if got is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock {
+            fail gitd.Error.Conflict { msg: "another publish or fetch of ${site.remote.repo} is running; try again in a moment" }
+        }
+        fail e.clone()
+    }
+    fd
+}
+
+/// What the last attempts to reach a remote did.
+pub struct State {
+    last_fetch: i64 = 0,
+    last_attempt: i64 = 0,
+    failures: u64 = 0,
+    next_try: i64 = 0,
+    error: str = "",
+}
+
+priv fn state_path(site: Site) -> str { "${site.dir}/gitd/publish-${site.remote.name}.state" }
+
+priv fn number(text: str) -> i64 {
+    try { std.num.parse_i64(text)? } catch {
+        std.Malformed => 0,
+        std.Overflow => 0,
+    }
+}
+
+pub fn load_state(site: Site) -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = State {}
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(state_path(site), MAX_STATE_BYTES)?
+    } catch {
+        std.sys.IoError { kind: .NotFound | .Invalid, .. } => return state,
+        _ => ?,
+    }
+    for line in std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw)).lines() {
+        let cut = index_of(line, " ") ?? line.len()
+        if cut >= line.len() { continue }
+        let key = line[0..cut]
+        let value = line[cut + 1..line.len()].clone()
+        if key == "last_fetch" { state.last_fetch = number(value) }
+        else if key == "last_attempt" { state.last_attempt = number(value) }
+        else if key == "failures" { state.failures = std.num.max(number(value), 0).to_u64() }
+        else if key == "next_try" { state.next_try = number(value) }
+        else if key == "error" { state.error = value }
+    }
+    state
+}
+
+priv fn save_state(site: Site, s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let error = std.text.join(scrub(s.error).split("\n"), " | ")
+    if error.len() > MAX_REPORTED { error = error[0..error.floor_char_boundary(MAX_REPORTED)].clone() }
+    let text = "last_fetch ${s.last_fetch}\nlast_attempt ${s.last_attempt}\nfailures ${s.failures}\n"
+    text.push("next_try ${s.next_try}\nerror $error\n")
+    std.sys.Fs.make_dir_all("${site.dir}/gitd")?
+    std.sys.Fs.write_durable(state_path(site), std.bytes.of_str(text), .Stable)?
+}
+
+priv fn backoff(r: Remote, failures: u64) -> i64 {
+    let base = std.num.max(r.fetch_seconds, 60)
+    let shift = std.num.min(failures, 8)
+    std.num.min(base << shift, MAX_BACKOFF_SECONDS.to_u64()).to_i64()
+}

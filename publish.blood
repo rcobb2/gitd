@@ -1,0 +1,589 @@
+// The bridge from a keeper to an external Git host, run through the installed git so the user's
+// own credentials apply. Nothing here forces: a push goes out only after the remote value is shown
+// to be an ancestor of ours, and is compare-and-swapped against that value.
+//
+// Local refs:  refs/gitd/remote/<name>/{heads,tags}/*   what the remote had at the last fetch
+//              refs/gitd/sent/<name>/<oid>              tips this keeper has published
+//              refs/heads/conflict/<name>/<branch>      the remote's side of a divergence
+namespace gitd.publish
+
+const DEFAULT_NAME: str = "origin"
+const DEFAULT_FETCH_SECONDS: u64 = 300
+const MAX_FETCH_SECONDS: u64 = 2_592_000
+const MAX_URL_BYTES: u64 = 2048
+const MAX_NAME_BYTES: u64 = 100
+const MAX_PATTERNS: u64 = 64
+
+/// Interactive network commands; `GITD_NET_TIMEOUT` (seconds) overrides it.
+const NET_SECONDS: u64 = 1800
+const TICK_NET_NS: u64 = 60_000_000_000u64
+const TICK_BUDGET_NS: u64 = 120_000_000_000u64
+const SCAN_BUDGET_NS: u64 = 900_000_000_000u64
+const MAX_BACKOFF_SECONDS: i64 = 21_600
+
+const WARN_FILE_BYTES: u64 = 52_428_800
+const MAX_FILE_BYTES: u64 = 104_857_600
+pub const CONFIRM_COMMITS: u64 = 50
+const MAX_NAMED_REFS: u64 = 256
+const MAX_LIST_BYTES: u64 = 67_108_864
+const CHUNK_COMMITS: u64 = 400
+const CHUNK_BLOBS: u64 = 200
+const MAX_FINDINGS: u64 = 100
+const MAX_LARGE_FILES: u64 = 1000
+const MAX_STATE_BYTES: u64 = 8192
+const MAX_NETWORK_OUTPUT: u64 = 16_777_216
+const MAX_REPORTED: u64 = 1500
+
+const KEY_PATTERNS: [str; 8] = [
+    "-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----",
+    "AGE-SECRET-KEY-1[0-9A-Z]{50}",
+    "PuTTY-User-Key-File-[0-9]:",
+    "(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}",
+    "github_pat_[A-Za-z0-9_]{60}",
+    "AKIA[0-9A-Z]{16}",
+    "xox[abprs]-[0-9]{6,}-[0-9A-Za-z-]{10,}",
+    "(sk-ant-|tskey-[a-z]+-|glpat-|npm_)[A-Za-z0-9_-]{20,}",
+]
+
+const TOKEN_PREFIXES: [str; 12] = [
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "sk-ant-",
+    "tskey-", "AKIA",
+]
+
+// ---- publishing ------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct RefPlan {
+    name: str,
+    /// `new`, `update`, `up-to-date`, `behind`, `diverged` or `tag-moved`.
+    status: str,
+    old: str,
+    new: str,
+    ahead: u64 = 0,
+    behind: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Report {
+    repo: str,
+    remote: str,
+    url: str,
+    refs: Vec<RefPlan> = [],
+    commit_count: u64 = 0,
+    commits: Vec<Commit> = [],
+    problems: Vec<Finding> = [],
+    warnings: Vec<Finding> = [],
+    notes: Vec<str> = [],
+    dry_run: bool = false,
+    /// Publishing this needs `--yes` or an answer at a terminal.
+    confirm: bool = false,
+    pushed: bool = false,
+    error: str = "",
+}
+
+/// What a publish would do, and the repository it would do it to.
+pub struct Plan { site: Site, report: Report }
+
+pub fn Report.sends(r: Report) -> bool {
+    r.refs.any({ p => p.status == "new" || p.status == "update" })
+}
+
+/// The full ref name a command-line word stands for, checked against what may be published.
+priv fn resolve_name(r: Remote, all: Vec<git.refs.Ref>, word: str) -> str fails { gitd.Error } {
+    let name = word.clone()
+    if !word.starts_with("refs/") {
+        let branch = lookup(all, "refs/heads/$word") is .Some(_)
+        let tag = lookup(all, "refs/tags/$word") is .Some(_)
+        if reserved(word) { name = "refs/heads/$word" }
+        else if branch && tag { fail gitd.Error.Refused { msg: "$word is both a branch and a tag: give refs/heads/$word or refs/tags/$word" } }
+        else if branch { name = "refs/heads/$word" }
+        else if tag { name = "refs/tags/$word" }
+        else { fail gitd.Error.NotFound { msg: "no branch or tag called ${scrub(word)}" } }
+    }
+    if name.starts_with("refs/heads/") {
+        let branch = name[11..name.len()].clone()
+        if reserved(branch) { fail gitd.Error.Refused { msg: "$branch: agent/* and conflict/* branches are never published" } }
+        if !r.allows(branch) {
+            fail gitd.Error.Refused { msg: "$branch may not be published: add it to remote.${r.repo}.branches" }
+        }
+    } else if !name.starts_with("refs/tags/") {
+        fail gitd.Error.Refused { msg: "${scrub(name)}: only branches and tags can be published" }
+    }
+    if !gitd.refs.valid_ref_name(name) || lookup(all, name) is .None {
+        fail gitd.Error.NotFound { msg: "no such ref: ${scrub(name)}" }
+    }
+    name
+}
+
+priv fn compare(site: Site, name: str, ours: git.Oid, theirs: Option<git.Oid>) -> RefPlan
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = RefPlan { name: name.clone(), status: "new", old: "", new: "$ours" }
+    let .Some(there) = theirs else { return out }
+    out.old = "$there"
+    if there == ours { out.status = "up-to-date" }
+    else if name.starts_with("refs/tags/") { out.status = "tag-moved" }
+    else {
+        let sides = local_text(site.dir, ["rev-list", "--left-right", "--count", "$ours...$there", "--"])?.trim().split("\t")
+        if sides.len() != 2 { fail gitd.Error.Corrupt { msg: "unexpected output from git" } }
+        out.ahead = count_of(sides[0])?
+        out.behind = count_of(sides[1])?
+        out.status = if ancestor(site.dir, there, ours)? { "update" }
+            else if ancestor(site.dir, ours, there)? { "behind" }
+            else { "diverged" }
+    }
+    out
+}
+
+priv fn explain(root: str, site: Site, p: RefPlan) -> str needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let r = site.remote
+    let port = gitd.config.load(root)?.local_port
+    if p.status == "behind" {
+        return "${p.name}: ${r.name} is ${p.behind} commit(s) ahead of this keeper, so there is nothing to send.\n  gitd publish fetch ${r.repo}    # bring them in"
+    }
+    if p.status == "tag-moved" {
+        return "${p.name}: ${r.name} already has a different tag of this name; tags are never moved. Publish it under a new name."
+    }
+    let branch = p.name[11..p.name.len()].clone()
+    let text = "${p.name} has diverged from ${r.name}: ${p.ahead} commit(s) here are not there, and ${p.behind} there are not here."
+    text.push(" Nothing was sent. To combine them:")
+    text.push("\n  gitd publish fetch ${r.repo}      # their side becomes conflict/${r.name}/$branch")
+    text.push("\n  git clone http://localhost:$port/${r.repo}.git work && cd work")
+    text.push("\n  git switch $branch && git merge origin/conflict/${r.name}/$branch    # or git rebase")
+    text.push("\n  git push origin $branch")
+    text.push("\n  gitd publish ${r.repo} $branch")
+    text
+}
+
+priv fn plan_locked(root: str, site: Site, words: Vec<str>, allow_secrets: bool) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let r = site.remote
+    let report = Report { repo: r.repo.clone(), remote: r.name.clone(), url: scrub(r.url) }
+    // Refuse what can never be sent before going to the network.
+    let before = refs_of(site)?
+    let names: Vec<str> = []
+    for w in words {
+        let name = resolve_name(r, before, w)?
+        if !names.any({ n => n == name }) { names.push(name) }
+    }
+    fetch_tracking(site, net_ns())?
+    let all = refs_of(site)?
+    let tips: Vec<str> = []
+    let refusals: Vec<str> = []
+    for name in names {
+        let .Some(ours) = lookup(all, name) else { fail gitd.Error.Conflict { msg: "$name disappeared; try again" } }
+        let is_tag = name.starts_with("refs/tags/")
+        if is_tag && local_text(site.dir, ["cat-file", "-t", "$ours^{}"])?.trim() != "commit" {
+            fail gitd.Error.Refused { msg: "$name: a tag that does not point at a commit cannot be checked or published" }
+        }
+        let there = if is_tag { "${tracking(r)}/tags/${name[10..name.len()]}" }
+            else { "${tracking(r)}/heads/${name[11..name.len()]}" }
+        let p = compare(site, name, ours, lookup(all, there))?
+        if p.status == "new" || p.status == "update" {
+            tips.push(p.new.clone())
+            if is_tag && marked(local_text(site.dir, ["cat-file", "-p", "$ours"])?) {
+                report.problems.push(Finding { commit: p.new.clone(), path: "(tag message)", kind: "secret", detail: "contains a private key" })
+            }
+        } else if p.status != "up-to-date" {
+            refusals.push(explain(root, site, p)?)
+        }
+        report.refs.push(p)
+    }
+    let found = scan(site, tips)?
+    report.commit_count = found.count
+    report.commits = found.commits.clone()
+    for f in found.problems { report.problems.push(f.clone()) }
+    report.warnings = found.warnings.clone()
+    if allow_secrets { allow(mut report) }
+    report.confirm = report.commit_count > CONFIRM_COMMITS || report.refs.any({ p => p.status == "new" })
+    if !refusals.is_empty() { report.error = std.text.join(refusals, "\n\n") }
+    else if !report.problems.is_empty() { report.error = blocked(report.problems) }
+    report
+}
+
+/// `--allow-secrets` turns secret findings into warnings; the size limit is the host's.
+priv fn allow(mut report: Report) {
+    let kept: Vec<Finding> = []
+    for f in report.problems {
+        if f.kind == "secret" { report.warnings.push(f.clone()) } else { kept.push(f.clone()) }
+    }
+    report.problems = kept
+}
+
+priv fn blocked(problems: Vec<Finding>) -> str {
+    let text = "refusing to publish:"
+    for f in problems {
+        text.push("\n  ${f.commit[0..12]} ${f.path}: ${f.detail}")
+    }
+    if problems.any({ f => f.kind == "secret" }) {
+        text.push("\nRemove it from those commits (and replace the secret), or pass --allow-secrets if it is safe to make public.")
+    }
+    if problems.any({ f => f.kind == "large-file" }) {
+        text.push("\nFiles over 100 MB must be removed from the history before the remote will accept it.")
+    }
+    text
+}
+
+/// Refreshes the remote's refs and works out what publishing `words` would send.
+pub fn plan(root: str, repo: str, words: Vec<str>, allow_secrets: bool) -> Plan
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    if words.is_empty() || words.len() > MAX_NAMED_REFS { fail gitd.Error.Refused { msg: "name the branches or tags to publish" } }
+    let site = open_site(root, repo)?
+    let held = lock(site)?
+    defer std.sys.Fs.close_quiet(move held)
+    let report = plan_locked(root, site, words, allow_secrets)?
+    Plan { site, report }
+}
+
+/// The reason given for each rejected ref in `push --porcelain` output.
+priv fn rejections(porcelain: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in porcelain.lines() {
+        let fields = line.split("\t")
+        if fields.len() < 3 || fields[0] != "!" { continue }
+        let colon = index_of(fields[1], ":") ?? 0
+        out.push((fields[1][colon + 1..fields[1].len()].clone(), scrub(fields[2])))
+    }
+    out
+}
+
+priv fn lost_race(reason: str) -> bool {
+    for sign in [
+        "stale info", "fetch first", "non-fast-forward", "failed to lock", "cannot lock ref",
+        "failed to update ref", "reference already exists", "incorrect old value", "remote ref updated",
+    ] {
+        if reason.contains(sign) { return true }
+    }
+    false
+}
+
+priv fn push_error(r: Remote, rejected: Vec<(str, str)>, stderr: str) -> str {
+    let remote_said = ""
+    for line in scrub(stderr).lines() {
+        if line.starts_with("remote:") { remote_said.push("\n  $line") }
+    }
+    let listed = ""
+    for (name, reason) in rejected { listed.push("\n  $name: $reason") }
+    let hooked = rejected.any({ e => e.1.contains("hook declined") })
+    if !hooked && (rejected.any({ e => lost_race(e.1) }) || lost_race(stderr)) {
+        return "${r.name} changed while publishing, so the push was not accepted. Nothing was lost; run the same publish again.$listed"
+    }
+    if rejected.is_empty() { return remote_failure(r, "pushing to", stderr).message() }
+    "${r.name} rejected the push:$listed$remote_said"
+}
+
+priv fn push_args(r: Remote, sending: Vec<RefPlan>, atomic: bool) -> Vec<str> {
+    let args: Vec<str> = ["push", "--porcelain", "--no-verify", "--no-follow-tags"]
+    if atomic { args.push("--atomic") }
+    // Compare-and-swap against what was just checked; an empty value means "must not exist".
+    // Ancestry was verified first, so this can never rewrite what the remote has.
+    for p in sending { args.push("--force-with-lease=${p.name}:${p.old}") }
+    for a in far_side(r, "receive-pack", "git-receive-pack") { args.push(a.clone()) }
+    args.push("--end-of-options")
+    args.push(r.url.clone())
+    // The checked object, not the ref: a commit that arrived meanwhile has not been looked at.
+    for p in sending { args.push("${p.new}:${p.name}") }
+    args
+}
+
+/// Remembers the published tips, dropping records that a newer one already contains.
+priv fn record_sent(site: Site, sending: Vec<RefPlan>, now: i64, mut notes: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let prefix = sent_prefix(site.remote)
+    let all = refs_of(site)?
+    let add: Vec<gitd.refs.Update> = []
+    for p in sending {
+        let name = "$prefix/${p.new}"
+        let .Some(oid) = git.Oid.try_from_hex(std.bytes.of_str(p.new)) else { continue }
+        if lookup(all, name) is .None && !add.any({ u => u.name == name }) { add.push(change(name, .None, .Some(oid))) }
+    }
+    apply(site, add, false, now, mut notes)?
+    for p in sending {
+        if !p.name.starts_with("refs/heads/") { continue }
+        let older = local_text(site.dir, ["for-each-ref", "--merged=${p.new}", "--format=%(objectname)", prefix.clone()])?
+        let drop: Vec<gitd.refs.Update> = []
+        for id in lines_of(older) {
+            let .Some(oid) = git.Oid.try_from_hex(std.bytes.of_str(id)) else { continue }
+            if id != p.new { drop.push(change("$prefix/$id", .Some(oid), .None)) }
+        }
+        apply(site, drop, false, now, mut notes)?
+    }
+}
+
+/// Makes the tracking refs match what the remote now holds.
+priv fn record_pushed(site: Site, sending: Vec<RefPlan>, now: i64, mut notes: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let r = site.remote
+    record_sent(site, sending, now, mut notes)?
+    let all = refs_of(site)?
+    let updates: Vec<gitd.refs.Update> = []
+    for p in sending {
+        let is_tag = p.name.starts_with("refs/tags/")
+        let from: u64 = if is_tag { 10 } else { 11 }
+        let short: str = p.name[from..p.name.len()].clone()
+        let name = "${tracking(r)}/${if is_tag { "tags" } else { "heads" }}/$short"
+        let current = lookup(all, name)
+        let new = git.Oid.try_from_hex(std.bytes.of_str(p.new))
+        if current != new { updates.push(change(name, current, new)) }
+        if !is_tag {
+            let conflict = "refs/heads/conflict/${r.name}/$short"
+            if lookup(all, conflict) is .Some(old) { apply(site, [change(conflict, .Some(old), .None)], true, now, mut notes)? }
+        }
+    }
+    apply(site, updates, false, now, mut notes)?
+}
+
+priv fn send_locked(site: Site, report: Report, now: i64) -> (bool, str, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let r = site.remote
+    let notes: Vec<str> = []
+    let sending: Vec<RefPlan> = []
+    let present: Vec<RefPlan> = []
+    for p in report.refs {
+        let one = RefPlan { name: p.name.clone(), status: p.status.clone(), old: p.old.clone(), new: p.new.clone() }
+        if p.status == "up-to-date" { present.push(one) } else { sending.push(one) }
+    }
+    // Already on the remote counts as sent, so that `follow = remote` can rely on it.
+    record_sent(site, present, now, mut notes)?
+    if sending.is_empty() { return (false, "", notes) }
+    let done = network(site.dir, push_args(r, sending, true), net_ns())?
+    if done.code != 0 && done.stderr.contains("does not support --atomic") {
+        notes.push("${r.name} cannot update several refs atomically")
+        done = network(site.dir, push_args(r, sending, false), net_ns())?
+    }
+    let output = std.sys.decode_utf8_lossy(done.stdout)
+    let rejected = rejections(output)
+    if done.code == 0 {
+        record_pushed(site, sending, now, mut notes)?
+        return (true, "", notes)
+    }
+    // Without atomic support some refs may have gone through; keep track of those.
+    let accepted: Vec<RefPlan> = []
+    for line in output.lines() {
+        let fields = line.split("\t")
+        if fields.len() < 3 || fields[0] == "!" || !output.contains("Done") { continue }
+        for p in sending {
+            if fields[1].ends_with(":${p.name}") {
+                accepted.push(RefPlan { name: p.name.clone(), status: p.status.clone(), old: p.old.clone(), new: p.new.clone() })
+                notes.push("${p.name} was published")
+            }
+        }
+    }
+    if !accepted.is_empty() { record_pushed(site, accepted, now, mut notes)? }
+    (false, push_error(r, rejected, done.stderr), notes)
+}
+
+/// Pushes what `plan` found, and nothing that has not been checked.
+pub fn send(move p: Plan, now: i64) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let Plan { site, report } = move p
+    if !report.error.is_empty() { return report }
+    let held = lock(site)?
+    defer std.sys.Fs.close_quiet(move held)
+    let (pushed, error, notes) = send_locked(site, report, now)?
+    report.pushed = pushed
+    report.error = error
+    report.notes = notes
+    report
+}
+
+// ---- status ------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct BranchStatus {
+    name: str,
+    /// `same`, `ahead`, `behind`, `diverged`, `keeper-only` or `remote-only`.
+    state: str,
+    ahead: u64 = 0,
+    behind: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct RepoStatus {
+    repo: str,
+    remote: str,
+    url: str,
+    follow: str,
+    last_fetch: i64,
+    last_attempt: i64,
+    failures: u64,
+    error: str,
+    branches: Vec<BranchStatus>,
+    /// Tags whose value differs from the remote's.
+    moved_tags: Vec<str>,
+}
+
+priv fn branch_status(site: Site, name: str, ours: Option<git.Oid>, theirs: Option<git.Oid>) -> BranchStatus
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = BranchStatus { name: name.clone(), state: "same" }
+    let .Some(a) = ours else { out.state = "remote-only"; return out }
+    let .Some(b) = theirs else { out.state = "keeper-only"; return out }
+    if a == b { return out }
+    let p = compare(site, "refs/heads/$name", a, .Some(b))?
+    out.ahead = p.ahead
+    out.behind = p.behind
+    out.state = if p.status == "update" { "ahead" } else { p.status.clone() }
+    out
+}
+
+priv fn repo_status(site: Site) -> RepoStatus
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let r = site.remote
+    let all = refs_of(site)?
+    let names: Vec<str> = []
+    for (b, _) in under(all, "${tracking(r)}/heads/") { if !reserved(b) { names.push(b.clone()) } }
+    for (b, _) in under(all, "refs/heads/") { if r.allows(b) { names.push(b.clone()) } }
+    let branches: Vec<BranchStatus> = []
+    for b in sorted_unique(mut names) {
+        branches.push(branch_status(site, b, lookup(all, "refs/heads/$b"), lookup(all, "${tracking(r)}/heads/$b"))?)
+    }
+    let moved: Vec<str> = []
+    for (t, oid) in under(all, "${tracking(r)}/tags/") {
+        if lookup(all, "refs/tags/$t") is .Some(ours) && ours != oid { moved.push(t.clone()) }
+    }
+    let s = load_state(site)?
+    RepoStatus {
+        repo: r.repo.clone(), remote: r.name.clone(), url: scrub(r.url),
+        follow: if r.follow == .Remote { "remote" } else { "keeper" },
+        last_fetch: s.last_fetch, last_attempt: s.last_attempt, failures: s.failures, error: s.error.clone(),
+        branches, moved_tags: moved,
+    }
+}
+
+/// How each configured repository stood at the last fetch. Does not go to the network.
+pub fn status(root: str, only: Option<str>) -> Vec<RepoStatus>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let out: Vec<RepoStatus> = []
+    if only is .Some(repo) {
+        out.push(repo_status(open_site(root, repo)?)?)
+        return out
+    }
+    for r in remotes(gitd.config.load(root)?)? {
+        if exists_repo(root, r.repo)? { out.push(repo_status(open_site(root, r.repo)?)?) }
+    }
+    out
+}
+
+// ---- import ----------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Imported {
+    repo: str,
+    branches: u64,
+    tags: u64,
+    /// The line to add to `<root>/config` so that the new repository keeps up with its remote.
+    config: str,
+}
+
+/// The repository name a URL suggests.
+pub fn name_from_url(url: str) -> Option<str> {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let from = end
+    while from > 0 && url.byte(from - 1) != '/' && url.byte(from - 1) != ':' { from -= 1 }
+    let name: str = url[from..end].clone()
+    if name.ends_with(".git") { name = name[0..name.len() - 4].clone() }
+    if gitd.repo.valid_name(name) { .Some(name) } else { .None }
+}
+
+priv fn default_branch(site: Site) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let done = network(site.dir, ["ls-remote", "--symref", "--end-of-options", site.remote.url.clone(), "HEAD"], net_ns())?
+    if done.code != 0 { return .None }
+    for line in std.sys.decode_utf8_lossy(done.stdout).lines() {
+        if line.starts_with("ref: refs/heads/") && line.ends_with("\tHEAD") {
+            return .Some(line[16..line.len() - 5].clone())
+        }
+    }
+    .None
+}
+
+priv fn import_into(site: Site, now: i64) -> (u64, u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    fetch_tracking(site, net_ns())?
+    let all = refs_of(site)?
+    let updates: Vec<gitd.refs.Update> = []
+    let branches: u64 = 0
+    let tags: u64 = 0
+    for (b, oid) in under(all, "${tracking(site.remote)}/heads/") {
+        if reserved(b) { continue }
+        updates.push(change("refs/heads/$b", .None, .Some(oid)))
+        branches += 1
+    }
+    for (t, oid) in under(all, "${tracking(site.remote)}/tags/") {
+        updates.push(change("refs/tags/$t", .None, .Some(oid)))
+        tags += 1
+    }
+    let notes: Vec<str> = []
+    apply(site, updates, false, now, mut notes)?
+    if !notes.is_empty() { fail gitd.Error.Conflict { msg: std.text.join(notes, "; ") } }
+    if default_branch(site)? is .Some(b) && gitd.refs.valid_ref_name("refs/heads/$b") {
+        if lookup(refs_of(site)?, "refs/heads/$b") is .Some(_) {
+            std.sys.Fs.write_durable("${site.dir}/HEAD", std.bytes.of_str("ref: refs/heads/$b\n"), .Stable)?
+        }
+    }
+    (branches, tags)
+}
+
+priv fn import_flat(site: Site, now: i64) -> (u64, u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { gitd.Error }
+{
+    try {
+        let held = lock(site)?
+        defer std.sys.Fs.close_quiet(move held)
+        import_into(site, now)?
+    } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => fail gitd.Error.Refused { msg },
+        std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: describe_io(kind, path) },
+        _ => fail gitd.Error.Corrupt { msg: "the repository could not be read" },
+    }
+}
+
+/// Creates a keeper repository holding the branches and tags of an existing remote.
+pub fn import_repo(root: str, url: str, name: Option<str>, now: i64) -> Imported
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    if url_problem(url) is .Some(why) { fail gitd.Error.Refused { msg: why } }
+    let chosen: Option<str> = match name {
+        .Some(n) => .Some(n.clone()),
+        .None => name_from_url(url),
+    }
+    let .Some(repo) = chosen else {
+        fail gitd.Error.Refused { msg: "cannot take a repository name from this URL; give one" }
+    }
+    gitd.repo.init(root, repo)?
+    let opened = gitd.repo.open(root, repo)?
+    let remote = Remote { repo: repo.clone(), url: url.clone(), name: DEFAULT_NAME.clone(), follow: .Keeper,
+        branches: ["main", "master"], fetch_seconds: DEFAULT_FETCH_SECONDS }
+    let site = Site { remote, dir: opened.common_dir.clone(), repo: opened }
+    let got: Result<(u64, u64), gitd.Error> = try { import_flat(site, now)? }
+    match got {
+        .Ok((branches, tags)) => {
+            save_state(site, State { last_fetch: now, last_attempt: now })?
+            Imported { repo: repo.clone(), branches, tags, config: "remote.$repo = $url" }
+        }
+        .Err(e) => {
+            // Leave nothing half-made, unless somebody has pushed into it meanwhile.
+            if !refs_of(site)?.any({ r => r.name.starts_with("refs/heads/") }) { std.sys.Fs.remove_tree(site.dir)? }
+            fail e.clone()
+        }
+    }
+}

@@ -1,0 +1,239 @@
+// What the outgoing commits would make public: oversized files and credentials.
+namespace gitd.publish
+
+// ---- checking what would become public -------------------------------------------------------
+
+@derive(std.Json)
+pub struct Commit { oid: str, subject: str }
+
+/// Something in an outgoing commit that must not, or should perhaps not, be published.
+@derive(std.Json)
+pub struct Finding {
+    commit: str,
+    path: str,
+    /// `large-file` or `secret`.
+    kind: str,
+    detail: str,
+    bytes: u64 = 0,
+}
+
+pub struct Scan {
+    count: u64 = 0,
+    commits: Vec<Commit> = [],
+    problems: Vec<Finding> = [],
+    warnings: Vec<Finding> = [],
+}
+
+/// Whether a path names something that normally holds a credential.
+pub fn secret_name(path: str) -> bool {
+    let parts = std.text.ascii_lower_str(path).split("/")
+    let base = parts[parts.len() - 1].clone()
+    if base == ".env" || base.starts_with(".env.") {
+        return !(base.ends_with(".example") || base.ends_with(".sample") || base.ends_with(".template")
+            || base.ends_with(".dist"))
+    }
+    for exact in ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".git-credentials", ".pypirc"] {
+        if base == exact { return true }
+    }
+    for suffix in [".p12", ".pfx", ".ppk", ".keystore", ".jks", ".agekey"] {
+        if base.ends_with(suffix) { return true }
+    }
+    parts.len() >= 2 && base == "credentials" && parts[parts.len() - 2] == ".aws"
+}
+
+priv fn marked(text: str) -> bool {
+    (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY")) || text.contains("AGE-SECRET-KEY-1")
+}
+
+priv fn report_finding(mut list: Vec<Finding>, move f: Finding) {
+    if list.len() >= MAX_FINDINGS { return }
+    for old in list {
+        if old.path == f.path && old.kind == f.kind && old.commit == f.commit { return }
+    }
+    list.push(f)
+}
+
+/// One file version that a commit introduces.
+priv struct Added { commit: str, path: str, blob: str }
+
+/// Parses `log -z --raw --format=%x01%H`.
+priv fn added_files(records: Vec<str>) -> Vec<Added> {
+    let out: Vec<Added> = []
+    let commit = ""
+    let i: u64 = 0
+    while i < records.len() {
+        let rec = records[i].trim()
+        i += 1
+        if rec.starts_with("\u{1}") { commit = rec[1..rec.len()].clone(); continue }
+        if !rec.starts_with(":") || i >= records.len() { continue }
+        let fields = rec.split(" ")
+        let path = records[i].clone()
+        i += 1
+        // Deletions add nothing; a submodule entry names a commit held elsewhere.
+        if fields.len() < 5 || fields[1] == "160000" || fields[4].starts_with("D") { continue }
+        out.push(Added { commit: commit.clone(), path, blob: fields[3].clone() })
+    }
+    out
+}
+
+priv fn sorted_unique(mut ids: Vec<str>) -> Vec<str> {
+    ids.sort_by { (a: str, b: str) -> std.Ordering => a.cmp(b) }
+    let out: Vec<str> = []
+    for id in ids {
+        if out.len() == 0 || out[out.len() - 1] != id { out.push(id.clone()) }
+    }
+    out
+}
+
+priv fn has(sorted: Vec<str>, id: str) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match sorted[mid].cmp(id) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+/// Outgoing blobs over `WARN_FILE_BYTES` with their sizes.
+priv fn large_blobs(site: Site, tips: Vec<str>) -> Vec<(str, u64)>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["rev-list", "--objects", "--no-object-names", "--filter=blob:limit=${WARN_FILE_BYTES + 1}",
+        "--filter-print-omitted"]
+    for t in tips { args.push(t.clone()) }
+    args.push("--not")
+    args.push(glob(tracking(site.remote)))
+    let out: Vec<(str, u64)> = []
+    for line in lines_of(local_text(site.dir, args)?) {
+        if !line.starts_with("~") { continue }
+        if out.len() >= MAX_LARGE_FILES { fail gitd.Error.Refused { msg: "too many files over 50 MB to check" } }
+        let id: str = line[1..line.len()].clone()
+        let size = count_of(local_text(site.dir, ["cat-file", "-s", id.clone()])?)?
+        out.push((id, size))
+    }
+    out
+}
+
+priv fn size_of(large: Vec<(str, u64)>, id: str) -> u64 {
+    for (one, size) in large {
+        if one == id { return size }
+    }
+    0
+}
+
+/// The blobs among `ids` whose content matches a key or token pattern.
+priv fn blobs_with_keys(site: Site, ids: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let found: Vec<str> = []
+    let from: u64 = 0
+    while from < ids.len() {
+        let to = std.num.min(from + CHUNK_BLOBS, ids.len())
+        let args: Vec<str> = ["grep", "--no-color", "--text", "--files-with-matches", "--no-textconv", "-E"]
+        for p in KEY_PATTERNS { args.push("-e"); args.push(p.clone()) }
+        for i in from..to { args.push(ids[i].clone()) }
+        let done = local(site.dir, args)?
+        if done.code > 1 || done.truncated { fail gitd.gitcmd.failure(["grep"], done) }
+        for line in lines_of(std.sys.decode_utf8_lossy(done.stdout)) { found.push(line.clone()) }
+        from = to
+    }
+    sorted_unique(mut found)
+}
+
+priv fn scan_chunk(site: Site, commits: Vec<str>, large: Vec<(str, u64)>, mut scan: Scan)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["log", "--no-walk=unsorted", "--raw", "-z", "--no-abbrev", "--no-renames",
+        "--diff-merges=first-parent", "--root", "--no-relative", "--no-show-signature", "--format=%x01%H"]
+    for c in commits { args.push(c.clone()) }
+    args.push("--")
+    let added = added_files(gitd.gitcmd.records(std.bytes.of_str(local_text(site.dir, args)?)))
+    let readable: Vec<str> = []
+    for a in added {
+        let size = size_of(large, a.blob)
+        if size > WARN_FILE_BYTES {
+            let finding = Finding { commit: a.commit.clone(), path: scrub(a.path), kind: "large-file",
+                detail: if size > MAX_FILE_BYTES { "over GitHub's 100 MB limit" } else { "over 50 MB" }, bytes: size }
+            if size > MAX_FILE_BYTES { report_finding(mut scan.problems, finding) }
+            else { report_finding(mut scan.warnings, finding) }
+        }
+        if size <= MAX_FILE_BYTES { readable.push(a.blob.clone()) }
+        if secret_name(a.path) {
+            report_finding(mut scan.problems, Finding { commit: a.commit.clone(), path: scrub(a.path), kind: "secret",
+                detail: "the file name is one that holds credentials" })
+        }
+    }
+    let keyed = blobs_with_keys(site, sorted_unique(mut readable))?
+    for a in added {
+        if has(keyed, a.blob) {
+            report_finding(mut scan.problems, Finding { commit: a.commit.clone(), path: scrub(a.path), kind: "secret",
+                detail: "contains a private key or access token" })
+        }
+    }
+}
+
+priv fn scan_messages(site: Site, commits: Vec<str>, mut scan: Scan)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["log", "--no-walk=unsorted", "-z", "--no-show-signature", "--format=%H%n%B"]
+    for c in commits { args.push(c.clone()) }
+    args.push("--")
+    for rec in gitd.gitcmd.records(std.bytes.of_str(local_text(site.dir, args)?)) {
+        if rec.len() >= 40 && marked(rec) {
+            report_finding(mut scan.problems, Finding { commit: rec[0..40].clone(), path: "(commit message)",
+                kind: "secret", detail: "contains a private key" })
+        }
+    }
+}
+
+/// Looks through every commit reachable from `tips` that the remote does not have.
+priv fn scan(site: Site, tips: Vec<str>) -> Scan
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = Scan {}
+    if tips.is_empty() { return out }
+    let args: Vec<str> = ["rev-list", "--topo-order", "--reverse"]
+    for t in tips { args.push(t.clone()) }
+    args.push("--not")
+    args.push(glob(tracking(site.remote)))
+    args.push("--")
+    let commits = lines_of(local_text(site.dir, args)?)
+    out.count = commits.len()
+    if commits.is_empty() { return out }
+    let large = large_blobs(site, tips)?
+    let started = std.sys.Clock.now()
+    let from: u64 = 0
+    while from < commits.len() {
+        if std.sys.Clock.now() - started > SCAN_BUDGET_NS {
+            fail gitd.Error.Refused { msg: "checking the outgoing commits took too long: publish an earlier commit first" }
+        }
+        let chunk: Vec<str> = []
+        for i in from..std.num.min(from + CHUNK_COMMITS, commits.len()) { chunk.push(commits[i].clone()) }
+        scan_chunk(site, chunk, large, mut out)?
+        scan_messages(site, chunk, mut out)?
+        from += chunk.len()
+    }
+    out.commits = subjects(site, commits)?
+    out
+}
+
+/// The newest `CONFIRM_COMMITS` outgoing commits, newest first.
+priv fn subjects(site: Site, oldest_first: Vec<str>) -> Vec<Commit>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["log", "--no-walk=unsorted", "-z", "--no-show-signature", "--format=%H%n%s"]
+    let n = oldest_first.len()
+    for i in 0..std.num.min(n, CONFIRM_COMMITS) { args.push(oldest_first[n - 1 - i].clone()) }
+    args.push("--")
+    let out: Vec<Commit> = []
+    for rec in gitd.gitcmd.records(std.bytes.of_str(local_text(site.dir, args)?)) {
+        if rec.len() < 41 { continue }
+        out.push(Commit { oid: rec[0..40].clone(), subject: scrub(rec[41..rec.len()]) })
+    }
+    out
+}

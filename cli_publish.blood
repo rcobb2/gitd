@@ -1,0 +1,201 @@
+// `gitd publish ...`: argument handling, the confirmation before anything new becomes public,
+// and text or JSON output.
+namespace gitd.cli_publish
+
+const USAGE: str = """
+usage: gitd publish <repo> <branch|tag>... [--dry-run] [--yes] [--allow-secrets] [--json]
+       gitd publish fetch <repo> [--json]
+       gitd publish status [repo] [--json]
+       gitd publish import <url> [name] [--json]
+
+Sends finished branches and tags to the remote named in <root>/config:
+
+  remote.<repo> = <url>                     https, ssh, file or loopback http; no passwords
+  remote.<repo>.name = origin
+  remote.<repo>.follow = keeper | remote    remote: keeper branches track squash-merges
+  remote.<repo>.branches = main,release/*   what may be published (default main, master)
+  remote.<repo>.fetch_seconds = 300         0 turns periodic fetches off
+
+Publishing a new branch or tag, or more than 50 commits, needs --yes or an answer at a terminal.
+It never forces. Credentials are the ones git already has; gitd never prompts for them.
+"""
+
+priv struct Flags {
+    json: bool = false,
+    dry_run: bool = false,
+    yes: bool = false,
+    allow_secrets: bool = false,
+    help: bool = false,
+    words: Vec<str> = [],
+}
+
+priv fn parse(args: Vec<str>) -> Option<Flags> {
+    let f = Flags {}
+    let literal = false
+    for a in args {
+        if literal { f.words.push(a.clone()) }
+        else if a == "--" { literal = true }
+        else if a == "--json" { f.json = true }
+        else if a == "--dry-run" { f.dry_run = true }
+        else if a == "--yes" { f.yes = true }
+        else if a == "--allow-secrets" { f.allow_secrets = true }
+        else if a == "help" && f.words.is_empty() { f.help = true }
+        else if a == "--help" || a == "-h" { f.help = true }
+        else if a.starts_with("-") { return .None }
+        else { f.words.push(a.clone()) }
+    }
+    .Some(f)
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("gitd: cannot write output: $kind"),
+    }
+}
+
+/// Human text: stdout normally, stderr when stdout carries JSON.
+priv fn tell(json: bool, text: str) needs { std.sys.Stdio } {
+    if json { std.sys.Stdio.eprintln(text) } else { say("$text\n") }
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn short(oid: str) -> str { if oid.len() >= 12 { oid[0..12].clone() } else { oid.clone() } }
+
+priv fn show_plan(r: gitd.publish.Report, json: bool) needs { std.sys.Stdio } {
+    tell(json, "${r.repo} -> ${r.remote} (${r.url})")
+    for p in r.refs {
+        let detail = if p.status == "update" { " ${short(p.old)}..${short(p.new)}" }
+            else if p.status == "new" { " ${short(p.new)}" }
+            else { "" }
+        tell(json, "  ${p.name}: ${p.status}$detail")
+    }
+    if r.commit_count > 0 {
+        tell(json, "${r.commit_count} commit(s) to send:")
+        for c in r.commits { tell(json, "  ${short(c.oid)} ${c.subject}") }
+        if r.commit_count > r.commits.len() { tell(json, "  ... and ${r.commit_count - r.commits.len()} more") }
+    }
+    for w in r.warnings { tell(json, "warning: ${short(w.commit)} ${w.path}: ${w.detail}") }
+}
+
+/// An answer at a terminal. Without one there is nobody to ask, so the answer is no.
+priv fn confirmed(r: gitd.publish.Report) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return false }
+    std.sys.Stdio.eprintln("Publish this to ${r.url}? It may become public. [y/N]")
+    let typed = std.bytes.Bytes.new()
+    try {
+        let _ = std.sys.Stdio.read_in(mut typed)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let answer = std.text.ascii_lower_str(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move typed)).trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn publish(root: str, f: Flags) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let repo = f.words[0].clone()
+    let names: Vec<str> = []
+    for i in 1..f.words.len() { names.push(f.words[i].clone()) }
+    let plan = gitd.publish.plan(root, repo, names, f.allow_secrets)?
+    show_plan(plan.report, f.json)
+    plan.report.dry_run = f.dry_run
+    if plan.report.error.is_empty() && !f.dry_run && plan.report.confirm && !f.yes && !confirmed(plan.report) {
+        plan.report.error = "this publishes a new branch or tag, or more than ${gitd.publish.CONFIRM_COMMITS} commits: run it again with --yes if that is intended"
+    }
+    let report = if f.dry_run || !plan.report.error.is_empty() {
+        let gitd.publish.Plan { report, .. } = move plan
+        report
+    } else {
+        gitd.publish.send(move plan, now())?
+    }
+    for n in report.notes { tell(f.json, n) }
+    if f.json { say("${std.json.encode(report)}\n") }
+    if !report.error.is_empty() {
+        std.sys.Stdio.eprintln("gitd: ${report.error}")
+        return 1
+    }
+    if report.pushed { tell(f.json, "published") }
+    else if f.dry_run { tell(f.json, "dry run: nothing was sent") }
+    else { tell(f.json, "nothing to send") }
+    0
+}
+
+priv fn show_status(s: gitd.publish.RepoStatus, at: i64) needs { std.sys.Stdio } {
+    let age = if s.last_fetch == 0 { "never fetched" } else { "fetched ${std.num.max(at - s.last_fetch, 0)}s ago" }
+    say("${s.repo} -> ${s.remote} (${s.url}) follow=${s.follow}, $age\n")
+    for b in s.branches {
+        let counts = if b.ahead > 0 || b.behind > 0 { " (+${b.ahead} -${b.behind})" } else { "" }
+        say("  ${b.name}: ${b.state}$counts\n")
+    }
+    for t in s.moved_tags { say("  tag $t differs from the remote's\n") }
+    if !s.error.is_empty() { say("  last error (${s.failures} failure(s)): ${s.error}\n") }
+}
+
+priv fn run(root: str, f: Flags) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let n = f.words.len()
+    let verb = f.words[0].clone()
+    if verb == "fetch" && n == 2 {
+        let notes = gitd.publish.fetch(root, f.words[1], now())?
+        if f.json { say("${std.json.encode(notes)}\n") }
+        else if notes.is_empty() { say("up to date\n") }
+        else { for note in notes { say("$note\n") } }
+    } else if verb == "status" && n <= 2 {
+        let only: Option<str> = if n == 2 { .Some(f.words[1].clone()) } else { .None }
+        let all = gitd.publish.status(root, only)?
+        if f.json { say("${std.json.encode(all)}\n") }
+        else if all.is_empty() { say("no repository has a remote\n") }
+        else { for s in all { show_status(s, now()) } }
+    } else if verb == "import" && (n == 2 || n == 3) {
+        let name: Option<str> = if n == 3 { .Some(f.words[2].clone()) } else { .None }
+        let got = gitd.publish.import_repo(root, f.words[1], name, now())?
+        if f.json { say("${std.json.encode(got)}\n") }
+        else {
+            say("imported ${got.branches} branch(es) and ${got.tags} tag(s) into ${got.repo}\n")
+            say("to keep them up to date, add to $root/config:\n  ${got.config}\n")
+        }
+    } else if verb != "fetch" && verb != "status" && verb != "import" && n >= 2 {
+        return publish(root, f)?
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct Failed { error: str }
+
+priv fn report_failure(json: bool, msg: str) -> u8 needs { std.sys.Stdio } {
+    let text = gitd.publish.scrub(msg)
+    if json { say("${std.json.encode(Failed { error: text.clone() })}\n") }
+    std.sys.Stdio.eprintln("gitd: $text")
+    1
+}
+
+/// `words` excludes `publish`.
+pub fn command(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let .Some(f) = parse(words) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if f.help { say(USAGE); return 0 }
+    if f.words.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        run(root, f)?
+    } catch {
+        gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
+            | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => report_failure(f.json, msg),
+        std.sys.IoError { kind, path } => {
+            let msg = if kind is .TimedOut { "the remote did not answer in time" } else { "$path: $kind" }
+            report_failure(f.json, msg)
+        },
+        _ => report_failure(f.json, "the repository could not be read"),
+    }
+}
