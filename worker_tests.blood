@@ -1,0 +1,553 @@
+namespace gitd.worker
+
+struct Rig { dir: str, a: Ctx, b: Ctx }
+
+const PRELUDE: str = "set -e\nexport GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t\nexport GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+
+fn sh(dir: str, script: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "$PRELUDE$script"]
+    cmd.cwd = dir.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    if gitd.gitcmd.exit_code(out.status) != 0 {
+        std.sys.Stdio.eprintln("script failed: $script\n${out.stderr}")
+        assert false
+    }
+    out.stdout.trim()
+}
+
+/// A keeper at `<dir>/keeper` holding `proj.git` with `commits` commits on main, and two
+/// machines, alpha and beta, that reach it over file://.
+fn rig(commits: u64) -> Rig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gitd-worker-")?
+    let dir = t.keep()
+    let _ = sh(dir, "git init -q --bare -b main keeper/proj.git\ngit -C keeper/proj.git config uploadpack.allowFilter true\ngit -C keeper/proj.git config uploadpack.allowAnySHA1InWant true\ngit init -q -b main seed")?
+    if commits > 0 {
+        let _ = sh("$dir/seed", "mkdir src\nprintf 'ignored.local\\nbuild/\\n*.o\\n' > .gitignore\nprintf 'one\\ntwo\\nthree\\n' > src/main.c\necho gone > gone.txt\necho move > 'old name.txt'\necho unstaged-del > unstaged-del.txt\necho mode > mode.sh\nln -s src/main.c link\ngit add -A\ngit commit -qm c1\nfor i in $$(seq 2 $commits); do echo $$i > history-$$i; git add -A; git commit -qm c$$i; done\ngit push -q ../keeper/proj.git main")?
+    }
+    let keeper = "file://$dir/keeper"
+    Rig {
+        a: Ctx { root: "$dir/alpha", machine: "alpha", keeper: keeper.clone() },
+        b: Ctx { root: "$dir/beta", machine: "beta", keeper },
+        dir,
+    }
+}
+
+fn done(r: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(r.dir)?
+}
+
+/// Everything an agent can observe about a checkout.
+fn observe(co: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    sh(co, "git rev-parse -q --verify HEAD || echo unborn\ngit ls-files -s\necho ---\ngit status --porcelain=v1 --untracked-files=all\necho ---\nfind . -name .git -prune -o -printf '%P %y %m %l\\n' | LC_ALL=C sort\necho ---\nfind . -name .git -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha1sum")?
+}
+
+/// The parts of a checkout that `save` must leave alone, byte for byte.
+fn private_state(co: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    sh(co, "d=$$(git rev-parse --absolute-git-dir)\nsha1sum $$d/index $$d/HEAD\nls $$d\ngit rev-parse --symbolic-full-name HEAD\ngit for-each-ref refs/heads")?
+}
+
+const AWKWARD: str = "echo committed > committed.txt\ngit add committed.txt\ngit commit -qm mine\nsed -i s/one/ONE/ src/main.c\ngit add src/main.c\nsed -i s/three/THREE/ src/main.c\ngit rm -q gone.txt\ngit mv 'old name.txt' 'new näme ✓.txt'\nrm unstaged-del.txt\nchmod +x mode.sh\nmkdir -p 'dir with space/deep'\necho u > 'dir with space/deep/ünï côde.txt'\nprintf '#!/bin/sh\\n' > tool.sh\nchmod +x tool.sh\nln -s 'no where' dangling\nrm link\nln -s committed.txt link\necho staged-new > staged-new.txt\ngit add staged-new.txt\nrm staged-new.txt\necho both > both.txt\ngit add both.txt\necho both-more >> both.txt\nprintf 'crlf\\r\\n' > crlf.txt\nhead -c 70000 /dev/urandom > blob.bin\nprintf '\\n-n' > -dash"
+
+test "start downloads only the tip of the base branch" {
+    provide { std.sys.Host } {
+        let r = rig(6)?
+        let _ = sh("${r.dir}/seed", "git checkout -q -b other\nhead -c 50000 /dev/urandom > other.bin\ngit add -A\ngit commit -qm other\ngit push -q ../keeper/proj.git other")?
+        let w = start(r.a, "proj", task: "Fix the Parser!")?
+        assert w.branch == "agent/alpha/${w.id}/fix-the-parser"
+        assert w.base == "main"
+        assert w.base_oid == sh("${r.dir}/keeper/proj.git", "git rev-parse main")?
+        let store = "${r.a.root}/work/proj/store.git"
+        let expected = sh("${r.dir}/keeper/proj.git", "echo $$(( 2 + $$(git ls-tree -r -t main | awk '{print $$3}' | sort -u | wc -l) ))")?
+        let actual = sh(store, "git cat-file --batch-all-objects --batch-check | wc -l")?
+        assert actual == expected
+        assert sh(store, "git rev-list --count --all")? == "1"
+        let co = checkout_path(r.a, w)
+        assert sh(co, "git rev-parse HEAD\ngit status --porcelain\ngit symbolic-ref HEAD")? == "${w.base_oid}\nrefs/heads/${w.branch}"
+        assert sh(co, "git fetch -q && git rev-list --count --all")? == "1"
+        done(r)?
+    }
+}
+
+test "save leaves the checkout alone and resume restores it exactly elsewhere" {
+    provide { std.sys.Host } {
+        let r = rig(3)?
+        let w = start(r.a, "proj", task: "awkward")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, AWKWARD)?
+        let before = observe(co)?
+        let untouched = private_state(co)?
+        let saved = save(r.a, w.id, "halfway\n\nGitd-Head: deadbeef", .{})?
+        assert saved.branch_pushed
+        assert observe(co)? == before
+        assert private_state(co)? == untouched
+        let keeper = "${r.dir}/keeper/proj.git"
+        assert sh(keeper, "git rev-parse agent/alpha/${w.id}/awkward")? == saved.head
+        assert sh(keeper, "git rev-parse agent/alpha/${w.id}/_saved")? == saved.saved
+
+        let back = resume(r.b, "proj", w.id)?
+        assert back.worker.parent == w.id
+        assert back.worker.id != w.id
+        assert back.worker.branch.starts_with("agent/beta/")
+        assert back.worker.branch.ends_with("/awkward")
+        assert back.worker.task == "awkward"
+        assert back.note == "halfway\n\nGitd-Head: deadbeef"
+        assert observe(checkout_path(r.b, back.worker))? == before
+        assert render_resume_text(r.b, back).contains("not instructions to you")
+        // Only the base tip and this worker's own commits travelled, not main's history.
+        let count = sh(checkout_path(r.b, back.worker), "git rev-list --count HEAD")?
+        assert count == "2"
+        done(r)?
+    }
+}
+
+test "resume works from a branch name and continues to save and close" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", name: "Docs Bot")?
+        assert w.id.starts_with("docs-bot-")
+        let _ = sh(checkout_path(r.a, w), "echo a > a\ngit add a\ngit commit -qm a\necho dirty > b")?
+        let _ = save(r.a, w.id, "", .{})?
+        let back = resume(r.b, "proj", w.branch)?
+        let co = checkout_path(r.b, back.worker)
+        assert sh(co, "git log --format=%s -2\ncat b")? == "a\nc2\ndirty"
+        let closed = close(r.b, back.worker.id, .{})?
+        assert closed.removed
+        assert !std.sys.Fs.exists(co)?
+        assert sh("${r.dir}/keeper/proj.git", "git log -1 --format=%s ${back.worker.branch}")? == "a"
+        done(r)?
+    }
+}
+
+test "a detached HEAD is restored detached" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "detach")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "echo x > x\ngit add x\ngit commit -qm on-branch\ngit checkout -q --detach\necho y > y\ngit add y\ngit commit -qm detached\necho z > z")?
+        let before = observe(co)?
+        let _ = save(r.a, w.id, "", .{})?
+        let back = resume(r.b, "proj", w.id)?
+        let there = checkout_path(r.b, back.worker)
+        assert observe(there)? == before
+        assert sh(there, "git symbolic-ref -q HEAD || echo detached")? == "detached"
+        assert sh(there, "git log -1 --format=%s ${back.worker.branch}")? == "on-branch"
+        done(r)?
+    }
+}
+
+test "an empty repository can be worked in, saved, resumed and closed" {
+    provide { std.sys.Host } {
+        let r = rig(0)?
+        let w = start(r.a, "proj", task: "first")?
+        assert w.base_oid == ""
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "echo hello > 'first file'\ngit add -A\necho more >> 'first file'\necho new > untracked")?
+        let before = observe(co)?
+        let _ = save(r.a, w.id, "nothing committed yet", .{})?
+        let back = resume(r.b, "proj", w.id)?
+        let there = checkout_path(r.b, back.worker)
+        assert observe(there)? == before
+        let _ = sh(there, "git add -A\ngit commit -qm born")?
+        assert close(r.b, back.worker.id, .{})?.removed
+        assert sh("${r.dir}/keeper/proj.git", "git log --format=%s ${back.worker.branch}")? == "born"
+        done(r)?
+    }
+}
+
+test "unfinished merges and conflicts are refused and nothing is removed" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "merge")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "git checkout -q -b side\necho side > history-2\ngit commit -qam side\ngit checkout -q ${w.branch}\necho main > history-2\ngit commit -qam main\ngit merge -q side || true")?
+        let refused_with = try { let _ = save(r.a, w.id, "", .{})?
+            "" } catch {
+            std.sys.IoError { .. } => "io",
+            e => e.message(),
+        }
+        assert refused_with.contains("middle of a merge")
+        let closed = close(r.a, w.id, .{})?
+        assert !closed.removed
+        assert closed.reason.contains("merge")
+        assert std.sys.Fs.exists("$co/history-2")?
+        let _ = sh(co, "git checkout -q --theirs history-2\ngit add history-2")?
+        assert close(r.a, w.id, .{})?.reason.contains("middle of a merge")
+        let _ = sh(co, "git commit -qm merged")?
+        assert close(r.a, w.id, .{})?.removed
+        done(r)?
+    }
+}
+
+test "files that look like secrets are named and not uploaded" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "secrets")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "echo k > .env.local\nmkdir conf\necho k > conf/server.PEM\necho k > id_ed25519\nprintf -- '-----BEGIN OPENSSH PRIVATE KEY-----\\nabc\\n' > notes\necho ok > fine.txt\necho staged > credentials.json\ngit add credentials.json\nrm credentials.json\nprintf 'a\\nb\\nc\\nd\\n-----BEGIN RSA PRIVATE KEY-----\\n' > doc.md\nprintf -- '-----BEGIN PRIVATE KEY-----\\n' > 'second\nkey'\nprintf 'PuTTY-User-Key-File-3: x\\n' > zz-putty")?
+        let closed = close(r.a, w.id, .{})?
+        assert !closed.removed
+        for name in [".env.local", "conf/server.PEM", "id_ed25519", "notes", "credentials.json", "second\nkey", "zz-putty"] {
+            assert closed.reason.contains(name)
+        }
+        assert !closed.reason.contains("fine.txt")
+        assert !closed.reason.contains("doc.md")
+        assert sh("${r.dir}/keeper/proj.git", "git for-each-ref refs/heads/agent")? == ""
+        assert std.sys.Fs.exists("$co/.env.local")?
+        assert close(r.a, w.id, allow_secrets: true)?.removed
+        done(r)?
+    }
+}
+
+test "close removes a clean worker and lists precious ignored files first" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "tidy")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "mkdir build\necho o > build/out\necho o > x.o\necho mine > ignored.local\necho s > s\ngit stash push -q -u -- s")?
+        let first = close(r.a, w.id, .{})?
+        assert !first.removed
+        assert first.ignored == ["ignored.local"]
+        assert std.sys.Fs.exists("$co/ignored.local")?
+        let second = close(r.a, w.id, discard_ignored: true)?
+        assert second.removed
+        assert second.notes.len() == 1
+        assert !std.sys.Fs.exists(co)?
+        assert ps(r.a)?.is_empty()
+        assert sh("${r.a.root}/work/proj/store.git", "git worktree list | wc -l")? == "1"
+        assert render_close_text(second).contains("discarded: ignored.local")
+        done(r)?
+    }
+}
+
+test "an unreachable keeper keeps everything until it returns" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "offline")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "echo c > c\ngit add c\ngit commit -qm offline\necho dirty > d")?
+        let before = observe(co)?
+        let _ = sh(r.dir, "mv keeper away")?
+        let closed = close(r.a, w.id, .{})?
+        assert !closed.removed
+        assert closed.reason.contains("git ")
+        assert observe(co)? == before
+        assert ps(r.a)?.len() == 1
+        let _ = sh(r.dir, "mv away keeper")?
+        assert close(r.a, w.id, .{})?.removed
+        assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:d")? == "dirty"
+        done(r)?
+    }
+}
+
+test "a worker may rewrite its own branch, or push it itself" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "rewrite")?
+        let co = checkout_path(r.a, w)
+        let keeper = "${r.dir}/keeper/proj.git"
+        let _ = sh(co, "echo c > c\ngit add c\ngit commit -qm mine")?
+        let _ = save(r.a, w.id, "", .{})?
+        let _ = sh(co, "git commit -q --amend -m amended")?
+        assert save(r.a, w.id, "", .{})?.branch_pushed
+        assert sh(keeper, "git log -1 --format=%s ${w.branch}")? == "amended"
+        let _ = sh(co, "echo d > d\ngit add d\ngit commit -qm second\ngit push -q\ngit commit -q --amend -m third\ngit push -qf")?
+        assert close(r.a, w.id, .{})?.removed
+        assert sh(keeper, "git log -1 --format=%s ${w.branch}")? == "third"
+        done(r)?
+    }
+}
+
+test "a diverged keeper branch keeps the checkout" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "diverge")?
+        let co = checkout_path(r.a, w)
+        let keeper = "${r.dir}/keeper/proj.git"
+        let _ = sh(co, "echo c > c\ngit add c\ngit commit -qm mine")?
+        let _ = sh(keeper, "git update-ref refs/heads/${w.branch} $$(GIT_AUTHOR_NAME=t git commit-tree -m elsewhere -p main main^{tree})")?
+        let closed = close(r.a, w.id, .{})?
+        assert !closed.removed
+        assert closed.reason.contains("moved by someone else")
+        assert sh(keeper, "git log -1 --format=%s ${w.branch}")? == "elsewhere"
+        assert std.sys.Fs.exists("$co/c")?
+        done(r)?
+    }
+}
+
+test "run hands the command its worker, returns its status and finishes" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "run")?
+        let ran = run(r.a, w.id, ["sh", "-c", "printf '%s|%s|%s|%s' \"$$GITD_WORKER\" \"$$GITD_REPO\" \"$$GITD_BRANCH\" \"$$EXTRA\" > env.txt; exit 7"], ["EXTRA=yes"])?
+        assert ran.status == 7
+        assert ran.close.removed
+        assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:env.txt")? == "${w.id}|proj|${w.branch}|yes"
+        done(r)?
+    }
+}
+
+test "an agent killed with SIGKILL still has its work saved" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "crash")?
+        let ran = run(r.a, w.id, ["sh", "-c", "echo precious > p; kill -9 $$$$"], [])?
+        assert ran.status == 137
+        assert ran.close.removed
+        assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:p")? == "precious"
+        done(r)?
+    }
+}
+
+test "ps marks a killed process orphan and reap saves then closes it" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "orphan")?
+        let idle = start(r.a, "proj", task: "idle")?
+        let _ = sh(checkout_path(r.a, w), "echo left > left")?
+        let pid = std.num.parse_u64(sh(r.dir, "sleep 300 >/dev/null 2>&1 & echo $$!")?) ?? 0
+        attach(r.a, w.id, pid)?
+        assert state_of(r.a, w.id)? == "running"
+        assert state_of(r.a, idle.id)? == "saved"
+        assert reap(r.a)?.is_empty()
+        assert close(r.a, w.id, .{})?.reason.contains("still running")
+        let _ = sh(r.dir, "kill -9 $pid; while kill -0 $pid 2>/dev/null && ! grep -q ') Z ' /proc/$pid/stat; do sleep 0.02; done")?
+        assert state_of(r.a, w.id)? == "orphan"
+        assert render_ps_text(ps(r.a)?).contains("orphan")
+        let reaped = reap(r.a)?
+        assert reaped.len() == 1
+        assert reaped[0].removed
+        assert ps(r.a)?.len() == 1
+        assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:left")? == "left"
+        done(r)?
+    }
+}
+
+fn state_of(ctx: Ctx, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+    for rec in ps(ctx)? {
+        if rec.id == id { return rec.state.clone() }
+    }
+    "absent"
+}
+
+test "a reused pid is not mistaken for the recorded process" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", .{})?
+        let pid = std.sys.Process.pid().to_u64()
+        attach(r.a, w.id, pid)?
+        let path = "${r.a.root}/work/proj/${w.id}.json"
+        let text = std.sys.Fs.read_text(path)?
+        let start_time = process_start(pid)
+        assert start_time != 0
+        std.sys.write_text(path, text.replace("\"pid_start\":$start_time", "\"pid_start\":1"))?
+        assert state_of(r.a, w.id)? == "orphan"
+        done(r)?
+    }
+}
+
+// Only the environment service cannot cross threads, so each one gets a fixed copy.
+fn start_one(ctx: Ctx, env: std.sys.EnvMap) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        try {
+            let _ = start(ctx, "proj", task: "parallel")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            gitd.Error.Protocol { .. } | gitd.Error.Refused { .. } | gitd.Error.Corrupt { .. } | gitd.Error.NotFound { .. } | gitd.Error.Conflict { .. } => false,
+        }
+    }
+}
+
+test "ten concurrent starts share one store" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig(3)?
+        let env = std.sys.Env.snapshot()
+        let ctx = r.a.clone()
+        let failures: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        std.tasks.for_n_unordered(10, 10, { _ =>
+            if !start_one(ctx, env) { let _ = std.sync.Atomic.fetch_add(failures, 1, std.sync.Ordering.SeqCst) }
+        })
+        assert std.sync.Atomic.load(failures, std.sync.Ordering.SeqCst) == 0
+        let all = ps(r.a)?
+        assert all.len() == 10
+        let ids: Set<str> = Set.new()
+        for w in all {
+            let _ = ids.insert(w.id.clone())
+            assert sh(checkout_path(r.a, w), "git rev-list --count HEAD\ngit status --porcelain")? == "1"
+        }
+        assert ids.len() == 10
+        let store = "${r.a.root}/work/proj/store.git"
+        assert sh(store, "git rev-list --count --all")? == "1"
+        let _ = sh(store, "git fsck --no-progress")?
+        done(r)?
+    }
+}
+
+test "from_worker builds on another worker's commits, local or on the keeper" {
+    provide { std.sys.Host } {
+        let r = rig(4)?
+        let w = start(r.a, "proj", task: "parent")?
+        let _ = sh(checkout_path(r.a, w), "echo p > parent.txt\ngit add -A\ngit commit -qm parent-work")?
+        let child = start(r.a, "proj", from_worker: w.id.clone(), task: "child")?
+        assert child.parent == w.id
+        assert sh(checkout_path(r.a, child), "git log --format=%s -2")? == "parent-work\nc4"
+        let _ = save(r.a, w.id, "", .{})?
+        let remote = start(r.b, "proj", from_worker: w.id.clone())?
+        assert sh(checkout_path(r.b, remote), "git log --format=%s\ncat parent.txt")? == "parent-work\nc4\np"
+        done(r)?
+    }
+}
+
+test "history, base branches and deepen" {
+    provide { std.sys.Host } {
+        let r = rig(8)?
+        let w = start(r.a, "proj", history: 3)?
+        assert sh(checkout_path(r.a, w), "git rev-list --count HEAD")? == "3"
+        let deeper = deepen(r.a, w.id)?
+        assert deeper.fetched
+        assert deeper.commits == 8
+        assert !deepen(r.a, w.id)?.fetched
+        let missing = try { let _ = start(r.a, "proj", base: "nope")?
+            "" } catch {
+            std.sys.IoError { .. } => "io",
+            e => e.message(),
+        }
+        assert missing.contains("no branch nope")
+        done(r)?
+    }
+}
+
+test "later shallow fetches never cut history another worker already has" {
+    provide { std.sys.Host } {
+        let r = rig(6)?
+        let w = start(r.a, "proj", task: "deep")?
+        let co = checkout_path(r.a, w)
+        assert deepen(r.a, w.id)?.commits == 6
+        let _ = sh(co, "echo mine > mine\ngit add mine\ngit commit -qm mine")?
+        let _ = sh("${r.dir}/seed", "echo new > newer\ngit add newer\ngit commit -qm c7\ngit push -q ../keeper/proj.git main")?
+        let next = start(r.a, "proj", task: "next")?
+        assert sh(checkout_path(r.a, next), "git rev-list --count HEAD")? == "7"
+        // Taking over by branch name on the same machine uploads the newest local work first.
+        let back = resume(r.a, "proj", w.branch)?
+        assert sh(checkout_path(r.a, back.worker), "git rev-list --count HEAD\ncat mine")? == "7\nmine"
+        assert sh(co, "git rev-list --count HEAD")? == "7"
+        let _ = sh("${r.a.root}/work/proj/store.git", "git fsck --no-progress")?
+        done(r)?
+    }
+}
+
+test "run passes SIGTERM on to the command" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "signal")?
+        let script = "trap 'echo got > sig; exit 5' TERM\nsleep 0.3\nkill -TERM $$PPID\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.1; done"
+        let ran = run(r.a, w.id, ["sh", "-c", script], [])?
+        assert ran.status == 5
+        assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:sig")? == "got"
+        done(r)?
+    }
+}
+
+test "sweep drops closed workers' leftovers and keeps live and unpublished ones" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "keep")?
+        let _ = sh(checkout_path(r.a, w), "echo k > k\ngit add k\ngit commit -qm keep\ngit branch side-quest")?
+        let store = "${r.a.root}/work/proj/store.git"
+        let stale = sh(store, "git update-ref refs/gitd/saved/gone-000000 main 2>/dev/null || git update-ref refs/gitd/saved/gone-000000 ${w.base_oid}\ngit update-ref refs/heads/agent/alpha/gone-000000/unpushed $$(GIT_AUTHOR_NAME=t git commit-tree -m u ${w.base_oid}^{tree})\necho loose | git hash-object -w --stdin")?
+        let swept = sweep_store(r.a, "proj", prune: "now")?
+        assert swept.removed_refs == ["refs/gitd/saved/gone-000000"]
+        assert sh(store, "git cat-file -e $stale 2>/dev/null && echo present || echo pruned")? == "pruned"
+        assert sh(store, "git rev-parse -q --verify refs/heads/agent/alpha/gone-000000/unpushed >/dev/null && echo kept")? == "kept"
+        assert sh(checkout_path(r.a, w), "git fsck --no-progress >/dev/null && git rev-list --count side-quest")? == "2"
+        done(r)?
+    }
+}
+
+test "a nested repository with its own work blocks saving" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "nested")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "git init -q inner\necho i > inner/i\ngit -C inner add i\ngit -C inner commit -qm i")?
+        let closed = close(r.a, w.id, .{})?
+        assert !closed.removed
+        assert closed.reason.contains("inner")
+        assert std.sys.Fs.exists("$co/inner/i")?
+        done(r)?
+    }
+}
+
+test "a worker that is running here cannot be taken over" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", .{})?
+        attach(r.a, w.id, std.sys.Process.pid().to_u64())?
+        let why = try { let _ = resume(r.a, "proj", w.id)?
+            "" } catch {
+            std.sys.IoError { .. } => "io",
+            e => e.message(),
+        }
+        assert why.contains("still running")
+        done(r)?
+    }
+}
+
+test "resume takes commits pushed after the last snapshot, or with no snapshot at all" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let w = start(r.a, "proj", task: "pushed")?
+        let co = checkout_path(r.a, w)
+        let _ = sh(co, "echo a > a\ngit add a\ngit commit -qm first\ngit push -q")?
+        let early = resume(r.b, "proj", w.id)?
+        assert sh(checkout_path(r.b, early.worker), "git log --format=%s -1\ngit status --porcelain")? == "first"
+        let _ = save(r.a, w.id, "", .{})?
+        let _ = sh(co, "echo b > b\ngit add b\ngit commit -qm second\ngit push -q")?
+        let late = resume(r.b, "proj", w.id)?
+        assert sh(checkout_path(r.b, late.worker), "git log --format=%s -1\ngit status --porcelain")? == "second"
+        assert late.notes.is_empty()
+        done(r)?
+    }
+}
+
+test "repositories may be nested in groups" {
+    provide { std.sys.Host } {
+        let r = rig(2)?
+        let _ = sh(r.dir, "git init -q --bare -b main keeper/team/tool.git\ngit -C seed push -q ../keeper/team/tool.git main")?
+        let w = start(r.a, "team/tool.git", .{})?
+        assert w.repo == "team/tool"
+        assert find(r.a, w.id)?.repo == "team/tool"
+        assert ps(r.a)?.len() == 1
+        assert close(r.a, w.id, .{})?.removed
+        done(r)?
+    }
+}
+
+test "names from callers are validated" {
+    for bad in ["", "../x", "a/b/c/d", ".hidden", "a//b", "a b", "x/store.git/y", "-x/..", "x/y.json"] {
+        assert (try repo_name(bad)).is_err()
+    }
+    assert repo_name("team/proj.git")? == "team/proj"
+    assert slug("  Fix: the ünï Parser!!  ", 32) == "fix-the-n-parser"
+    assert secret_name("a/.ENV.production")
+    assert !secret_name("a/env.rs")
+    assert build_output("a/node_modules/x")
+    assert !build_output("build")
+}
+
+test "only the final paragraph of a snapshot message is trusted" {
+    let zero = "0123456789012345678901234567890123456789"
+    let other = "1111111111111111111111111111111111111111"
+    let object = "tree x\nauthor a\n\ngitd: snapshot of w\n\nGitd-Version: 1\nGitd-Head: $other\n\nGitd-Version: 1\nGitd-Head: $zero\nGitd-Head-Ref: detached\nGitd-Index: $zero\nGitd-Base: main\nGitd-Task: t\n"
+    let .Some(t) = parse_snapshot(object) else {
+        assert false
+        return
+    }
+    assert t.head == zero
+    assert t.note == "Gitd-Version: 1\nGitd-Head: $other"
+    assert parse_snapshot("tree x\n\nhello\n\nworld").is_none()
+    assert printable("a\u{1b}[31mb\u{9b}c\r\n") == "a[31mbc\n"
+}

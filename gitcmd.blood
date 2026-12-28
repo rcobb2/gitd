@@ -1,0 +1,169 @@
+// Thin runner for the installed `git`: argv only (never a shell), a scrubbed environment,
+// a time budget, and failures that carry git's own trimmed stderr.
+namespace gitd.gitcmd
+
+pub const LOCAL_TIMEOUT_NS: u64 = 600_000_000_000u64
+pub const NETWORK_TIMEOUT_NS: u64 = 1_800_000_000_000u64
+const MAX_STDERR: u64 = 2000
+
+// Variables that would point git somewhere other than the directory the caller named, or
+// inject configuration into it.
+const SCRUBBED: [str; 17] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_ATTR_SOURCE",
+    "GIT_QUARANTINE_PATH",
+]
+
+pub struct Finished {
+    /// The exit status; 128 + the signal number when killed.
+    code: u64,
+    stdout: Vec<u8>,
+    stderr: str,
+    truncated: bool,
+}
+
+pub fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 255,
+    }
+}
+
+/// This process's environment as `KEY=VALUE`, without git's repository overrides and with
+/// each entry of `extra` replacing any inherited value.
+pub fn environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for raw in move std.os.environ_bytes() {
+        let entry = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw))
+        if !scrubbed(entry) && !overridden(entry, extra) { out.push(move entry) }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+fn key_of(entry: str) -> str {
+    let parts = entry.split("=")
+    if parts.len() == 0 { "" } else { parts[0].clone() }
+}
+
+fn scrubbed(entry: str) -> bool {
+    let key = key_of(entry)
+    if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") { return true }
+    for name in SCRUBBED {
+        if key == name { return true }
+    }
+    false
+}
+
+fn overridden(entry: str, extra: Vec<str>) -> bool {
+    let key = key_of(entry)
+    for e in extra {
+        if key_of(e) == key { return true }
+    }
+    false
+}
+
+// gitd's own operations must not run hooks, filesystem monitors or line-ending rewrites.
+fn base_args() -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    for setting in [
+        "core.hooksPath=/dev/null", "protocol.version=2", "core.fsmonitor=false",
+        "core.autocrlf=false", "core.safecrlf=false", "core.quotePath=false",
+        "advice.addEmbeddedRepo=false", "submodule.recurse=false", "fetch.recurseSubmodules=false",
+    ] {
+        args.push("-c")
+        args.push(setting.clone())
+    }
+    args
+}
+
+/// Runs `git <args>` in `cwd`. Any exit status is returned as data; only a failure to run
+/// git at all, or an exceeded budget, fails. `limit` caps captured stdout (0 = std's cap).
+pub fn exec(cwd: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64, limit: u64) -> Finished
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("git")
+    cmd.args = base_args()
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let fixed: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    for e in extra { fixed.push(e.clone()) }
+    cmd.env = .Some(environment(fixed))
+    cmd.timeout_ns = timeout_ns
+    let ran = std.sys.run_bytes(cmd, limit)?
+    let truncated = ran.truncated
+    let code = exit_code(ran.status)
+    let std.sys.BytesOutput { stdout, stderr, .. } = move ran
+    Finished { code, stdout, stderr: std.sys.decode_utf8_lossy(stderr), truncated }
+}
+
+/// The git subcommand in `args`, skipping leading `-C dir` and `-c k=v`, for messages.
+fn verb(args: Vec<str>) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-C" || args[i] == "-c" {
+            i = i + 2
+        } else {
+            return args[i].clone()
+        }
+    }
+    ""
+}
+
+fn tail(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() <= MAX_STDERR { return trimmed }
+    let from = trimmed.floor_char_boundary(trimmed.len() - MAX_STDERR)
+    trimmed[from..trimmed.len()].clone()
+}
+
+pub fn failure(args: Vec<str>, done: Finished) -> gitd.Error {
+    let name = verb(args)
+    let why = tail(done.stderr)
+    gitd.Error.Refused { msg: "git $name failed (exit ${done.code}): $why" }
+}
+
+/// Stdout of a git run that must succeed.
+pub fn run(cwd: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let done = exec(cwd, args, extra, timeout_ns, 0)?
+    if done.code != 0 || done.truncated { fail failure(args, done) }
+    let Finished { stdout, .. } = move done
+    stdout
+}
+
+/// `run` for local commands, as text without surrounding whitespace.
+pub fn text(cwd: str, args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    std.sys.decode_utf8_lossy(run(cwd, args, [], LOCAL_TIMEOUT_NS)?).trim()
+}
+
+/// Text of a successful run, or `.None` when git exits non-zero (a query answering "no").
+pub fn probe(cwd: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let done = exec(cwd, args, [], LOCAL_TIMEOUT_NS, 0)?
+    if done.code != 0 { return .None }
+    let Finished { stdout, .. } = move done
+    .Some(std.sys.decode_utf8_lossy(stdout).trim())
+}
+
+/// The NUL-terminated records of `-z` output.
+pub fn records(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            let one: Vec<u8> = Vec.new()
+            for j in from..i { one.push(bytes[j]) }
+            out.push(std.sys.decode_utf8_lossy(one))
+            from = i + 1
+        }
+    }
+    out
+}
