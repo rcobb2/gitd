@@ -305,7 +305,8 @@ priv fn record_local(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.
         if dismissed.contains(entry) { continue }
         if (shown.find { s => s == id || ancestor(edges, id, s) }).is_none() { beside.push(entry.clone()) }
     }
-    gitd.syncstate.record_beside(mut state, node, name, value, beside)?
+    if beside.is_empty() { gitd.syncstate.record(mut state, node, name, value)? }
+    else { gitd.syncstate.record_beside(mut state, node, name, value, beside)? }
 }
 
 priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncstate.State, actual: Vec<Named>, before: Vec<Named>)
@@ -772,12 +773,11 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         // `sync now` and a peer's notify both write the wake mailbox; neither waits out a backoff.
         if w != woke || (now >= retry && (now >= next || p != push)) {
             if p != push && sent_repo(p) is .Some(name) {
-                let _: Option<()> = try {
-                    let repo = gitd.repo.open(root, name)?
-                    reconcile(repo, node, .None)?
-                }
-                // Tell the peer even if one ref could not be applied here: the capture is saved.
-                let _: Option<str> = try control(peer, "_gitd/notify", .Some(name))
+                // Both are best effort: the local lane captures and reports the same repository, and
+                // the peer's periodic round catches a lost notification. Tell it even when one ref
+                // could not be applied here, since the capture is saved.
+                try { reconcile(gitd.repo.open(root, name)?, node, .None)? } catch { _ => {} }
+                try { let _ = control(peer, "_gitd/notify", .Some(name))? } catch { _ => {} }
             }
             push = p
             woke = w
