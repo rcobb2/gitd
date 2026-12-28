@@ -10,6 +10,7 @@ PORT = random.randint(20000, 40000); URL = f"http://localhost:{PORT}"
 ENV = {"PATH": os.environ["PATH"], "HOME": str(TMP), "GITD_ROOT": str(ROOT), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
        **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 passed = 0
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
 def run(*a, cwd=TMP, ok=True, inp=None):
     r = subprocess.run([str(x) for x in a], cwd=cwd, env=ENV, input=inp, capture_output=True, timeout=600)
@@ -95,11 +96,11 @@ def mirror(src):
         t = time.time(); git("push", "-q", f"{URL}/{n}", "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*", cwd=s); t1 = time.time()
         git("clone", "-q", "--mirror", f"{URL}/{n}", n + ".out"); t2 = time.time(); o = TMP / (n + ".out")
         assert git("show-ref", "--heads", cwd=o) == git("show-ref", "--heads", cwd=s); git("fsck", cwd=o)
-        size = sum(f.stat().st_size for f in (o / "objects/pack").glob("*.pack")) >> 20; b = git("symbolic-ref", "HEAD", cwd=s).strip()[11:]
+        size = sum(f.stat().st_size for f in (o / "objects/pack").glob("*.pack")) >> 20; b = git("for-each-ref", "--count=1", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads", cwd=s).strip()
         t3 = time.time(); git("clone", "-q", "--depth=1", "--branch", b, f"{URL}/{n}", n + ".one"); print(f"     {os.path.basename(src)}: push {t1-t:.1f}s, clone {t2-t1:.1f}s ({size} MB), depth-1 {time.time()-t3:.1f}s")
     return go
 
-server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
+server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
 try:
     time.sleep(0.5)
     for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted): check(f.__name__, f)

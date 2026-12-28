@@ -129,10 +129,18 @@ pub fn serve(repo: git.Repo, now: i64) -> Vec<str>
     }
     let changed: Vec<str> = []
     let tips = existing_tips(repo)?
+    let store = git.object.Store.open(repo)?
+    // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
+    let whole = unpack == "ok" && complete(repo, mut store, accepted(push.updates, verdicts), tips)?
     for i in 0..push.updates.len() {
         if verdicts[i].is_some() { continue }
         if unpack != "ok" { verdicts[i] = .Some("unpacker error"); continue }
-        verdicts[i] = update_one(repo, push.updates[i], tips, now)?
+        let u = push.updates[i]
+        if !whole && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips)? {
+            verdicts[i] = .Some("missing necessary objects")
+            continue
+        }
+        verdicts[i] = update_one(repo, mut store, u, now)?
         if verdicts[i].is_none() { changed.push(push.updates[i].name.clone()) }
     }
     if push.report { send_report(push, unpack, verdicts)? }
@@ -195,16 +203,26 @@ priv fn existing_tips(repo: git.Repo) -> Vec<git.Oid>
     tips
 }
 
-priv fn update_one(repo: git.Repo, u: gitd.refs.Update, tips: Vec<git.Oid>, now: i64) -> Option<str>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let store = git.object.Store.open(repo)?
-    if !u.new.is_zero() {
-        let whole = try { gitd.reach.connected(repo, mut store, [u.new], tips)? } catch {
-            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-            _ => false,
-        }
-        if !whole { return .Some("missing necessary objects") }
-        if u.name.starts_with("refs/heads/") && !is_commit(mut store, u.new) { return .Some("branch must point at a commit") }
+priv fn accepted(updates: Vec<gitd.refs.Update>, verdicts: Vec<Option<str>>) -> Vec<git.Oid> {
+    let out: Vec<git.Oid> = []
+    for i in 0..updates.len() {
+        if verdicts[i].is_none() && !updates[i].new.is_zero() { out.push(updates[i].new) }
+    }
+    out
+}
+
+priv fn complete(repo: git.Repo, mut store: git.object.Store, new: Vec<git.Oid>, tips: Vec<git.Oid>) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    try { gitd.reach.connected(repo, mut store, new, tips)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => false,
+    }
+}
+
+priv fn update_one(repo: git.Repo, mut store: git.object.Store, u: gitd.refs.Update, now: i64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if u.name.starts_with("refs/heads/") && !u.new.is_zero() && !is_commit(mut store, u.new) {
+        return .Some("branch must point at a commit")
     }
     let keep = !u.old.is_zero() && (u.new.is_zero() || !is_ancestor(mut store, u.old, u.new))
     let done = gitd.refs.apply(repo, [u.clone()], keep, now)?
