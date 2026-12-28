@@ -137,8 +137,39 @@ track the remote's (for repos that squash-merge pull requests).
 Checkouts tied to one task. `Ctx { root, machine, keeper }`: `keeper` is any keeper's URL (localhost on a keeper).
 
 ### secret
-`age` encrypts, `ssh-keygen -Y` signs; both must be installed. `<root>/secret/data` replicates only through
-`secret.replicated` and `secret.import`; never merge or copy into it. Approval is per machine and never implied by a tag.
+Named values handed to commands as environment variables, never written in the clear. `age` encrypts and
+`ssh-keygen -Y` signs, so `age`, `age-keygen` and OpenSSH's `ssh-keygen` must be installed; other paths go in
+`<root>/secret/tools` (`age = ...`, `age_keygen = ...`, `ssh_keygen = ...`). The machine's name is `node` from
+`<root>/config`, else the host name. A scope is a repo name or `_all`; `run --repo R` prefers R's value.
+
+```
+<root>/secret/            0700, local, never replicated
+    identity, signing     age and Ed25519 private keys (0600)
+    trusted               machines approved here: name, age recipient, signing key, time
+    revoked               keys revoked here, for good
+    versions              newest version seen of each file, per writer
+    tools                 optional tool paths
+    data/                 replicated
+        secrets/<scope, / written %>/<NAME>    header, age ciphertext, SSH signature
+        machines/<writer>                      that machine's signed list of approvals and revocations
+```
+
+The signed header holds kind (`live` or `deleted`), scope, name, writer, version, parent digest, time, access
+list, readers and who has had the value; it is repeated inside the ciphertext. A file is believed only if a key
+pinned in `trusted` and not revoked signed it. Approval pins both keys (one fingerprint covers them), is per
+machine, is compared by a person, and is never implied by a tag or by another machine's list. A deletion is a
+signed version; concurrent edits resolve the same way everywhere (version, then writer name). `data/`
+replicates only through `secret.replicated` and `secret.import`; never merge or copy into it.
+
+**Every approved machine is fully trusted.** It can write and delete any secret and revoke any machine;
+`--only` limits who can read, not who can write.
+
+Someone who can write `data/` without an approved key cannot forge, alter, move or delete a value unnoticed,
+nor make a machine encrypt to them. They can still:
+- stop a secret being used by damaging or removing its file (reported, and `run` stops rather than fall back);
+- hold back newer files, or give a machine that never saw the newer version an older, genuine one;
+- read names, scopes, machine names and keys, sizes and times (only values are encrypted), and keep
+  ciphertext, which is why revoking a machine means rotating what it had.
 
 ## Style
 
