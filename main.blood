@@ -4,7 +4,7 @@ priv const USAGE: str = """
 usage: gitd <command> [--root DIR]
 
   init <repo>      create an empty repository
-  repos            list repositories
+  repos [--json]   list repositories
   serve            run the server on this machine
   worker ...       start, resume and close workers and their checkouts
   result ...       record and read check results for a commit
@@ -45,12 +45,19 @@ pub fn main() -> u8 {
         let verb = if a.words.len() > 0 { a.words[0].clone() } else { "" }
         try {
             match verb {
+                "help" | "--help" | "-h" => say(USAGE),
                 "init" => {
-                    if a.words.len() != 2 { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    if a.words.len() != 2 || a.words[1].starts_with("-") { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    if a.words[1] == "help" { say(USAGE); return 0 }
                     gitd.repo.init(a.root, a.words[1])?
                     say("created ${a.words[1]}\n")
                 }
-                "repos" => for r in gitd.repo.list(a.root)? { say("${r}\n") },
+                "repos" => {
+                    let json = a.words.len() == 2 && a.words[1] == "--json"
+                    if a.words.len() > 1 && !json { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    let names = gitd.repo.list(a.root)?
+                    if json { say("${std.json.encode(names)}\n") } else { for r in names { say("${r}\n") } }
+                }
                 "publish" => return gitd.cli_publish.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "serve" => {
                     let watched = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
