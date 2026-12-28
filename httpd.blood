@@ -1,0 +1,876 @@
+namespace gitd.httpd
+
+priv const HEAD_LIMIT: u64 = 16 * 1024
+priv const FIELD_LIMIT: u64 = 64
+priv const HEAD_TIMEOUT: u64 = 10_000_000_000
+priv const IDLE_TIMEOUT: u64 = 60_000_000_000
+priv const DRAIN_TIMEOUT: u64 = 250_000_000
+priv const DRAIN_LIMIT: u64 = 64 * 1024
+priv const BLOCK: u64 = 64 * 1024
+priv const CHUNK_LINE_LIMIT: u64 = 4096
+priv const DEFAULT_GZIP_LIMIT: u64 = 64 * 1024 * 1024
+priv const MAX_ACCEPTORS: u64 = 256
+priv const ACCEPT_WAIT: u64 = 250_000_000
+priv const ACCEPT_BACKOFF: i64 = 100_000_000
+priv const STOP_DRAIN: u64 = 2_000_000_000
+
+pub bundle Transport = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub struct Header { pub name: str, pub value: str }
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<Header>,
+    pub http11: bool,
+}
+
+/// Finds the first field matching a lowercase name.
+pub fn Request.header(req: Request, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if req.headers[i].name == name { return .Some(req.headers[i].value.clone()) }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Options {
+    pub acceptors: u64 = 64,
+    pub gzip_max_out: u64 = DEFAULT_GZIP_LIMIT,
+}
+
+priv fn stop_at(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    stop.with { a => std.sync.Atomic.load(a, .Acquire) }
+}
+
+pub service Response {
+    fn status(code: u16) fails { std.sys.IoError }
+    fn header(name: str, value: str) fails { std.sys.IoError }
+}
+
+pub shareable service Handler {
+    fn handle(req: Request, exchange: Exchange) fails { gitd.Error, std.sys.IoError }
+}
+
+@derive(Copy)
+priv enum Fault { Bad, TooLarge, UnsupportedCoding, Expectation, Version }
+
+priv fn Fault.status(f: Fault) -> u16 {
+    match f {
+        .Bad => 400,
+        .TooLarge => 431,
+        .UnsupportedCoding => 415,
+        .Expectation => 417,
+        .Version => 505,
+    }
+}
+
+@derive(Copy)
+priv enum Framing { Fixed { left: u64 }, Chunked }
+
+priv struct Head {
+    req: Request,
+    framing: Framing,
+    gzip: bool,
+    expect: bool,
+}
+
+priv fn alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn token(b: u8) -> bool {
+    alpha(b) || digit(b) || match b {
+        33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126 => true,
+        _ => false,
+    }
+}
+priv fn token_end(buf: [u8], from: u64) -> u64 {
+    let at = from
+    while at < buf.len && token(buf[at]) { at += 1 }
+    at
+}
+priv fn ows(b: u8) -> bool { b == 32 || b == 9 }
+priv fn skip_ows(buf: [u8], from: u64) -> u64 {
+    let at = from
+    while at < buf.len && ows(buf[at]) { at += 1 }
+    at
+}
+priv fn valid_field_value(value: [u8]) -> bool {
+    for b in value { if (b < 32 && b != 9) || b == 127 { return false } }
+    true
+}
+priv fn hex(b: u8) -> Option<u64> {
+    if digit(b) { .Some((b - 48).to_u64()) }
+    else if b >= 65 && b <= 70 { .Some((b - 55).to_u64()) }
+    else if b >= 97 && b <= 102 { .Some((b - 87).to_u64()) }
+    else { .None }
+}
+priv fn utf8(buf: [u8]) -> str fails { Fault } {
+    try { std.bytes.to_str(buf)? } catch { std.Malformed { .. } => fail Fault.Bad }
+}
+priv fn lower_ascii(buf: [u8]) -> str fails { Fault } {
+    let out = std.bytes.Bytes.with_capacity(buf.len)
+    for b in buf { out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b }) }
+    utf8(out.view_of())?
+}
+priv fn field(line: [u8]) -> Header fails { Fault } {
+    let end = token_end(line, 0)
+    if end == 0 || end == line.len || line[end] != 58 { fail Fault.Bad }
+    let from = skip_ows(line, end + 1)
+    let to = line.len
+    while to > from && ows(line[to - 1]) { to -= 1 }
+    let value = line[from..to]
+    if !valid_field_value(value) { fail Fault.Bad }
+    Header { name: lower_ascii(line[0..end])?, value: utf8(value)? }
+}
+priv fn number(n: u64, base: u64, d: u64) -> u64 fails { Fault } {
+    if n > (std.u64.MAX - d) / base { fail Fault.Bad }
+    n * base + d
+}
+priv fn content_length(value: [u8]) -> u64 fails { Fault } {
+    if value.len == 0 { fail Fault.Bad }
+    let n: u64 = 0
+    for b in value {
+        if !digit(b) { fail Fault.Bad }
+        n = number(n, 10, (b - 48).to_u64())?
+    }
+    n
+}
+
+priv fn request_target(target: [u8]) -> (str, str) fails { Fault } {
+    if target.len == 0 || target[0] != 47 { fail Fault.Bad }
+    let split = target.len
+    for i in 0..target.len {
+        let b = target[i]
+        if b <= 32 || b >= 127 || b == 35 { fail Fault.Bad }
+        if b == 63 && split == target.len { split = i }
+    }
+    let query = if split < target.len { utf8(target[split + 1..target.len])? } else { "" }
+    let path = std.bytes.Bytes.with_capacity(split)
+    let at: u64 = 0
+    let segment: u64 = 0
+    while at < split {
+        let b = target[at]
+        at += 1
+        if b == 37 {
+            if split - at < 2 { fail Fault.Bad }
+            let hi = if hex(target[at]) is .Some(n) { n } else { fail Fault.Bad }
+            let lo = if hex(target[at + 1]) is .Some(n) { n } else { fail Fault.Bad }
+            b = (hi * 16 + lo).to_u8()
+            at += 2
+            if b == 47 { fail Fault.Bad }
+        }
+        if b < 32 || b == 127 || b == 92 { fail Fault.Bad }
+        if b == 47 {
+            if dot_dot(path, segment) { fail Fault.Bad }
+            segment = path.len() + 1
+        }
+        path.push_byte(b)
+    }
+    if dot_dot(path, segment) { fail Fault.Bad }
+    (utf8(path.view_of())?, query)
+}
+
+priv fn dot_dot(path: std.bytes.Bytes, from: u64) -> bool {
+    path.len() - from == 2 && path.view_of()[from] == 46 && path.view_of()[from + 1] == 46
+}
+
+priv fn request_line(line: [u8]) -> Request fails { Fault } {
+    let m = token_end(line, 0)
+    if m == 0 || m == line.len || line[m] != 32 { fail Fault.Bad }
+    let split = m + 1
+    while split < line.len && line[split] != 32 { split += 1 }
+    if split == line.len { fail Fault.Bad }
+    let version = line[split + 1..line.len]
+    let http11 = if version == b"HTTP/1.1" { true }
+        else if version == b"HTTP/1.0" { false }
+        else if version.len == 8 && version[0..5] == b"HTTP/" && digit(version[5]) && version[6] == 46 && digit(version[7]) {
+            fail Fault.Version
+        } else { fail Fault.Bad }
+    let (path, query) = request_target(line[m + 1..split])?
+    Request { method: utf8(line[0..m])?, path, query, headers: Vec.new<Header>(), http11 }
+}
+
+priv fn crlf(buf: [u8], from: u64) -> u64 fails { Fault } {
+    let at = from
+    while at < buf.len {
+        if buf[at] == 10 { fail Fault.Bad }
+        if buf[at] == 13 {
+            if at + 1 == buf.len || buf[at + 1] != 10 { fail Fault.Bad }
+            return at
+        }
+        at += 1
+    }
+    fail Fault.Bad
+}
+
+priv fn parse_head(buf: [u8]) -> Head fails { Fault } {
+    if buf.len > HEAD_LIMIT { fail Fault.TooLarge }
+    let end = crlf(buf, 0)?
+    let req = request_line(buf[0..end])?
+    let length: Option<u64> = .None
+    let chunked = false
+    let gzip = false
+    let expect = false
+    let host = false
+    let at = end + 2
+    while true {
+        let line_end = crlf(buf, at)?
+        if at == line_end {
+            if at + 2 != buf.len { fail Fault.Bad }
+            break
+        }
+        if req.headers.len() == FIELD_LIMIT { fail Fault.TooLarge }
+        let h = field(buf[at..line_end])?
+        match h.name {
+            "content-length" => {
+                if length is .Some(_) || chunked { fail Fault.Bad }
+                length = .Some(content_length(h.value)?)
+            },
+            "transfer-encoding" => {
+                if chunked || length is .Some(_) || !req.http11 || lower_ascii(h.value)? != "chunked" { fail Fault.Bad }
+                chunked = true
+            },
+            "content-encoding" => {
+                if gzip || lower_ascii(h.value)? != "gzip" { fail Fault.UnsupportedCoding }
+                gzip = true
+            },
+            "expect" => {
+                if expect || !req.http11 || lower_ascii(h.value)? != "100-continue" { fail Fault.Expectation }
+                expect = true
+            },
+            "host" => {
+                if host || h.value.len() == 0 || h.value.contains(",") || h.value.contains(" ") || h.value.contains("\t") {
+                    fail Fault.Bad
+                }
+                host = true
+            },
+            _ => (),
+        }
+        req.headers.push(move h)
+        at = line_end + 2
+    }
+    if req.http11 && !host { fail Fault.Bad }
+    let n = length ?? 0
+    let framing: Framing = if chunked { .Chunked } else { .Fixed { left: n } }
+    Head { req: move req, framing, gzip, expect: expect && (chunked || n > 0) }
+}
+
+priv fn quoted_end(line: [u8], from: u64) -> u64 fails { Fault } {
+    let at = from + 1
+    while at < line.len {
+        let b = line[at]
+        at += 1
+        if b == 34 { return at }
+        if b == 92 {
+            if at == line.len { fail Fault.Bad }
+            at += 1
+        }
+    }
+    fail Fault.Bad
+}
+
+priv fn chunk_size(line: [u8]) -> u64 fails { Fault } {
+    let at: u64 = 0
+    let size: u64 = 0
+    while at < line.len {
+        if hex(line[at]) is .Some(d) {
+            size = number(size, 16, d)?
+            at += 1
+        } else { break }
+    }
+    if at == 0 || !valid_field_value(line) { fail Fault.Bad }
+    while at < line.len {
+        at = skip_ows(line, at)
+        if at == line.len || line[at] != 59 { fail Fault.Bad }
+        at = skip_ows(line, at + 1)
+        let end = token_end(line, at)
+        if end == at { fail Fault.Bad }
+        at = end
+        let eq = skip_ows(line, at)
+        if eq < line.len && line[eq] == 61 {
+            at = skip_ows(line, eq + 1)
+            if at == line.len { fail Fault.Bad }
+            if line[at] == 34 { at = quoted_end(line, at)? }
+            else {
+                let value_end = token_end(line, at)
+                if value_end == at { fail Fault.Bad }
+                at = value_end
+            }
+        }
+    }
+    size
+}
+
+priv fn io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.io(kind, "HTTP connection") }
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+priv fn deadline(span: u64) -> u64 needs { std.sys.Clock } { now() + span }
+
+priv linear struct Socket {
+    fd: std.os.Fd,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    writing: bool,
+    rx: std.bytes.Bytes,
+    at: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn Socket.until(s: Socket, until: u64) -> u64 {
+    let stop = stop_at(s.stop)
+    if stop == 0 { until } else { std.num.min<u64>(until, stop) }
+}
+
+priv fn Socket.wait(mut s: Socket, write: bool, until: u64) needs { Transport } fails { std.sys.IoError } {
+    if s.writing != write {
+        let flag: std.sys.InterestFlag = if write { .Writable } else { .Readable }
+        std.sys.Poll.modify_fd(mut s.poll, s.fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(flag))?
+        s.writing = write
+    }
+    while true {
+        let t = now()
+        let end = s.until(until)
+        if t >= end { fail io(.TimedOut) }
+        if std.sys.Poll.wait(mut s.poll, mut s.events, .Some(std.num.min<u64>(end - t, ACCEPT_WAIT)))? > 0 { return }
+    }
+}
+
+priv fn Socket.recv(mut s: Socket, mut into: std.bytes.Bytes, cap: u64, until: u64) -> u64
+    needs { Transport } fails { std.sys.IoError } {
+    loop {
+        if now() >= s.until(until) { fail io(.TimedOut) }
+        match try std.sys.Net.recv_upto(s.fd, mut into, cap) {
+            .Ok(n) => return n,
+            .Err(e) if e.kind is .WouldBlock => s.wait(false, until)?,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn Socket.send(mut s: Socket, bytes: [u8]) needs { Transport } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let until = deadline(IDLE_TIMEOUT)
+    while at < bytes.len {
+        if now() >= s.until(until) { fail io(.TimedOut) }
+        match try std.sys.Net.send_vectored2(s.fd, bytes[at..bytes.len], b"") {
+            .Ok(n) => {
+                if n == 0 { fail io(.BrokenPipe) }
+                at += n
+                until = deadline(IDLE_TIMEOUT)
+            },
+            .Err(e) if e.kind is .WouldBlock => s.wait(true, until)?,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn Socket.fill(mut s: Socket, limit: u64, until: u64) -> u64
+    needs { Transport } fails { std.sys.IoError } {
+    // Transfer the buffer temporarily so recv can update the poller independently of it.
+    let rx = std.mem.take(mut s.rx)
+    let result = try Socket.recv(mut s, mut rx, limit, until)
+    s.rx = move rx
+    result?
+}
+
+priv fn read_head(mut s: Socket, until: u64) -> u64 needs { Transport } fails { Fault, std.sys.IoError } {
+    let scan: u64 = 0
+    loop {
+        while scan < s.rx.len() {
+            let buf = s.rx.view_of()
+            if buf[scan] == 10 { fail Fault.Bad }
+            if buf[scan] == 13 {
+                if scan + 1 == buf.len { break }
+                if buf[scan + 1] != 10 { fail Fault.Bad }
+                if scan >= 2 && buf[scan - 2] == 13 && buf[scan - 1] == 10 { return scan + 2 }
+                scan += 1
+            }
+            scan += 1
+        }
+        if s.rx.len() == HEAD_LIMIT { fail Fault.TooLarge }
+        let cap = HEAD_LIMIT - s.rx.len()
+        if s.fill(cap, until)? == 0 {
+            if s.rx.len() == 0 { return 0 }
+            fail Fault.Bad
+        }
+    }
+}
+
+priv fn Socket.buffered(mut s: Socket, mut into: std.bytes.Bytes, cap: u64) -> u64 {
+    let n = std.num.min<u64>(s.rx.len() - s.at, cap)
+    into.push_bytes(s.rx.view_range(s.at, s.at + n))
+    s.at += n
+    n
+}
+
+priv fn Socket.byte(mut s: Socket, until: u64) -> u8 needs { Transport } fails { std.sys.IoError } {
+    if s.at == s.rx.len() {
+        s.rx.clear()
+        s.at = 0
+        if s.fill(BLOCK, until)? == 0 { fail io(.UnexpectedEof) }
+    }
+    let b = s.rx.view_of()[s.at]
+    s.at += 1
+    b
+}
+
+priv fn Socket.line(mut s: Socket, mut line: std.bytes.Bytes, limit: u64, until: u64)
+    needs { Transport } fails { std.sys.IoError } {
+    line.clear()
+    while true {
+        let b = s.byte(until)?
+        if b == 13 {
+            if s.byte(until)? != 10 { fail io(.Invalid) }
+            return
+        }
+        if b == 10 || line.len() == limit { fail io(.Invalid) }
+        line.push_byte(b)
+    }
+}
+
+@derive(Copy)
+priv enum Chunk { Size, Data { left: u64 }, Ending, Done }
+
+priv struct Body {
+    framing: Framing,
+    chunk: Chunk = .Size,
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn read_data(mut s: Socket, mut into: std.bytes.Bytes, cap: u64) -> u64
+    needs { Transport } fails { std.sys.IoError } {
+    let buffered = s.buffered(mut into, cap)
+    if buffered > 0 { return buffered }
+    let n = s.recv(mut into, cap, deadline(IDLE_TIMEOUT))?
+    if n == 0 { fail io(.UnexpectedEof) }
+    n
+}
+
+priv fn read_trailers(mut s: Socket, mut line: std.bytes.Bytes) needs { Transport } fails { std.sys.IoError } {
+    let left = HEAD_LIMIT
+    let fields: u64 = 0
+    let until = deadline(IDLE_TIMEOUT)
+    while left >= 2 {
+        s.line(mut line, left - 2, until)?
+        if line.len() == 0 { return }
+        if fields == FIELD_LIMIT { fail io(.Invalid) }
+        let h = try { field(line.view_of())? } catch { _ => fail io(.Invalid) }
+        match h.name {
+            "content-length" | "transfer-encoding" | "content-encoding" | "host" | "expect" | "connection" | "trailer" => fail io(.Invalid),
+            _ => (),
+        }
+        fields += 1
+        left -= line.len() + 2
+    }
+    fail io(.Invalid)
+}
+
+priv fn read_framed(mut s: Socket, mut b: Body, mut into: std.bytes.Bytes, max: u64) -> u64
+    needs { Transport } fails { std.sys.IoError } {
+    if b.framing is .Fixed { left } {
+        if left == 0 { return 0 }
+        let n = read_data(mut s, mut into, std.num.min<u64>(max, left))?
+        b.framing = .Fixed { left: left - n }
+        return n
+    }
+    loop {
+        match b.chunk {
+            .Done => return 0,
+            .Ending => {
+                let until = deadline(IDLE_TIMEOUT)
+                if s.byte(until)? != 13 || s.byte(until)? != 10 { fail io(.Invalid) }
+                b.chunk = .Size
+            },
+            .Size => {
+                s.line(mut b.line, CHUNK_LINE_LIMIT, deadline(IDLE_TIMEOUT))?
+                let n = try { chunk_size(b.line.view_of())? } catch { _ => fail io(.Invalid) }
+                if n == 0 {
+                    read_trailers(mut s, mut b.line)?
+                    b.chunk = .Done
+                } else { b.chunk = .Data { left: n } }
+            },
+            .Data { left } => {
+                let n = read_data(mut s, mut into, std.num.min<u64>(max, left))?
+                b.chunk = if n == left { .Ending } else { .Data { left: left - n } }
+                return n
+            },
+        }
+    }
+}
+
+priv struct Gzip {
+    dec: std.compress.gzip.Decoder,
+    encoded: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: Vec<u8> = Vec.new<u8>(),
+    end: bool = false,
+}
+
+priv fn read_gzip(mut s: Socket, mut body: Body, mut g: Gzip, mut into: std.bytes.Bytes, max: u64) -> u64
+    needs { Transport } fails { std.compress.gzip.Error, std.sys.IoError } {
+    g.output.clear()
+    loop {
+        let made = if g.end {
+            g.dec.finish_bounded(max, mut g.output)?
+        } else {
+            let (_, n) = g.dec.push_bounded(g.encoded.view_of(), max, mut g.output)?
+            g.encoded.clear()
+            n
+        }
+        if made > 0 || g.dec.is_finished() {
+            into.push_bytes(g.output.view_of())
+            return made
+        }
+        g.end = read_framed(mut s, mut body, mut g.encoded, BLOCK)? == 0
+    }
+}
+
+priv struct Reply {
+    code: u16 = 200,
+    http11: bool,
+    head: bool,
+    started: bool = false,
+    failed: bool = false,
+    fields: u64 = 0,
+    headers: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv linear struct Connection {
+    socket: Socket,
+    body: Body,
+    reply: Reply,
+    gzip: Option<Gzip>,
+    expect: bool,
+    body_fault: u16 = 0,
+}
+
+/// The server owns this exchange. Bind Input, Output and ResponseControl in the handler.
+pub linear struct Exchange { priv state: std.sync.Mutex<Connection> }
+
+/// The actual TCP peer on POSIX, for applications that already hold `std.os.Libc`.
+pub fn Exchange.peer(exchange: Exchange) -> Option<std.sys.SocketAddr> needs { std.sys.Net, std.os.Libc } {
+    exchange.state.with { mut c => peer_address(c.socket.fd) }
+}
+
+priv fn read_body(mut c: Connection, mut into: std.bytes.Bytes, max: u64) -> u64
+    needs { Transport } fails { std.sys.IoError } {
+    if c.body_fault != 0 { fail io(.Invalid) }
+    if max == 0 { return 0 }
+    let cap = std.num.min<u64>(max, BLOCK)
+    let result = try {
+        if c.expect {
+            c.expect = false
+            if !c.reply.started { c.socket.send(b"HTTP/1.1 100 Continue\r\n\r\n")? }
+        }
+        match c.gzip.take() {
+            .None => read_framed(mut c.socket, mut c.body, mut into, cap)?,
+            .Some(g) => {
+                let read = try { read_gzip(mut c.socket, mut c.body, mut g, mut into, cap)? } catch {
+                    std.compress.gzip.Error.OutputTooLarge => { c.body_fault = 413; fail io(.Invalid) },
+                    std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt
+                    | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => fail io(.Invalid),
+                    e => fail e,
+                }
+                c.gzip = .Some(move g)
+                read
+            },
+        }
+    }
+    match result {
+        .Ok(n) => n,
+        .Err(e) => {
+            if c.body_fault == 0 { c.body_fault = if e.kind is .TimedOut { 408 } else { 400 } }
+            fail e
+        },
+    }
+}
+
+pub layer Input(exchange: view Exchange): gitd.In needs { Transport } {
+    fn read(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        exchange.state.with { mut c => read_body(mut c, mut into, max)? }
+    }
+}
+
+pub layer ResponseControl(exchange: view Exchange): Response {
+    fn status(code: u16) fails { std.sys.IoError } {
+        exchange.state.with { mut c =>
+            if c.reply.started || code < 200 || code > 599 { fail io(.Invalid) }
+            c.reply.code = code
+        }
+    }
+
+    fn header(name: str, value: str) fails { std.sys.IoError } {
+        exchange.state.with { mut c => response_header(mut c.reply, name, value)? }
+    }
+}
+
+priv fn response_header(mut r: Reply, name: str, value: str) fails { std.sys.IoError } {
+    if r.started || r.fields == FIELD_LIMIT || name.len() == 0 || token_end(name, 0) != name.len() || !valid_field_value(value) {
+        fail io(.Invalid)
+    }
+    // Leave room in the head for the status line and framing chosen by the server.
+    let left = HEAD_LIMIT - 128 - r.headers.len()
+    if left < 4 || name.len() > left - 4 || value.len() > left - 4 - name.len() { fail io(.Invalid) }
+    let key = try { lower_ascii(name)? } catch { _ => fail io(.Invalid) }
+    match key {
+        "content-length" | "transfer-encoding" | "connection" | "trailer" | "upgrade" => fail io(.Invalid),
+        _ => (),
+    }
+    r.headers.push_str(name)
+    r.headers.push_str(": ")
+    r.headers.push_str(value)
+    r.headers.push_str("\r\n")
+    r.fields += 1
+}
+
+priv fn reason(code: u16) -> str {
+    match code {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 205 => "Reset Content",
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified",
+        307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large",
+        415 => "Unsupported Media Type", 417 => "Expectation Failed", 431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}
+
+priv fn allows_body(r: Reply) -> bool { !r.head && r.code != 204 && r.code != 205 && r.code != 304 }
+
+priv fn start_reply(mut s: Socket, mut r: Reply) needs { Transport } fails { std.sys.IoError } {
+    if r.started { return }
+    r.started = true
+    let head = std.bytes.Bytes.with_capacity(r.headers.len() + 128)
+    head.push_str(if r.http11 { "HTTP/1.1 " } else { "HTTP/1.0 " })
+    head.push_u64(r.code.to_u64())
+    head.push_str(" ")
+    head.push_str(reason(r.code))
+    head.push_str("\r\nConnection: close\r\n")
+    if allows_body(r) && r.http11 { head.push_str("Transfer-Encoding: chunked\r\n") }
+    if r.code == 205 { head.push_str("Content-Length: 0\r\n") }
+    head.push_bytes(r.headers.view_of())
+    head.push_str("\r\n")
+    s.send(head.view_of())?
+}
+
+priv fn write_body(mut c: Connection, bytes: [u8]) needs { Transport } fails { std.sys.IoError } {
+    if c.reply.failed { fail io(.BrokenPipe) }
+    if c.body_fault != 0 { fail io(.Invalid) }
+    if bytes.len == 0 || !allows_body(c.reply) { return }
+    let result = try {
+        start_reply(mut c.socket, mut c.reply)?
+        if c.reply.http11 {
+            let size = std.bytes.Bytes.with_capacity(18)
+            size.push_hex(bytes.len, 1, .Lower)
+            size.push_str("\r\n")
+            c.socket.send(size.view_of())?
+        }
+        c.socket.send(bytes)?
+        if c.reply.http11 { c.socket.send(b"\r\n")? }
+    }
+    if result is .Err(e) { c.reply.failed = true; fail e }
+}
+
+pub layer Output(exchange: view Exchange): gitd.Out needs { Transport } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        exchange.state.with { mut c => write_body(mut c, bytes)? }
+    }
+}
+
+priv fn finish(mut c: Connection, handler_status: u16) needs { Transport } fails { std.sys.IoError } {
+    let code = if c.body_fault != 0 { c.body_fault } else { handler_status }
+    if c.reply.failed || (c.reply.started && code != 0) { return }
+    if code != 0 {
+        c.reply.code = code
+        c.reply.headers.clear()
+    }
+    finish_reply(mut c.socket, mut c.reply)?
+}
+
+priv fn finish_reply(mut s: Socket, mut r: Reply) needs { Transport } fails { std.sys.IoError } {
+    start_reply(mut s, mut r)?
+    if r.http11 && allows_body(r) { s.send(b"0\r\n\r\n")? }
+}
+
+priv fn drain(mut s: Socket) needs { Transport } fails { std.sys.IoError } {
+    std.sys.Net.shutdown_write(s.fd)?
+    let until = deadline(DRAIN_TIMEOUT)
+    let left = DRAIN_LIMIT
+    s.rx.clear()
+    s.at = 0
+    while left > 0 {
+        let got = s.fill(left, until)?
+        if got == 0 { return }
+        left -= got
+        s.rx.clear()
+    }
+}
+
+priv fn receive_head(mut s: Socket, until: u64) -> Option<Head>
+    needs { Transport } fails { std.sys.IoError } {
+    let length: u64 = try { read_head(mut s, until)? } catch {
+        Fault.Bad | Fault.Version | Fault.Expectation | Fault.UnsupportedCoding => { send_error(mut s, 400)?; return .None },
+        Fault.TooLarge => { send_error(mut s, 431)?; return .None },
+        std.sys.IoError { kind: .TimedOut, .. } => { send_error(mut s, 408)?; return .None },
+        e => fail e,
+    }
+    if length == 0 { return .None }
+    let head = try { parse_head(s.rx.view_range(0, length))? } catch {
+        f => { send_error(mut s, f.status())?; return .None },
+    }
+    s.at = length
+    .Some(move head)
+}
+
+priv fn peer_address(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { std.sys.Net, std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) || std.sys.Net.native_fd(fd) is .None { return .None }
+    let address = std.os.sockaddr_in(0, 0)
+    let length = std.os.SockLen { len: 128 }
+    try {
+        let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut address, mut length)?
+        .Some(std.os.sockaddr_decode(address, length.len)?)
+    } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn run_handler(move s: Socket, head: Head, options: Options)
+    needs { Transport, Handler } fails { std.sys.IoError } {
+    let conn = Connection {
+        socket: move s,
+        body: Body { framing: head.framing },
+        reply: Reply { http11: head.req.http11, head: head.req.method == "HEAD" },
+        gzip: if head.gzip { .Some(Gzip { dec: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: options.gzip_max_out }) }) } else { .None },
+        expect: head.expect,
+    }
+    let exchange = Exchange { state: move std.sync.Mutex.new(move conn) }
+    let code: u16 = try { Handler.handle(head.req, exchange)?; 0 } catch {
+        gitd.Error.Protocol { .. } => 400,
+        gitd.Error.Refused { .. } => 403,
+        gitd.Error.NotFound { .. } => 404,
+        gitd.Error.Conflict { .. } => 409,
+        gitd.Error.Corrupt { .. } | std.sys.IoError { .. } => 500,
+    }
+    let Exchange { state } = move exchange
+    let conn = std.sync.Mutex.into_inner(move state)
+    let result = try finish(mut conn, code)
+    let Connection { socket, .. } = move conn
+    end_socket(move socket)
+    result?
+}
+
+priv fn send_error(mut s: Socket, code: u16) needs { Transport } fails { std.sys.IoError } {
+    let reply = Reply { code, http11: true, head: false }
+    if (try crlf(s.rx.view_of(), 0)) is .Ok(end) {
+        reply.http11 = end < 9 || s.rx.view_range(end - 9, end) != b" HTTP/1.0"
+        reply.head = end >= 5 && s.rx.view_range(0, 5) == b"HEAD "
+    }
+    finish_reply(mut s, mut reply)?
+}
+
+priv fn end_socket(move s: Socket) needs { Transport } {
+    drain(mut s) ?? ()
+    std.sys.Poll.close(mut s.poll) ?? ()
+    let Socket { fd, stop, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn serve_one(move fd: std.os.Fd, options: Options, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { Transport, Handler } fails { std.sys.IoError } {
+    let until = deadline(HEAD_TIMEOUT)
+    let poll = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    let s = Socket {
+        fd: move fd, poll: move poll, events: Vec.new<std.sys.PollEvent>(), writing: false,
+        rx: std.bytes.Bytes.with_capacity(HEAD_LIMIT), at: 0, stop: move stop.share(),
+    }
+    let result = try {
+        std.sys.Poll.register_fd(mut s.poll, s.fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        receive_head(mut s, until)?
+    }
+    match result {
+        .Ok(.Some(head)) => run_handler(move s, head, options)?,
+        .Ok(.None) => end_socket(move s),
+        .Err(e) => { end_socket(move s); fail e },
+    }
+}
+
+priv fn accept_connections(listener: std.os.Fd, options: Options, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { Transport, Handler } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events = Vec.new<std.sys.PollEvent>()
+    loop {
+        if stop_at(stop) != 0 { return }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { e => {
+            if e.kind is .WouldBlock {
+                let _ = std.sys.Poll.wait(mut poll, mut events, .Some(ACCEPT_WAIT))?
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: ACCEPT_BACKOFF })
+            }
+            continue()
+        } }
+        if stop_at(stop) != 0 {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        // A bad client or a socket error ends just this request.
+        serve_one(move fd, options, stop) ?? ()
+    }
+}
+
+/// Serve one request per connection.
+pub fn serve(listener: std.os.Fd, options: Options)
+    needs { Transport, Handler, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move stop)
+    serve_until(listener, options, stop)?
+}
+
+/// The caller passes `std.sync.Shared.new_atomic<u64>(0)` and may stop the pool with `request_stop`.
+pub fn serve_until(listener: std.os.Fd, options: Options, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { Transport, Handler, std.tasks.Tasks } fails { std.sys.IoError } {
+    prepare_listener(listener, options)?
+    run_pool(listener, options, stop)
+}
+
+priv fn prepare_listener(listener: std.os.Fd, options: Options) needs { std.sys.Net } fails { std.sys.IoError } {
+    if options.acceptors == 0 || options.acceptors > MAX_ACCEPTORS { fail io(.Invalid) }
+    std.sys.Net.set_nonblocking(listener, true)?
+}
+
+priv fn run_pool(listener: std.os.Fd, options: Options, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { Transport, Handler, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(options.acceptors, options.acceptors, { _ =>
+        while stop_at(stop) == 0 {
+            try { accept_connections(listener, options, stop)? } catch {
+                std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.Duration { ns: ACCEPT_BACKOFF }),
+            }
+        }
+    })
+}
+
+/// Stops accepting immediately and gives active socket I/O two seconds to finish.
+pub fn request_stop(stop: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Clock } {
+    let until = deadline(STOP_DRAIN)
+    stop.with { a => let _ = std.sync.Atomic.compare_exchange(a, 0, until, .AcqRel, .Acquire) }
+}
+
+/// On Linux, open the SIGINT/SIGTERM watcher before starting PoolTasks so its workers inherit the mask.
+pub fn serve_signals(listener: std.os.Fd, options: Options, watcher: std.sys.SignalWatcher)
+    needs { Transport, Handler, std.tasks.Tasks, std.sys.Signals } fails { std.sys.IoError } {
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move stop)
+    // Validate before waiting for a signal; configuration errors return to the caller promptly.
+    prepare_listener(listener, options)?
+    scope {
+        let pool = fork { run_pool(listener, options, stop) }
+        let watched = try {
+            while std.sys.Signals.wait(watcher, .None)? is .None {}
+        }
+        request_stop(stop)
+        std.tasks.Task.join_ok(move pool)
+        watched?
+    }
+}
