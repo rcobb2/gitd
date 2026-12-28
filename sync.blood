@@ -65,6 +65,19 @@ priv fn refusal(msg: str) -> gitd.Error { .Refused { msg: msg.clone() } }
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 priv fn sync_dir(repo: git.Repo) -> str { "${repo.common_dir}/gitd" }
 
+pub fn repo_lane(root: str, name: str) -> str {
+    // The lock must survive replacing the bare repository directory in place.
+    let key = ""
+    std.enc.push_hex(mut key, std.crypto.sha256(name), 32)
+    "$root/sync-status/$key.repo"
+}
+
+pub fn check_push_journal(repo: git.Repo) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    if std.sys.Fs.exists("${sync_dir(repo)}/sync-journal")? {
+        fail refusal("keeper is recovering this repository; retry the push")
+    }
+}
+
 pub fn discover(cfg: gitd.config.Config) -> Vec<gitd.config.Peer> needs { std.sys.Process } {
     let machines = tailnet_machines()
     select_peers(cfg, local_name(cfg, machines), machines)
@@ -73,7 +86,7 @@ pub fn discover(cfg: gitd.config.Config) -> Vec<gitd.config.Peer> needs { std.sy
 priv fn select_peers(cfg: gitd.config.Config, own: str, machines: Vec<gitd.tailnet.Machine>) -> Vec<gitd.config.Peer> {
     let out: Vec<gitd.config.Peer> = []
     for peer in cfg.peers {
-        if peer.name != own && http_url(peer.url) && out.len() < MAX_PEERS { out.push(peer.clone()) }
+        if http_url(peer.url) && out.len() < MAX_PEERS { out.push(peer.clone()) }
     }
     for m in gitd.tailnet.keepers(machines) {
         if m.is_self || m.name == own || out.len() >= MAX_PEERS { continue }
@@ -109,14 +122,18 @@ pub fn start(root: str, cfg: gitd.config.Config) -> gitd.syncstate.Node
     let machines = if cfg.node.is_some() { [] } else { tailnet_machines() }
     let name = local_name(cfg, machines)
     if name.is_empty() { fail refusal("set node = name for this keeper") }
-    let raw = std.sys.Random.bytes(16) catch { _ => fail refusal("cannot generate keeper incarnation") }
-    let incarnation: [u8; 16] = [0u8; 16]
-    for i in 0..16 { incarnation[i] = raw[i] }
-    let node = gitd.syncstate.Node.new(name, incarnation)?
+    let node = fresh_writer(name)?
     std.sys.Fs.make_dir_all(root)?
     std.sys.Fs.write_durable("$root/node", "${node.id()}\n", .Stable)?
     std.sys.Fs.make_dir_all("$root/sync-status")?
     node
+}
+
+pub fn running_name(root: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<Option<str>> = try bounded("$root/node", 256)
+    let .Some(text) = found ?? .None else { return .None }
+    let parsed: Option<gitd.syncstate.Node> = try gitd.syncstate.Node.parse(text.trim())
+    parsed.map { move node => node.name() }
 }
 
 /// One coalescing mailbox each for local pushes and remote/manual wakeups.
@@ -189,9 +206,15 @@ priv fn state_text(repo: git.Repo, name: str) -> Option<str>
     if id.is_zero() { return .None }
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
-    let header = store.read_header(id)?
+    let header = store.read_header(id) catch {
+        git.Error.ObjectNotFound => return .None,
+        _ => ?,
+    }
     if header.kind != .Blob || header.size > gitd.syncstate.MAX_WIRE_BYTES { fail refusal("invalid sync state blob") }
-    let object = store.read(id)?
+    let object = store.read(id) catch {
+        git.Error.ObjectNotFound => return .None,
+        _ => ?,
+    }
     .Some(std.text.from_utf8_slice(object.data) catch { _ => fail refusal("sync state blob is not UTF-8") })
 }
 
@@ -566,8 +589,8 @@ priv fn apply_change(repo: git.Repo, name: str, old: git.Oid, new: git.Oid, keep
     done[0].clone()?
 }
 
-priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+priv fn recover(repo: git.Repo)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let path = "${sync_dir(repo)}/sync-journal"
     let .Some(text) = bounded(path, MAX_JOURNAL)? else { return }
     let journal = std.json.decode<Journal>(text) catch { _ => fail refusal("invalid sync journal") }
@@ -580,6 +603,8 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
     if !journal.finish {
         let base = gitd.syncstate.decode(journal.base)?
         let merged = gitd.syncstate.decode(journal.state)?
+        let (node, _) = Writers.current(repo.common_dir, merged, clock_offset())?
+        Writers.recorded(repo.common_dir, node, merged)
         let raced: Vec<Named> = []
         // Refs that cannot be written now, such as one behind a stale stock Git lock.
         let stuck: Vec<Named> = []
@@ -663,6 +688,7 @@ priv fn recover(repo: git.Repo, node: gitd.syncstate.Node)
         journal.changes.clear()
         journal.base = ""
         save_journal(path, journal)?
+        Writers.recorded(repo.common_dir, node, recorded)
         if !stuck.is_empty() {
             failed_ref = stuck[0].name.clone()
             let held_path = "${sync_dir(repo)}/$HELD_FILE"
@@ -697,27 +723,48 @@ priv fn capture_legacy_conflicts(node: gitd.syncstate.Node, mut state: gitd.sync
     }
 }
 
-priv fn reconcile(repo: git.Repo, node: gitd.syncstate.Node, incoming: Option<gitd.syncstate.State>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+priv fn reconcile(repo: git.Repo, lane: str, incoming: Option<gitd.syncstate.State>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let dir = sync_dir(repo)
     std.sys.Fs.make_dir_all(dir)?
-    let lock = std.sys.Fs.lock_path("$dir/sync-lock")?
+    let lock = std.sys.Fs.lock_path(lane)?
     defer std.sys.Fs.Lock.release(move lock)
     gitd.refs.recover_locks(repo)?
-    recover(repo, node)?
+    recover(repo)?
     let text = state_text(repo, STATE_REF)?
     let legacy = (text ?? "").starts_with(gitd.syncstate.LEGACY)
+    let seed_refs = legacy || text.is_none()
     let old = if !legacy && text is .Some(blob) { gitd.syncstate.decode(blob)? } else { gitd.syncstate.State.new() }
+    let (selected, rewound) = Writers.current(repo.common_dir, old, clock_offset())?
+    let node = selected.clone()
     let symbolic: Vec<str> = []
     let actual = actual_view(repo, mut symbolic)?
     let before = view_file(repo)?
     let base = old.clone()
-    let comparable = if legacy { [] } else { before.filter { item => !included(symbolic, item.name) } }
-    let blocked = capture(repo, node, mut base, actual, comparable)?
-    if legacy { capture_legacy_conflicts(node, mut base, actual, before, mut blocked)? }
+    let remote = incoming.clone()
     let rejected: Option<gitd.Error> = .None
-    let state = if incoming is .Some(remote) {
-        try { gitd.syncstate.merge(base, remote)? } catch { e => { rejected = .Some(e.clone()); base.clone() } }
+    if incoming is .Some(peer) {
+        let affected = gitd.syncstate.rollback_writers(old, peer, node.name(), Writers.retired(repo.common_dir))
+        if !affected.is_empty() {
+            node = fresh_writer(node.name())?
+            Writers.replace(repo.common_dir, node, affected)
+            try {
+                let (repaired, staged) = gitd.syncstate.repair(old, peer, node, affected)?
+                base = repaired
+                remote = .Some(staged)
+            } catch {
+                e => { rejected = .Some(e.clone()); remote = .None },
+            }
+        }
+    }
+    let comparable = if seed_refs { [] } else {
+        before.filter { item => !included(symbolic, item.name) && (!rewound || !normal(item.name) ||
+            (old.siblings(item.name).find { e => e.oid.to_hex() == item.oid }).is_some()) }
+    }
+    let blocked = capture(repo, node, mut base, actual, comparable)?
+    if seed_refs { capture_legacy_conflicts(node, mut base, actual, before, mut blocked)? }
+    let state = if remote is .Some(peer) {
+        try { gitd.syncstate.merge(base, peer)? } catch { e => { rejected = .Some(e.clone()); base.clone() } }
     } else { base.clone() }
     let complete = complete_objects(repo, state)?
     let held: Vec<Named> = []
@@ -738,7 +785,8 @@ priv fn reconcile(repo: git.Repo, node: gitd.syncstate.Node, incoming: Option<gi
     if save {
         let journal = Journal { base: gitd.syncstate.encode(base), state: gitd.syncstate.encode(state), view, changes, finish: false }
         save_journal("$dir/sync-journal", journal)?
-        recover(repo, node)?
+        Writers.recorded(repo.common_dir, node, state)
+        recover(repo)?
     }
     if rejected is .Some(e) { fail e.clone() }
 }
@@ -844,8 +892,8 @@ priv fn clear_locks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-priv fn fetch_repo(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, name: str)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, name)
     let advert = advertised(root, url)?
     let repo = ensure_repo(root, name, initial_head(root, peer, name, advert)?)?
@@ -867,7 +915,7 @@ priv fn fetch_repo(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer,
     }
     let .Some(text) = state_text(repo, "$prefix/state")? else { fail refusal("missing peer state") }
     let state = gitd.syncstate.decode(text)?
-    reconcile(repo, node, .Some(state))?
+    reconcile(repo, repo_lane(root, name), .Some(state))?
 }
 
 priv struct RepoRetry { repo: str, error: str, failures: u64, until: u64 }
@@ -876,8 +924,19 @@ priv fn retry_delay(failures: u64) -> u64 { std.num.min(300, 2u64 << failures) *
 
 priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
     stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, std.sys.IoError } {
-    let names = control(peer, "_gitd/repos", .None)?.lines()
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
+    let listed = control(peer, "_gitd/repos", .None, true)?
+    let boundary = listed.find("\r\n\r\n") catch { _ => fail refusal("invalid peer repository list") }
+    let headers = listed[0..boundary].clone()
+    let identity = "x-gitd-keeper:"
+    for header in headers.lines() {
+        if std.text.ascii_lower_str(header).starts_with(identity) &&
+            header[identity.len()..header.len()].trim() == node.name() {
+            retries = []
+            return "duplicate keeper display name: ${node.name()}"
+        }
+    }
+    let names = listed[boundary + 4..listed.len()].clone().lines()
     if names.len() > MAX_REPOS { fail refusal("too many peer repositories") }
     let valid = names.filter { name => !name.is_empty() }
     for name in valid {
@@ -894,7 +953,7 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slot
             continue
         }
         let fetched: Option<str> = try {
-            try { fetch_repo(root, node, peer, name)?; "" } catch {
+            try { fetch_repo(root, peer, name)?; "" } catch {
                 gitd.Error.Refused { msg } | gitd.Error.Protocol { msg } | gitd.Error.Conflict { msg } => msg.clone(),
                 _ => ?,
             }
@@ -952,7 +1011,7 @@ priv fn participating(peer: gitd.config.Peer, slots: PeerSlots, slot: u64, stop:
 // `.None` means the other slot still has it.
 priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
     stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> Option<str>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
     let lane = std.sys.Fs.try_lock_path("$root/sync-status/${peer.name}.round")?
     let .Some(held) = move lane else { return .None }
     defer std.sys.Fs.Lock.release(move held)
@@ -961,7 +1020,7 @@ priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.
 
 priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, stop: std.sync.Shared<std.sync.Atomic<u64>>,
     slots: PeerSlots, slot: u64)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } {
     let status = peer_status(root, peer)
     let push = ""
     let woke = ""
@@ -978,7 +1037,7 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         let secret = signal_text(root, "secret-ready")
         let pushed = p != push
         if pushed && sent_repo(p) is .Some(name) {
-            try { reconcile(gitd.repo.open(root, name)?, node, .None)? } catch { _ => {} }
+            try { reconcile(gitd.repo.open(root, name)?, repo_lane(root, name), .None)? } catch { _ => {} }
             try { let _ = control(peer, "_gitd/notify", .Some(name))? } catch { _ => {} }
         }
         if secret != ready && !secret.is_empty() {
@@ -1019,8 +1078,8 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
     }
 }
 
-priv fn local_loop(root: str, node: gitd.syncstate.Node, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Git } {
+priv fn local_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Git, Writers } {
     let push = ""
     let woke = ""
     let dirty = ""
@@ -1046,7 +1105,7 @@ priv fn local_loop(root: str, node: gitd.syncstate.Node, stop: std.sync.Shared<s
                 if stopping(stop) { return }
                 try {
                     let repo = gitd.repo.open(root, name)?
-                    reconcile(repo, node, .None)?
+                    reconcile(repo, repo_lane(root, name), .None)?
                     if now >= expire { gitd.refs.expire_kept(repo, unix_now())? }
                 } catch { _ => { std.sys.Stdio.eprintln("gitd: cannot capture $name") } }
             }
@@ -1226,7 +1285,7 @@ priv fn publish_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
 }
 
 priv fn peer_slot(root: str, node: gitd.syncstate.Node, slots: PeerSlots, slot: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } {
     while !stopping(stop) {
         if assigned(slots, slot) is .Some(peer) { peer_loop(root, node, peer, stop, slots, slot) }
         else { wait_tick() }
@@ -1234,7 +1293,7 @@ priv fn peer_slot(root: str, node: gitd.syncstate.Node, slots: PeerSlots, slot: 
 }
 
 pub fn run(root: str, node: gitd.syncstate.Node, cfg: gitd.config.Config, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Git, gitd.publish.Commands } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Git, Writers, gitd.publish.Commands } {
     // Stable slots let discovery change membership without restarting or joining busy peers.
     let empty: Vec<Option<gitd.config.Peer>> = Vec.filled(MAX_PEERS, .None)
     let slots = PeerSlots { shared: std.sync.Shared.new_mutex(move empty) }
@@ -1245,7 +1304,7 @@ pub fn run(root: str, node: gitd.syncstate.Node, cfg: gitd.config.Config, stop: 
     refresh_slots(slots, select_peers(cfg, node.name(), []))
     std.tasks.for_n_unordered(MAX_PEERS + 3, MAX_PEERS + 3, { i =>
         match i {
-            0 => local_loop(root, node, stop),
+            0 => local_loop(root, stop),
             1 => publish_loop(root, stop),
             2 => discovery_loop(cfg, node, slots, stop),
             _ => peer_slot(root, node, slots, i - 3, stop),

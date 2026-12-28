@@ -156,8 +156,21 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
 ### sync (keepers)
 - Every `serve` start writes a fresh random incarnation to `<root>/node`. A repository adds it to the
   context on its first new value; idle restarts add nothing. A copied or rolled-back root therefore
-  cannot reuse a previously published dot. The v2 wire format indexes a writer table of up to 65,536
-  entries. Local v1 state is discarded and the current refs are captured; peer v1 state is refused.
+  cannot reuse a previously published dot on a fresh start. While serving, the daemon remembers
+  each repository's durable writer counter and rotates that repository's writer if its disk state
+  goes backwards or disappears. Before capture, a jump of more than two seconds in wall time
+  relative to monotonic time retires the active writers of all repositories. A VM restore that
+  rewinds both memory and disk can still reuse a dot between restoration and clock correction,
+  unless peer evidence has already triggered repair. The v2 wire format indexes a writer table
+  of up to 65,536 entries. Local v1 state is discarded and current refs captured; peer v1 is refused.
+- A peer counter ahead of our own writer or a conflicting payload at one of our dots triggers repair.
+  If memory certifies that an incarnation was retired before reusing a counter, delayed counters
+  within that watermark are ordinary stale-state catch-up. Repair rotates the writer and copies the
+  live values of affected incarnations from both states to fresh dots before retiring the old dots.
+  This can leave an additional conflict or recover a deleted branch whose old dot was ambiguous;
+  it does not silently discard a live payload from either input. Other keepers reject inconsistent
+  states until the owner sends its repair. The authenticated keeper list reports the serving display
+  name; peers claiming our own name are reported as a configuration error instead of triggering repair.
 - Fetch stages peer heads, tags, state and keeper-only object anchors (`refs/gitd/tips/<oid>`). In
   particular, the anchors carry versions hidden by a fast-forward view. Decode and merge whole states
   or reject the whole incoming state. Missing objects, name collisions, unusable names and versions
@@ -168,6 +181,9 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   tips and save a durable journal before changing refs by compare-and-swap, keeping replaced tips under
   `refs/gitd/kept/`. Replay records racing edits against the pre-merge state. The durable state blob and
   `refs/gitd/state` publish each counter together with its version; there is no separate counter write.
+  Pushes share the repository lock during the ref commit and wait for journal replay (a push reaching
+  an unfinished journal receives a retry error). The lock lives outside the bare directory so it
+  also serializes operations across repository replacement. Direct stock Git writes do not take this lock.
 - The view picks a common descendant if there is one, otherwise shows the other tips under
   `refs/heads/conflict/<keeper>/…` (or the tag equivalent). Display does not create dots or drop
   versions. A push replaces the displayed version and versions incorporated by it. Deleting a

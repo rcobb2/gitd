@@ -166,6 +166,7 @@ class Forward(http.server.BaseHTTPRequestHandler):
                 response = conn.getresponse()
                 status, data = response.status, response.read()
                 unborn = response.getheader("X-Gitd-Default-Branch")
+                keeper = response.getheader("X-Gitd-Keeper")
             self.send_response(status)
             # Git requires the protocol MIME type. Get it from the request path (other
             # responses are plain text); HTTPConnection has already decoded chunk framing.
@@ -176,6 +177,8 @@ class Forward(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/x-git-upload-pack-result")
             if unborn:
                 self.send_header("X-Gitd-Default-Branch", unborn)
+            if keeper:
+                self.send_header("X-Gitd-Keeper", keeper)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

@@ -35,7 +35,8 @@ for x in nodes:
 BRANCHES = ["refs/heads/main", "refs/heads/b", "refs/heads/t/u", "refs/heads/topic", "refs/heads/feature"]
 TAGS = ["refs/tags/v"]
 required, parents, trace, absent = {}, {}, [], set()
-backups = {}
+backups, origins, pending_deletes = {}, {}, {}
+replicated = set()
 restores = 0
 
 
@@ -82,37 +83,74 @@ def change(node, ref, old, new, stock):
     return done.returncode == 0
 
 
-def backup(node):
-    path = tmp / f"backup-{node.name}"
-    node.stop()
-    shutil.copytree(node.root, path)
-    node.start()
-    backups[node.name] = path
+def backup(node, batch):
+    path = tmp / f"backup-{batch}-{node.name}"
+    def transient(directory, names):
+        relative = pathlib.Path(directory).relative_to(node.bare())
+        excluded = {"peers"} if relative == pathlib.Path("refs/gitd") else set()
+        excluded.update(name for name in names if name.endswith(".lock"))
+        if relative == pathlib.Path("gitd"):
+            excluded.update(("tmp", "sync-journal"))
+        return excluded
+    shutil.copytree(node.bare(), path, ignore=transient)
+    backups[node.name] = (path, branch_values(node))
+
+
+def observe_replication():
+    for node in nodes:
+        blob = sync_state(node)
+        if "\n\n" not in blob:
+            continue
+        values = branch_values(node)
+        for row in blob.split("\n\n", 1)[1].splitlines():
+            ref, _, _, oid = row.split("\t")
+            values.setdefault(ref, set()).add(oid)
+        for ref, tips in required.items():
+            seen = set().union(*(ancestors(oid) for oid in values.get(ref, ())))
+            for oid in tips & seen:
+                if origins[ref, oid] == node.name or (ref, oid) in replicated:
+                    continue
+                exists = subprocess.run(["git", "cat-file", "-e", oid], cwd=node.bare(), env=env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                if exists.returncode == 0:
+                    replicated.add((ref, oid))
+        for ref, writer in list(pending_deletes.items()):
+            if writer != node.name and ref not in values:
+                absent.add(ref)
+                del pending_deletes[ref]
 
 
 def restore(node):
     global restores
-    # Do not erase the only copy of any newly acknowledged work in the test harness.
-    quiesce(f"before restoring {node.name}")
     for key, link in links.items():
         if node.name in key:
             link.enabled = False
-    node.stop()
-    writer = (node.root / "node").read_text()
-    shutil.rmtree(node.root)
-    shutil.copytree(backups[node.name], node.root)
-    node.start()
-    assert (node.root / "node").read_text() != writer
-    trace.append(f"restore {node.name}")
+    observe_replication()
+    backup_dir, backed_up = backups[node.name]
+    for ref, tips in required.items():
+        prior = set().union(*(ancestors(oid) for oid in backed_up.get(ref, ())))
+        lost = {oid for oid in tips - prior if origins[ref, oid] == node.name and (ref, oid) not in replicated}
+        tips.difference_update(lost)
+        if lost:
+            trace.append(f"{node.name} discarded unreplicated {ref}: {sorted(o[:7] for o in lost)}")
+    for ref, writer in list(pending_deletes.items()):
+        if writer == node.name:
+            del pending_deletes[ref]
+    staged = tmp / f"restore-stage-{restores}"
+    shutil.copytree(backup_dir, staged)
+    node.bare().rename(tmp / f"restore-displaced-{restores}")
+    staged.rename(node.bare())
+    assert node.proc.poll() is None
+    trace.append(f"live restore {node.name}")
     restores += 1
 
 
 def operate():
     node = rng.choice(nodes)
     kind = rng.choices(["advance", "rewrite", "delete", "tag", "drop_conflict", "merge", "restart", "link",
-                        "restore", "gc", "now", "pause"],
+                         "gc", "now", "pause"],
                        [30, 8, 8, 6, 6, 5, 0 if opts.connected else 6, 0 if opts.connected else 12,
-                        0 if opts.connected or restores else 5, 3, 6, 10])[0]
+                        3, 6, 10])[0]
     if kind == "link":
         key = rng.choice(list(links))
         links[key].enabled = not links[key].enabled
@@ -123,9 +161,6 @@ def operate():
         trace.append(f"restart {node.name} hard={hard}")
         node.stop(hard=hard)
         node.start()
-        return
-    if kind == "restore":
-        restore(node)
         return
     if kind == "gc":
         trace.append(f"gc {node.name}")
@@ -169,13 +204,15 @@ def operate():
         replaced(ref, old, new)
         if new:
             required.setdefault(ref, set()).add(new)
+            origins[ref, new] = node.name
             absent.discard(ref)
+            pending_deletes.pop(ref, None)
             if stock:
                 node.now()
             if not opts.no_wait:
                 captured(node, ref, new)
         elif kind == "delete" and stable:
-            absent.add(ref)
+            pending_deletes[ref] = node.name
 
 
 def states():
@@ -254,16 +291,25 @@ try:
     base = new_commit()
     nodes[0].push(base)
     required["refs/heads/main"] = {base}
+    origins["refs/heads/main", base] = nodes[0].name
     converged(base)
-    if not opts.connected:
-        for node in nodes:
-            backup(node)
+    for node in nodes:
+        captured(node, "refs/heads/main", base)
+        wait(lambda: not (node.bare() / "gitd/sync-journal").exists())
     for batch in range(opts.rounds):
-        for _ in range(opts.ops):
+        restore_at = None
+        if not opts.connected:
+            for node in nodes:
+                backup(node, batch)
+            restore_at = rng.randrange(opts.ops)
+        for step in range(opts.ops):
+            if step == restore_at:
+                restore(rng.choice(nodes))
             operate()
+            observe_replication()
             time.sleep(rng.choice([0, 0.05, 0.3]))
-        if batch == opts.rounds - 1 and not opts.connected and not restores:
-            restore(rng.choice(nodes))
+        absent.update(pending_deletes)
+        pending_deletes.clear()
         took, _ = quiesce(batch)
         size = len(git("cat-file", "blob", "refs/gitd/state", cwd=nodes[0].bare()))
         done = sum(line.endswith("rc=0") for line in trace)

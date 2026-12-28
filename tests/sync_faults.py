@@ -3,6 +3,8 @@
 Uses the cluster harness of tests/sync.py, one fresh cluster per section.
 """
 import os
+import fcntl
+import hashlib
 import pathlib
 import select
 import subprocess
@@ -430,11 +432,215 @@ def secret_mutation_wakes_sync():
     wait(lambda: (b.root / "secret/data/machines" / a.name).exists(), 12)
 
 
+def writer_rows(node, ref):
+    header, versions = sync_state(node).split("\n\n", 1)
+    context = [line.split("\t", 1)[0] for line in header.splitlines()[1:]]
+    return {oid: context[int(index)] for name, index, counter, oid in
+            (line.split("\t") for line in versions.splitlines()) if name == ref}
+
+
+def running_restore(mode):
+    a, b, base = pair(f"live-{mode}")
+    ref = "refs/heads/w"
+    seed = commit(base)
+    b.push(seed, ref)
+    captured(b, ref, seed)
+    converged(seed, ref)
+    writer = writer_rows(b, ref)[seed]
+    saved_state = b.ref("refs/gitd/state")
+    snapshot = tmp / f"{mode}-snapshot"
+    shutil.copytree(b.bare(), snapshot)
+    first = commit(seed)
+    if mode != "recreated":
+        b.push(first, ref)
+        captured(b, ref, first)
+        converged(first, ref)
+    if mode == "superseded":
+        latest = commit(first)
+        a.push(latest, ref)
+        captured(a, ref, latest)
+        converged(latest, ref)
+    turn(False)
+    pid = b.proc.pid
+    if mode == "metadata":
+        git("update-ref", "refs/gitd/state", saved_state, cwd=b.bare())
+    elif mode == "missing":
+        (b.bare() / "refs/gitd/state").write_text("a" * 40 + "\n")
+    else:
+        b.bare().rename(tmp / f"{mode}-removed")
+        if mode == "recreated":
+            b.cli("init", "project")
+        else:
+            shutil.copytree(snapshot, b.bare())
+    target = ref if mode == "conflict" else "refs/heads/fresh"
+    fresh = commit(seed)
+    b.push(fresh, target)
+    captured(b, target, fresh)
+    assert writer_rows(b, target)[fresh] != writer
+    assert b.proc.pid == pid and b.proc.poll() is None
+    turn(True)
+    if mode == "conflict":
+        for node in nodes:
+            wait(lambda: contains(node, first) and contains(node, fresh))
+    else:
+        converged(fresh, target)
+        expected = latest if mode == "superseded" else first if mode in ("metadata", "missing") else seed
+        converged(expected, ref)
+
+
+def running_restore_conflict():
+    running_restore("conflict")
+
+
+def running_restore_superseded():
+    running_restore("superseded")
+
+
+def running_recreation():
+    running_restore("recreated")
+
+
+def running_state_only_restore():
+    running_restore("metadata")
+
+
+def running_missing_state():
+    running_restore("missing")
+
+
+def fork_local_state(node, source, ref, old, fresh, target):
+    # Simulate a VM that retained its old writer ID long enough to reuse a dot.
+    # Install the forked snapshot and its visible refs without racing the daemon.
+    git("push", "-q", node.bare(), f"{fresh}:refs/scratch/fork", cwd=src)
+    node.proc.send_signal(signal.SIGSTOP)
+    try:
+        header, body = source.split("\n\n", 1)
+        rows = [line.split("\t") for line in body.splitlines()]
+        victim = next(row for row in rows if row[0] == ref and row[3] == old)
+        victim[0], victim[3] = target, fresh
+        offered = header + "\n\n" + "\n".join("\t".join(row) for row in sorted(rows)) + "\n"
+        blob = git("hash-object", "-w", "--stdin", cwd=node.bare(), inp=offered.encode())
+        git("update-ref", "refs/gitd/state", blob, cwd=node.bare())
+        tips = {name: oid for name, index, counter, oid in rows}
+        if ref not in tips:
+            git("update-ref", "-d", ref, cwd=node.bare())
+        git("update-ref", target, fresh, cwd=node.bare())
+        git("update-ref", "-d", "refs/scratch/fork", cwd=node.bare())
+        view = [{"name": name, "oid": oid} for name, oid in sorted(tips.items())]
+        (node.bare() / "gitd/sync-view").write_text(json.dumps(view))
+    finally:
+        node.proc.send_signal(signal.SIGCONT)
+
+
+def contact_repairs(mode):
+    owner, peer, base = pair(f"contact-{mode}")
+    ref = "refs/heads/w"
+    original = commit(base)
+    owner.push(original, ref)
+    captured(owner, ref, original)
+    converged(original, ref)
+    original_writer = writer_rows(owner, ref)[original]
+    source = sync_state(owner)
+    if mode == "ahead":
+        later = commit(original)
+        owner.push(later, ref)
+        captured(owner, ref, later)
+        converged(later, ref)
+        # Discard the live process's witness, as a VM memory rollback would.
+        owner.stop()
+        turn(False)
+        owner.start()
+    else:
+        turn(False)
+    target = "refs/heads/fork" if mode == "ahead" else ref
+    fresh = commit(base)
+    fork_local_state(owner, source, ref, original, fresh, target)
+    links[peer.name, owner.name].enabled = True
+    peer.now()
+    if mode == "collision":
+        wait(lambda: "inconsistent sync writer history" in peer.status(owner.name)["error"])
+        assert peer.ref(ref) == original
+    else:
+        wait(lambda: peer.status(owner.name)["last_ok"] > 0)
+        assert not peer.ref(target)
+    links[owner.name, peer.name].enabled = True
+    owner.now()
+    wait(lambda: fresh in writer_rows(owner, target) and writer_rows(owner, target)[fresh] != original_writer)
+    peer.now()
+    wait(lambda: peer.status(owner.name)["error"] == "")
+    if mode == "collision":
+        for node in nodes:
+            wait(lambda: contains(node, original) and contains(node, fresh))
+    else:
+        converged(fresh, target)
+        converged(later, ref)
+
+
+def contact_repairs_collision():
+    contact_repairs("collision")
+
+
+def contact_repairs_higher_counter():
+    contact_repairs("ahead")
+
+
+def duplicate_keeper_name():
+    a, b, _ = pair("names")
+    turn(False)
+    b.stop()
+    path = b.root / "config"
+    path.write_text(path.read_text().replace(f"node = {b.name}\n", f"node = {a.name}\n"))
+    b.start()
+    turn(True)
+    wait(lambda: "duplicate keeper display name" in a.status(b.name)["error"])
+    wait(lambda: "duplicate keeper display name" in b.status(a.name)["error"])
+
+
+def push_waits_for_recovery():
+    a, b, base = pair("replay")
+    turn(False)
+    b.stop()
+    ref = "refs/heads/arrived"
+    arrived = commit(base)
+    a.push(arrived, ref)
+    captured(a, ref, arrived)
+    git("push", "-q", b.bare(), f"{arrived}:{ref}", cwd=src)
+    journal = b.bare() / "gitd/sync-journal"
+    journal.write_text(json.dumps({
+        "base": sync_state(b) + "\n", "state": sync_state(a) + "\n",
+        "view": [{"name": ref, "oid": arrived}, {"name": "refs/heads/main", "oid": base}],
+        "changes": [{"name": ref, "old": "0" * 40, "new": arrived}], "finish": False,
+    }))
+    key = hashlib.sha256(b"project").hexdigest()
+    args = ["git", "push", "-q", b.url(), f":{ref}"]
+    with (b.root / "sync-status" / f".{key}.repo.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        b.start()
+        pushing = subprocess.Popen(args, cwd=src, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            pushing.wait(timeout=0.8)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            assert pushing.returncode != 0, "push undid a partially applied journal before replay"
+    out, err = pushing.communicate(timeout=20)
+    if pushing.returncode:
+        assert b"recovering this repository" in err, (out, err)
+        wait(lambda: not journal.exists())
+        git("push", "-q", b.url(), f":{ref}", cwd=src)
+    captured(b, ref, "-")
+    turn(True)
+    converged("", ref)
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
              broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
              one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name,
              unrelated_delete_ff, unrelated_delete_new, unrelated_delete_both, rolled_back_root_writes_offline,
-             projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync]
+             projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync,
+             running_restore_conflict, running_restore_superseded, running_recreation,
+             running_state_only_restore, running_missing_state,
+             contact_repairs_collision, contact_repairs_higher_counter, duplicate_keeper_name, push_waits_for_recovery]
 
 ran = 0
 for test in SECTIONS:

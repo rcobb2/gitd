@@ -21,6 +21,7 @@ pub fn Node.new(name: str, incarnation: [u8; 16]) -> Node fails { gitd.Error } {
 
 pub fn Node.name(node: Node) -> str { node.name.clone() }
 pub fn Node.id(node: Node) -> str { node.id.clone() }
+pub fn Node.parse(id: str) -> Node fails { gitd.Error } { parse_node(id)? }
 
 @derive(Eq, Show)
 pub struct Dot { pub writer: Node, pub counter: u64 }
@@ -50,10 +51,20 @@ pub fn State.siblings(s: State, name: str) -> Vec<Entry> {
     []
 }
 
+pub fn State.counter(s: State, writer: Node) -> u64 {
+    let at = context_position(s, writer.id)
+    if at < s.context.len() && s.context[at].0 == writer { s.context[at].1 } else { 0 }
+}
+
 /// Remove exactly the observed dots named by `replaces`. A delete only removes dots;
 /// a new value advances the writer's contiguous counter and inserts its dot atomically.
 pub fn record(mut s: State, node: Node, name: str, oid: Option<git.Oid>, replaces: Vec<Dot>) fails { gitd.Error } {
     if !gitd.refs.valid_ref_name(name) || !wire_name(name) { fail malformed() }
+    put(mut s, node, name, oid, replaces, true)?
+}
+
+priv fn put(mut s: State, node: Node, name: str, oid: Option<git.Oid>, replaces: Vec<Dot>, local: bool)
+    fails { gitd.Error } {
     let at = ref_position(s, name)
     let present = at < s.refs.len() && s.refs[at].name == name
     let prior = if present { group_bytes(s.refs[at]) } else { 0 }
@@ -61,7 +72,7 @@ pub fn record(mut s: State, node: Node, name: str, oid: Option<git.Oid>, replace
     let bytes = s.bytes - prior
     if oid is .Some(id) {
         if !valid_oid(id) { fail malformed() }
-        if entries.len() >= MAX_LOCAL_SIBLINGS { fail limit("too many versions of this ref") }
+        if local && entries.len() >= MAX_LOCAL_SIBLINGS { fail limit("too many versions of this ref") }
         if !present && s.refs.len() == MAX_REFS { fail limit("too many live refs") }
         let index = context_position(s, node.id)
         let seen = index < s.context.len() && s.context[index].0 == node
@@ -89,7 +100,7 @@ pub fn record(mut s: State, node: Node, name: str, oid: Option<git.Oid>, replace
 
 pub fn merge(a: State, b: State) -> State fails { gitd.Error } {
     if a == b { return a.clone() }
-    check_overlap(a, b)?
+    if !conflicting_dots(a, b).is_empty() { fail gitd.Error.Conflict { msg: "inconsistent sync writer history" } }
     let out = State.new()
     let i: u64 = 0
     let j: u64 = 0
@@ -139,8 +150,7 @@ priv fn join_ref(a: State, b: State, left: Vec<Entry>, right: Vec<Entry>) -> Vec
 }
 
 priv fn covers(s: State, dot: Dot) -> bool {
-    let at = context_position(s, dot.writer.id)
-    at < s.context.len() && s.context[at].0 == dot.writer && s.context[at].1 >= dot.counter
+    s.counter(dot.writer) >= dot.counter
 }
 
 priv fn context_position(s: State, id: str) -> u64 {
@@ -180,7 +190,8 @@ priv fn by_dot(s: State) -> Vec<Located> {
     out
 }
 
-priv fn check_overlap(a: State, b: State) fails { gitd.Error } {
+priv fn conflicting_dots(a: State, b: State) -> Vec<Node> {
+    let out: Vec<Node> = []
     let left = by_dot(a)
     let right = by_dot(b)
     let i: u64 = 0
@@ -191,13 +202,72 @@ priv fn check_overlap(a: State, b: State) fails { gitd.Error } {
             .Greater => j += 1,
             .Equal => {
                 if left[i].name != right[j].name || left[i].entry.oid != right[j].entry.oid {
-                    fail gitd.Error.Conflict { msg: "inconsistent sync writer history" }
+                    let writer = left[i].entry.dot.writer
+                    if out.is_empty() || out[out.len() - 1] != writer { out.push(writer.clone()) }
                 }
                 i += 1
                 j += 1
             },
         }
     }
+    out
+}
+
+/// The local process can certify counters for an incarnation it retired before
+/// reusing any of its dots. A peer ahead of that watermark is still evidence.
+pub fn rollback_writers(a: State, b: State, name: str, retired: Vec<(Node, u64)>) -> Vec<Node> {
+    let out = conflicting_dots(a, b).filter { writer => writer.name == name }
+    for row in b.context {
+        if row.0.name == name && row.1 > a.counter(row.0) && !out.contains(row.0) &&
+            (retired.find { known => known.0 == row.0 && known.1 >= row.1 }).is_none() {
+            out.push(row.0.clone())
+        }
+    }
+    out
+}
+
+/// Only the owner repairs its reused dots. Copy *both* live payloads before
+/// retiring the suspect dots: dropping the local copy alone would let its
+/// context erase the peer's version with the same dot.
+pub fn repair(a: State, b: State, writer: Node, affected: Vec<Node>) -> (State, State) fails { gitd.Error } {
+    let live = affected.filter { node => (a.refs.find { group =>
+        (group.entries.find { e => e.dot.writer == node }).is_some()
+    }).is_some() }
+    let local = without_writers(a, live)?
+    let peer = without_writers(b, live)?
+    for row in b.context {
+        let seen = local.counter(row.0)
+        if !live.contains(row.0) || row.1 <= seen { continue }
+        let at = context_position(local, row.0.id)
+        let size = local.bytes + context_bytes(row.0, row.1) - context_bytes(row.0, seen)
+        if size > MAX_WIRE_BYTES { fail limit("state byte limit reached") }
+        local.context.set(at, row.clone()) catch { _ => fail malformed() }
+        local.bytes = size
+    }
+    for snapshot in [a.clone(), b.clone()] {
+        for group in snapshot.refs {
+            let present = local.siblings(group.name)
+            let copied: Vec<git.Oid> = []
+            for e in group.entries {
+                if live.contains(e.dot.writer) && !copied.contains(e.oid) &&
+                    (present.find { p => p.oid == e.oid && p.dot.writer == writer }).is_none() {
+                    put(mut local, writer, group.name, .Some(e.oid), [], false)?
+                    copied.push(e.oid)
+                }
+            }
+        }
+    }
+    (local, peer)
+}
+
+priv fn without_writers(s: State, affected: Vec<Node>) -> State fails { gitd.Error } {
+    let out = State.new()
+    for row in s.context { append_context(mut out, row.0, row.1)? }
+    for group in s.refs {
+        let entries = group.entries.filter { e => !affected.contains(e.dot.writer) }
+        if !entries.is_empty() { append_ref(mut out, Group { name: group.name.clone(), entries })? }
+    }
+    out
 }
 
 @derive(Eq, Show)

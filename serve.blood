@@ -185,7 +185,8 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
             if !has_type(req, "receive") { plain(415, "wrong content type\n")?; return }
             gitd.httpd.Response.header("Content-Type", "application/x-git-receive-pack-result")?
             let changed: Vec<str> = provide { CallerPolicy(who.clone(), r.repo.clone()) } {
-                try { gitd.receive.serve(repo, unix_now())? } catch {
+                let lane: Option<str> = if site.keeper { .Some(gitd.sync.repo_lane(site.root, r.repo)) } else { .None }
+                try { gitd.receive.serve(repo, unix_now(), lane)? } catch {
                     gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
                         | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => { gitd.upload.send_error(msg)?; [] },
                     std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
@@ -228,6 +229,9 @@ priv fn repositories(site: Site, who: gitd.tailnet.Caller)
     }
     if repos.len() > gitd.sync.MAX_REPOS { plain(503, "repository list too large\n")?; return }
     gitd.httpd.Response.header("Content-Type", "text/plain; charset=utf-8")?
+    if !who.local && site.keeper && gitd.sync.running_name(site.root) is .Some(name) {
+        gitd.httpd.Response.header("X-Gitd-Keeper", name)?
+    }
     for name in repos {
         if who.local || gitd.tailnet.access_to(who, name) == .Keeper { gitd.Out.write("$name\n")? }
     }
@@ -346,7 +350,8 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
         let local_pool = fork { provide { App(site, gates, stop) } { gitd.httpd.serve_until(local, options(), stop)? } }
         let tail_pool = fork { provide { App(tail_site, gates, stop) } { gitd.httpd.serve_until(tail, options(), stop)? } }
         let scheduler = fork {
-            provide { gitd.sync.GitProcess(env, stop), gitd.publish.KeeperCommands(env, stop) } {
+            let offset = gitd.sync.clock_offset()
+            provide { gitd.sync.GitProcess(env, stop), gitd.sync.WriterMemoryLayer(node, offset), gitd.publish.KeeperCommands(env, stop) } {
                 gitd.sync.run(site.root, node, cfg, stop)
             }
         }

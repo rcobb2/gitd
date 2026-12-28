@@ -1,5 +1,29 @@
 namespace gitd.syncstate
 
+test "two owners can repair their own reused dots without discarding either payload" {
+    let alpha = Node.new("alpha", [0u8; 16])?
+    let beta = Node.new("beta", [0u8; 16])?
+    let next_alpha = Node.new("alpha", [1u8; 16])?
+    let next_beta = Node.new("beta", [1u8; 16])?
+    let left = State.new()
+    let right = State.new()
+    let name = "refs/heads/main"
+    record(mut left, alpha, name, .Some(tip(1)?), [])?
+    record(mut left, beta, name, .Some(tip(2)?), [])?
+    record(mut right, alpha, name, .Some(tip(3)?), [])?
+    record(mut right, beta, name, .Some(tip(4)?), [])?
+    assert rollback_writers(left, right, "alpha", []) == [alpha.clone()]
+    let (first, remaining) = repair(left, right, next_alpha, [alpha])?
+    let refused: Option<State> = try merge(first, remaining)
+    assert refused.is_none()
+    let (second, remaining) = repair(right, first, next_beta, [beta])?
+    let joined = merge(second, remaining)?
+    assert merge(first, joined)? == joined
+    let values = joined.siblings(name).map { e => e.oid }
+    assert values.len() == 4
+    for n in 1..=4 { assert values.contains(tip(n)?) }
+}
+
 priv fn writer(n: u64) -> Node fails { gitd.Error } {
     let nonce: [u8; 16] = [0u8; 16]
     for i in 0..8 { nonce[7 - i] = ((n >> (i * 8)) & 255).to_u8() }
