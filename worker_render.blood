@@ -32,7 +32,8 @@ pub fn render_ps_text(records: Vec<Record>) -> str {
     let out = ""
     for r in records {
         let task = printable(one_line(r.task))
-        out.push("${r.id}\t${r.state}\t${r.repo}\t${r.branch}\t$task\n")
+        let stopped = if r.autosave_error.is_empty() { "" } else { "\tNOT autosaving: ${printable(r.autosave_error)}" }
+        out.push("${r.id}\t${r.state}\t${r.repo}\t${r.branch}\t$task$stopped\n")
     }
     if records.is_empty() { out.push("no workers\n") }
     out

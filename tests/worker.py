@@ -417,7 +417,20 @@ def secret_in_files():
     (co / "shared.txt").write_text(key + "\n"); git("commit", "-qam", "a fixture", cwd=co)
     (co / "shared.txt").write_text(key + "\nmore\n"); wk(A, "close", w["id"])
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files]
+def stopped_autosave():
+    probe, one, two = TMP / "stop", TMP / "stop.1", TMP / "stop.2"
+    script = (f'git init -q nested; echo x > nested/x; printf %s "$GITD_WORKER" > {probe}; while [ ! -e {one} ]; do sleep 0.1; done; '
+              f'rm -rf nested; while [ ! -e {two} ]; do sleep 0.1; done')
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--autosave", "1", "--", "sh", "-c", script)
+    wid = until("the command", lambda: probe.exists() and probe.read_text())
+    why = until("ps to say so", lambda: ps(A)[0]["autosave_error"]); assert "nested" in why, why
+    assert "NOT autosaving" in wk(A, "ps").out
+    time.sleep(2.5); one.write_text("")
+    until("saving to resume", lambda: not ps(A)[0]["autosave_error"])
+    two.write_text(""); out, err = p.communicate(timeout=60)
+    assert p.returncode == 0 and err.decode().count("not saving automatically") == 1, err.decode()
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave]
 passed, failed, skipped = 0, [], []
 try:
     setup()

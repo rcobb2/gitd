@@ -75,6 +75,8 @@ pub struct Record {
     last_state: str,
     /// Names of the secrets a command in this worker was given.
     secrets: Vec<str> = [],
+    /// Why the last automatic save did not happen; empty when it did.
+    autosave_error: str = "",
 }
 
 @derive(std.Json)

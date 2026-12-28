@@ -379,6 +379,7 @@ fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload
     rec.last_state = fingerprint(snap)
     rec.note = clip(kept_note, MAX_NOTE)
     rec.last_active = now_secs()
+    rec.autosave_error = ""
     write_record(ctx, rec)?
     let warnings = committed_secrets(store, co, rec, snap.head)?
     for w in left_warnings(rec, snap.left) { warnings.push(w.clone()) }
@@ -411,8 +412,31 @@ pub fn save(ctx: Ctx, worker: str, note: str, opts: SaveOpts) -> SaveResult
     }?
 }
 
+// The snapshot-and-upload of one automatic save; the caller holds the worker lock.
+fn autosave_locked(ctx: Ctx, mut rec: Record) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, rec)
+    let gitdir = checkout_gitdir(co)?
+    if std.sys.Fs.exists("$gitdir/index.lock")? { return "busy" }
+    let snap = snapshot(co)?
+    snap.left = left_behind(co, rec, snap.head)?
+    if fingerprint(snap) == rec.last_state {
+        if !rec.autosave_error.is_empty() {
+            rec.autosave_error = ""
+            write_record(ctx, rec)?
+        }
+        return "unchanged"
+    }
+    let done = upload(ctx, mut rec, move snap, "", Upload { allow_secrets: false, branch: false })?
+    let _ = done
+    "saved"
+}
+
 /// One automatic save: uploads the snapshot, never the branch, and only when something changed.
 /// Skipped while the agent's own git holds the index. Reads through throwaway indexes only.
+/// Why it could not is kept in the record, for `ps` and the helper to show.
 pub fn autosave(ctx: Ctx, worker: str) -> str
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
@@ -420,19 +444,23 @@ pub fn autosave(ctx: Ctx, worker: str) -> str
     let found = find(ctx, worker)?
     std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
         let rec = reload(ctx, found)?
-        let co = checkout_path(ctx, rec)
-        let gitdir = checkout_gitdir(co)?
-        if std.sys.Fs.exists("$gitdir/index.lock")? {
-            "busy"
-        } else {
-            let snap = snapshot(co)?
-            if fingerprint(snap) == rec.last_state {
-                "unchanged"
-            } else {
-                let done = upload(ctx, mut rec, move snap, "", Upload { allow_secrets: false, branch: false })?
-                let _ = done
-                "saved"
+        let why = ""
+        let done: Result<str, gitd.Error> = try {
+            try { autosave_locked(ctx, mut rec)? } catch {
+                std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+                e => fail e,
             }
+        }
+        if done is .Err(e) { why = e.message() }
+        if !why.is_empty() {
+            // Read again: a failed save must not write back anything it half changed.
+            let fresh = reload(ctx, found)?
+            fresh.autosave_error = clip(one_line(why), MAX_NOTE)
+            write_record(ctx, fresh)?
+        }
+        match done {
+            .Ok(outcome) => outcome.clone(),
+            .Err(e) => fail e.clone(),
         }
     }?
 }
