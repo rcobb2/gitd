@@ -6,6 +6,7 @@ usage: gitd <command> [--root DIR]
   init <repo>      create an empty repository
   repos [--json]   list repositories
   serve            run the server on this machine
+  setup            print the Tailscale policy and command a keeper needs (changes nothing)
   worker ...       start, resume and close workers and their checkouts
   result ...       record and read check results for a commit
   watch <repo>     print ref changes as they happen
@@ -59,6 +60,14 @@ pub fn main() -> u8 {
                     if json { say("${std.json.encode(names)}\n") } else { for r in names { say("${r}\n") } }
                 }
                 "publish" => return gitd.cli_publish.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "setup" => {
+                    let c = gitd.config.load(a.root)?
+                    say("# 1. Merge this into your tailnet policy (admin console, Access controls):\n\n")
+                    say(gitd.tailnet.policy_example(c.capability))
+                    say("\n# 2. On each keeper, with `role = keeper` in ${a.root}/config and `gitd serve` running:\n\n")
+                    say("tailscale serve --bg --http=${gitd.tailnet.SERVE_PORT} --accept-app-caps=${c.capability} ${c.tailnet_port}\n")
+                    say("\n# 3. Tag keepers ${gitd.tailnet.TAG_KEEPER} and workers ${gitd.tailnet.TAG_NODE}. Tagging replaces a machine's user identity.\n")
+                }
                 "serve" => {
                     let watched = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
                     defer { let _ = try std.sys.Signals.close(move watched) }
