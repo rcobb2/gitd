@@ -38,8 +38,8 @@ gitd worker reap                 # save and close workers whose process died
 gitd watch <repo> --ref 'agent/*' --timeout 600 --json   # exit 3 = time up
 ```
 
-`close` exit 1 means the checkout was kept: read the reason. Ignored files, stashes and side
-branches are not uploaded. Move or push what matters; `--discard-ignored`, `--discard-local`
+`close` exit 1 means the checkout was kept: read the reason. Ignored files, stashes, side
+branches and repositories nested in the checkout are not uploaded. Move or push what matters; `--discard-ignored`, `--discard-local`
 and `--allow-secrets` are decisions for the person who owns the work.
 
 ## History is shallow

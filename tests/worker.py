@@ -257,7 +257,8 @@ def results():
     wk(A, "close", w["id"])
 
 def watch():
-    quiet = run(GITD, "--root", A, "watch", "proj", "--timeout", "3", "--json", code=3); assert quiet.out == "", quiet.out
+    quiet = run(GITD, "--root", A, "watch", "proj", "--timeout", "3", "--json", code=3); assert quiet.out == "" and quiet.err == "", (quiet.out, quiet.err)
+    typo = run(GITD, "--root", A, "watch", "porj", "--timeout", "5", "--json", code=3); assert typo.out == "" and typo.err.count("cannot read") == 1, typo.err
     p = spawn(GITD, "--root", B, "watch", "proj", "--ref", "agent/*", "--timeout", "12", "--json")
     time.sleep(1.5); w = start(A, "--task", "watched")["worker"]; wk(A, "close", w["id"])
     line = json.loads(p.stdout.readline())
