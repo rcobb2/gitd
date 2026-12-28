@@ -745,7 +745,7 @@ priv fn reconcile(repo: git.Repo, lane: str, incoming: Option<gitd.syncstate.Sta
         let affected = gitd.syncstate.rollback_writers(old, peer, node.name(), node, Writers.retired(repo.common_dir))
         if !affected.is_empty() {
             node = fresh_writer(node.name())?
-            Writers.replace(repo.common_dir, node, affected)
+            Writers.replace(repo.common_dir, node)
             try {
                 let (repaired, staged) = gitd.syncstate.repair(old, peer, node, affected)?
                 base = repaired

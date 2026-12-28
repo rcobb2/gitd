@@ -18,7 +18,7 @@ priv struct WriterMemory {
 pub shareable service Writers {
     fn current(repo: str, state: gitd.syncstate.State, offset: i64) -> (gitd.syncstate.Node, bool) fails { gitd.Error }
     fn retired(repo: str) -> Vec<(gitd.syncstate.Node, u64)>
-    fn replace(repo: str, node: gitd.syncstate.Node, affected: Vec<gitd.syncstate.Node>)
+    fn replace(repo: str, node: gitd.syncstate.Node)
     fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State)
 }
 
@@ -65,12 +65,14 @@ pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers 
         }
     }
 
-    fn replace(repo: str, node: gitd.syncstate.Node, affected: Vec<gitd.syncstate.Node>) {
+    // The suspect writers stay listed: until the repair is saved, the next contact must see them again.
+    // Once it is, our counters have caught up with the peer's and they no longer match.
+    fn replace(repo: str, node: gitd.syncstate.Node) {
         memory.with { mut m =>
             let .Some(old) = m.repos.get_cloned(repo) else { return }
             let entry = old.clone()
+            if entry.highest == 0 { entry.retired.push((entry.node.clone(), 0)) }
             retire(mut entry, node, m.generation)
-            entry.retired = entry.retired.filter { row => !affected.contains(row.0) }
             m.repos.insert(repo.clone(), move entry)
         }
     }
@@ -113,5 +115,37 @@ test "an injected wall-minus-monotonic jump rotates in either direction" {
         let (back, _) = Writers.current("b", empty, start)?
         assert back != forward && back != original
         assert Writers.current("a", empty, start)?.0 == back
+    }
+}
+
+test "a repair that could not be saved is still wanted at the next contact" {
+    let original = gitd.syncstate.Node.new("keeper", [0u8; 16])?
+    let id = git.Oid.parse("1234567890123456789012345678901234567890")?
+    let written = gitd.syncstate.State.new()
+    let start = written.clone()
+    provide { std.sys.Random.Live, WriterMemoryLayer(original, 0) } {
+        for wrote in [false, true] {
+            let repo = "repo-$wrote"
+            let (used, _) = Writers.current(repo, start, 0)?
+            let mine = start.clone()
+            if wrote {
+                gitd.syncstate.record(mut mine, used, "refs/heads/main", .Some(id), [])?
+                Writers.recorded(repo, used, mine)
+            }
+            // A peer has seen more from this writer than we know of.
+            let peer = mine.clone()
+            gitd.syncstate.record(mut peer, used, "refs/heads/later", .Some(id), [])?
+            assert gitd.syncstate.rollback_writers(mine, peer, "keeper", used, Writers.retired(repo)) == [used.clone()]
+            let next = fresh_writer("keeper")?
+            Writers.replace(repo, next)
+            // Saving failed, so our state is unchanged.
+            let (now, _) = Writers.current(repo, mine, 0)?
+            assert now == next
+            assert gitd.syncstate.rollback_writers(mine, peer, "keeper", now, Writers.retired(repo)) == [used.clone()]
+            // Saving worked: nothing left to repair.
+            let (repaired, staged) = gitd.syncstate.repair(mine, peer, now, [used])?
+            let merged = gitd.syncstate.merge(repaired, staged)?
+            assert gitd.syncstate.rollback_writers(merged, peer, "keeper", now, Writers.retired(repo)) == []
+        }
     }
 }

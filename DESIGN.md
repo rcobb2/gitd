@@ -166,8 +166,8 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
 - A peer counter ahead of a writer this process has used, or a conflicting payload at one of our dots,
   triggers repair. Stopping `serve`, restoring a repository from a backup and starting again is ordinary
   catch-up instead: later deletions and overwrites on the peers win, and only changes made after the
-  backup and never replicated are lost. A VM rolled back while running and then restarted before it met
-  a peer looks the same, so changes it reused counters for in between can be dropped (kept 30 days).
+  backup and never replicated are lost. A VM rolled back while running and then restarted before a
+  repair was saved looks the same, so changes it reused counters for in between can be dropped (kept 30 days).
   If memory certifies that an incarnation was retired before reusing a counter, delayed counters
   within that watermark are ordinary stale-state catch-up. Repair rotates the writer and copies the
   live values of affected incarnations from both states to fresh dots before retiring the old dots.
