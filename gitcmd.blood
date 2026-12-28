@@ -5,6 +5,7 @@ namespace gitd.gitcmd
 pub const LOCAL_TIMEOUT_NS: u64 = 600_000_000_000u64
 pub const NETWORK_TIMEOUT_NS: u64 = 1_800_000_000_000u64
 const MAX_STDERR: u64 = 2000
+const SIGNAL_RETRIES: u64 = 8
 
 // Variables that would point git somewhere other than the directory the caller named, or
 // inject configuration into it.
@@ -87,6 +88,14 @@ fn base_args() -> Vec<str> {
     args
 }
 
+// Ctrl-C or Ctrl-\ reaching the terminal's process group.
+fn keyboard_killed(status: std.sys.Exit) -> bool {
+    match status {
+        .Signal { number } => number == 2 || number == 3,
+        _ => false,
+    }
+}
+
 /// Runs `git <args>` in `cwd`. Any exit status is returned as data; only a failure to run
 /// git at all, or an exceeded budget, fails. `limit` caps captured stdout (0 = std's cap).
 pub fn exec(cwd: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64, limit: u64) -> Finished
@@ -101,7 +110,13 @@ pub fn exec(cwd: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64, limit: u
 pub fn exec_with_environment(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64) -> Finished
     needs { std.sys.Process } fails { std.sys.IoError }
 {
+    // git has its own process group, but a key pressed while it is being started still
+    // reaches it. That interrupt was meant for someone else, so run it again.
     let ran = std.sys.run_bytes(command(cwd, args, env, timeout_ns), limit)?
+    for _ in 0..SIGNAL_RETRIES {
+        if !keyboard_killed(ran.status) { break }
+        ran = std.sys.run_bytes(command(cwd, args, env, timeout_ns), limit)?
+    }
     let truncated = ran.truncated
     let code = exit_code(ran.status)
     let std.sys.BytesOutput { stdout, stderr, .. } = move ran
@@ -228,10 +243,13 @@ pub fn text(cwd: str, args: Vec<str>) -> str
 }
 
 /// Text of a successful run, or `.None` when git exits non-zero (a query answering "no").
+/// A git that was killed answered nothing, and fails: callers delete on the strength of a "no".
 pub fn probe(cwd: str, args: Vec<str>) -> Option<str>
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let done = exec(cwd, args, [], LOCAL_TIMEOUT_NS, 0)?
+    // 128 itself is git's own "fatal"; above it are signals.
+    if done.code > 128 { fail std.sys.io(std.sys.IoKind.Other { code: 4 }, "git ${verb(args)} was killed") }
     if done.code != 0 { return .None }
     let Finished { stdout, .. } = move done
     .Some(std.sys.decode_utf8_lossy(stdout).trim())

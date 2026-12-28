@@ -208,6 +208,14 @@ def secrets_are_refused():
     git("push", "-q", k.remote, "main", cwd=k.work); k.commit("doc", "use a PRIVATE KEY\n"); k.push()
     k.publish("main"); assert k.on_remote("main") == k.ref("main")
 
+def tokens_in_messages():
+    k = Keeper(); k.publish("main", "--yes"); old = k.on_remote("main")
+    k.commit("n", "n\n", msg=f"fix\n\ncurl -H 'token {TOKEN}'"); k.push(); git("tag", "-am", f"key {TOKEN}", "v9", "main~1", cwd=k.bare)
+    for name, where in (("main", "(commit message)"), ("v9", "(tag message)")):
+        r = k.publish(name, "--yes", code=1); assert where in r.err and TOKEN not in r.all, (name, r.all)
+    assert k.on_remote("main") == old and not k.on_remote("refs/tags/v9")
+    git("reset", "-q", "--hard", "HEAD~1", cwd=k.work); k.commit("m", "m\n", msg="rotate the ghp_ tokens and AKIA keys"); k.push(); k.publish("main", "--yes")
+
 def large_files():
     k = Keeper(); k.publish("main", "--yes")
     k.commit("warn.bin", b"\0" * (50 * 1024 * 1024 + 1)); k.commit("edge.bin", b"\1" * (50 * 1024 * 1024)); k.push()
@@ -399,7 +407,7 @@ def gitd_as_remote():
     finally: server.kill(); server.wait()
 
 TESTS = [gitd_as_remote, config_is_checked, first_publish_needs_yes, confirmation_at_a_terminal, policy_and_names, many_commits_need_yes, tags,
-         secrets_are_refused, large_files, fetch_and_diverge, squash_follow_keeper, squash_follow_remote,
+         secrets_are_refused, tokens_in_messages, large_files, fetch_and_diverge, squash_follow_keeper, squash_follow_remote,
          squash_follow_remote_keeps_unsent_work, rejected_by_the_remote, remote_without_atomic, two_keepers_race, no_prompts,
          hanging_remote, import_from_remote]
 failed = []

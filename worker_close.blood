@@ -21,16 +21,36 @@ pub fn build_output(path: str) -> bool {
     false
 }
 
-fn precious_ignored(co: str) -> Vec<str>
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+fn empty_directory(dir: str) -> bool needs { std.sys.Fs } {
+    try { !holds_files(dir)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// Everything ignored that is not build output, in the checkout and in its submodules.
+// `status` rather than `ls-files --directory --no-empty-directory`, which leaves out ignored
+// files inside untracked directories.
+fn precious_ignored(co: str, under: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let out = net(co, [
-        "ls-files", "--others", "--ignored", "--exclude-standard", "--directory",
-        "--no-empty-directory", "-z",
+        "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--ignored=matching",
+        "--untracked-files=all", "--ignore-submodules=all",
     ])?
     let found: Vec<str> = Vec.new()
-    for p in gitd.gitcmd.records(out.view_of()) {
-        if !build_output(p) { found.push(p.clone()) }
+    for entry in gitd.gitcmd.records(out.view_of()) {
+        if !entry.starts_with("!! ") { continue }
+        let path = entry[3..entry.len()].clone()
+        if build_output(path) { continue }
+        // An ignored directory with nothing in it loses nothing.
+        let dir = "$co/$path"
+        if path.ends_with("/") && empty_directory(dir) { continue }
+        found.push("$under$path")
+    }
+    for link in gitlinks(co, [])? {
+        let sub = "$co/${link.path}"
+        if !std.sys.Fs.exists("$sub/.git")? { continue }
+        for p in precious_ignored(sub, "$under${link.path}/")? { found.push(p.clone()) }
     }
     found
 }
@@ -57,6 +77,60 @@ fn kept(rec: Record, reason: str) -> CloseResult {
     }
 }
 
+// Whether the checkout is what an interrupted removal leaves behind: files gone, and nothing
+// there that the snapshot verified just before does not have.
+fn cut_short(co: str, rec: Record) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    if !std.sys.Fs.exists(co)? { return false }
+    if !std.sys.Fs.exists("$co/.git")? || gitd.gitcmd.probe(co, ["rev-parse", "--git-dir"])?.is_none() {
+        return true
+    }
+    let parts = rec.last_state.split(" ")
+    if parts.len() != 4 { return false }
+    let now = snapshot(co)?
+    if now.head != parts[0] { return false }
+    let gone = net(co, ["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", parts[3].clone(), now.work_tree.clone()])?
+    let changed = net(co, ["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=d", parts[3].clone(), now.work_tree.clone()])?
+    !gone.is_empty() && changed.is_empty()
+}
+
+// Read-only directories (a module cache, say) would stop a removal half way. Only directories
+// are touched: a file may be a hard link shared with something else.
+fn make_removable(co: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("find")
+    for a in [co.clone(), "-type", "d", "!", "-perm", "-u=rwx", "-exec", "chmod", "u+rwx", "{}", ";"] {
+        std.sys.arg(mut cmd, a)
+    }
+    // Whatever cannot be changed is reported by the removal itself.
+    let _ = try std.sys.run_bytes(cmd, 0)
+}
+
+fn delete_leftover(ctx: Ctx, rec: Record) -> CloseResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, rec)
+    make_removable(co)
+    std.sys.Fs.remove_tree(co)?
+    remove_worker(ctx, rec)?
+    let result = kept(rec, "")
+    result.removed = true
+    result.notes.push("finished a removal that had been interrupted")
+    result
+}
+
+// A snapshot whose upload failed exists only in the store; removing the worker would drop it.
+fn upload_pending(ctx: Ctx, rec: Record) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, rec.repo)
+    let local = rev(store, "refs/gitd/saved/${rec.id}")?
+    if local.is_empty() || remote_oid(ls_remote(ctx, rec.repo, store)?, saved_ref(rec)) == local { return "" }
+    let why = push(store, url_of(ctx, rec.repo), [], "+$local:${saved_ref(rec)}")?
+    if why is .Some(text) { "could not upload the last snapshot: $text" } else { "" }
+}
+
 // Lock order is always worker, then store.
 fn remove_worker(ctx: Ctx, rec: Record)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
@@ -70,6 +144,7 @@ fn remove_locked(ctx: Ctx, rec: Record)
     let store = store_of(ctx, rec.repo)
     let co = checkout_path(ctx, rec)
     if std.sys.Fs.exists(co)? {
+        make_removable(co)
         let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
         let _ = git(store, ["worktree", "remove", "--force", co.clone()])?
     } else {
@@ -100,30 +175,40 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
 {
     if alive(rec) { return kept(rec, "its process ${rec.pid} is still running") }
     let co = checkout_path(ctx, rec)
+    if rec.state == "closing" && cut_short(co, rec)? { return delete_leftover(ctx, rec)? }
+    rec.state = "saved"
     if !std.sys.Fs.exists(co)? {
+        let pending = upload_pending(ctx, rec)?
+        if !pending.is_empty() { return kept(rec, pending) }
         let error = push_branch(ctx, rec)?
         if !error.is_empty() { return kept(rec, error) }
         remove_worker(ctx, rec)?
         let gone = kept(rec, "")
         gone.removed = true
-        gone.notes.push("the checkout was already missing; only its committed work was on record")
+        gone.notes.push("the checkout was already missing; its last snapshot and commits are on the keeper")
         return gone
+    }
+    // Autosaves wait for the other git; closing must not delete the checkout under it.
+    let gitdir = checkout_gitdir(co)?
+    if std.sys.Fs.exists("$gitdir/index.lock")? {
+        return kept(rec, "git is running in the checkout; if it is not, delete $gitdir/index.lock and close again")
     }
     let note = rec.note.clone()
     let done = save_locked(ctx, mut rec, note, opts.allow_secrets)?
     if !done.result.branch_error.is_empty() { return kept(rec, done.result.branch_error) }
     let missing = keeper_has(ctx, rec, done.result.saved)?
     if !missing.is_empty() { return kept(rec, missing) }
-    let ignored = precious_ignored(co)?
+    let ignored = precious_ignored(co, "")?
     if !ignored.is_empty() && !opts.discard_ignored {
         let result = kept(rec, "ignored files would be deleted; move them or discard them explicitly")
         result.ignored = move ignored
         return result
     }
-    let left = leftovers(ctx, rec, done.snap.head)?
+    let left = leftovers(ctx, rec, done.snap.head, ignored)?
     if !left.is_empty() && !opts.discard_local {
-        let result = kept(rec, "stashes or side branches made here were never uploaded; push them, or discard them explicitly")
-        result.local = left.lines()
+        let result = kept(rec, "stashes, side branches or nested repositories here were never uploaded; push them, or discard them explicitly")
+        result.local = left.doomed()
+        for line in left.staying() { result.local.push(line.clone()) }
         result.notes = done.result.warnings.clone()
         return result
     }
@@ -132,13 +217,25 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
         return kept(rec, "the checkout changed while it was being saved")
     }
     let notes = done.result.warnings.clone()
+    for line in left.staying() { notes.push(line.clone()) }
     drop_stashes(co, left)?
-    remove_worker(ctx, rec)?
+    // From here on the keeper is known to hold everything, so a removal cut short may be finished.
+    rec.state = "closing"
+    write_record(ctx, rec)?
+    let removed: Result<(), gitd.Error> = try {
+        try { remove_worker(ctx, rec)? } catch {
+            std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+            e => fail e,
+        }
+    }
+    if removed is .Err(e) {
+        return kept(rec, "the keeper has the work, but the checkout could not be deleted: delete $co by hand, then close again\n${e.message()}")
+    }
     delete_branches(store_of(ctx, rec.repo), left)?
     let result = kept(rec, "")
     result.removed = true
     result.ignored = move ignored
-    result.local = left.lines()
+    result.local = left.doomed()
     result.notes = move notes
     result
 }

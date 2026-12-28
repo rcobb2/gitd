@@ -183,8 +183,8 @@ priv fn plan_locked(root: str, site: Site, words: Vec<str>, allow_secrets: bool)
         let p = compare(site, name, ours, lookup(all, there))?
         if p.status == "new" || p.status == "update" {
             tips.push(p.new.clone())
-            if is_tag && marked(local_text(site.dir, ["cat-file", "-p", "$ours"])?) {
-                report.problems.push(Finding { commit: p.new.clone(), path: "(tag message)", kind: "secret", detail: "contains a private key" })
+            if is_tag && leaks(local_text(site.dir, ["cat-file", "-p", "$ours"])?) {
+                report.problems.push(Finding { commit: p.new.clone(), path: "(tag message)", kind: "secret", detail: "contains a private key or access token" })
             }
         } else if p.status != "up-to-date" {
             refusals.push(explain(root, site, p)?)

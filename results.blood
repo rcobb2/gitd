@@ -266,6 +266,7 @@ pub fn watch(ctx: gitd.worker.Ctx, repo: str, opts: Watch) -> u8
     let began = std.sys.Clock.now()
     let limit = std.num.min<u64>(opts.timeout, 1_000_000_000) * 1_000_000_000
     let seen: Option<Map<str, str>> = .None
+    let silent = false
     loop {
         let polled = std.sys.Clock.now()
         if snapshot_of(ctx, name, opts.pattern) is .Some(now) {
@@ -273,6 +274,12 @@ pub fn watch(ctx: gitd.worker.Ctx, repo: str, opts: Watch) -> u8
                 for c in changes(before, now) { std.sys.Stdio.write_out(render_change(c, opts.json))? }
             }
             seen = .Some(now.clone())
+            silent = false
+        } else if !silent {
+            // Said once per outage, so that a mistyped name does not wait in silence.
+            silent = true
+            let url = gitd.publish.scrub(gitd.worker.url_of(ctx, name))
+            std.sys.Stdio.eprintln("gitd: cannot read $url; waiting (check the repository name and that the keeper is running)")
         }
         while std.sys.Clock.now() - polled < POLL_NS {
             if limit > 0 && std.sys.Clock.now() - began >= limit { return 3 }

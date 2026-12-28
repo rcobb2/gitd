@@ -185,6 +185,14 @@ def subagents():
     assert not r["merged"] and r["conflicts"] == ["shared.txt"], r
     assert (git("rev-parse", "HEAD", cwd=pco), git("rev-parse", "HEAD", cwd=cco)) == before and git("status", "--porcelain", cwd=pco) == ""
     wk(A, "close", child["id"]); wk(A, "close", parent["id"])
+    keeper_of = start(A, "--task", "parent")["worker"]; pco = pathlib.Path(wk(A, "path", keeper_of["id"]).out.strip())
+    child = start(A, "--from", keeper_of["id"])["worker"]; cco = pathlib.Path(wk(A, "path", child["id"]).out.strip())
+    (cco / "d").mkdir(); (cco / "d" / "x.o").write_text("child"); (cco / "y.o").write_text("child"); git("add", "-f", "d/x.o", "y.o", cwd=cco); git("commit", "-qm", "objects", cwd=cco)
+    (pco / "d").write_text("parent"); (pco / "y.o").write_text("parent")
+    r = js(wk(A, "finish", "--into-parent", "--json", cwd=cco, code=1))
+    assert not r["merged"] and sorted(r["conflicts"]) == ["d", "y.o"] and (pco / "y.o").read_text() == "parent" and (pco / "d").read_text() == "parent", r
+    (pco / "d").unlink(); (pco / "y.o").unlink(); wk(A, "finish", "--into-parent", cwd=cco); assert (pco / "y.o").read_text() == "child"
+    wk(A, "close", keeper_of["id"])
     # The way an agent does it, from inside its own command: cwd picks the child over GITD_WORKER.
     probe = TMP / "sub"
     script = ('set -e; child=$(gitd worker start proj --from "$GITD_WORKER" --task sub); (cd "$child"; echo s > sub.txt; git add sub.txt; '
@@ -192,11 +200,11 @@ def subagents():
     wk(A, "start", "proj", "--task", "lead", "--", "sh", "-c", script)
     assert show(probe.read_text(), "sub.txt") == "s" and leftovers(A) == [] and ps(A) == []
 
-def ctrl_c():
-    probe = TMP / "pty"
+def ctrl_c(extra=(), probe_name="pty"):
+    probe = TMP / probe_name
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--task", "interrupt", "--", "sh", "-c",
+        os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--task", "interrupt", *extra, "--", "sh", "-c",
                          f'echo half > half; printf %s "$GITD_BRANCH" > {probe}; sleep 60; echo not-reached > late'], ENV)
     seen = b""; done = None; sent = False; end = time.time() + 60
     while done is None and time.time() < end:
@@ -242,6 +250,25 @@ def secrets():
     r = wk(A, "start", "proj", "--secret", "TOKEN", "--no-mask", "--", "sh", "-c", 'printf %s "$TOKEN"'); assert r.out == value, "--no-mask"
     r = wk(A, "start", "proj", "--secret", "ABSENT", "--", "true", code=127); assert leftovers(A) == [] and "ABSENT" in r.err, r.err
 
+def secret_ctrl_c():
+    value = "c7rlc-" + os.urandom(12).hex()
+    if not (A / "secret").exists(): run(GITD, "--root", A, "secret", "init")
+    run(GITD, "--root", A, "secret", "set", "HUSH", "--repo", "proj", inp=value.encode())
+    ctrl_c(["--secret", "HUSH", "--autosave", "1"], "pty-secret")
+
+def killed_git():
+    """A git that a signal killed answered nothing: it is run again after a key press, and otherwise
+    keeps the worker."""
+    shim, mark = TMP / "shim", TMP / "shim.mark"; shim.mkdir()
+    (shim / "git").write_text(f'#!/bin/sh\ncase "$*" in *"--end-of-options HEAD^{{commit}}"*) if [ ! -e {mark} ]; then : > {mark}; kill -$SHIM_SIG $$; fi;; esac\nexec {shutil.which("git")} "$@"\n')
+    (shim / "git").chmod(0o755)
+    for signame, code in (("INT", 0), ("TERM", 1)):
+        w = start(A)["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+        (co / "c").write_text("c"); git("add", "c", cwd=co); git("commit", "-qm", "c", cwd=co); head = git("rev-parse", "HEAD", cwd=co)
+        r = wk(A, "close", w["id"], code=code, env={"PATH": f"{shim}:{ENV['PATH']}", "SHIM_SIG": signame}); assert mark.exists(); mark.unlink()
+        if code: assert co.exists() and "was killed" in r.out + r.err, (r.out, r.err); wk(A, "close", w["id"])
+        assert git("rev-parse", f"{saved(w)}^", cwd=REPO) == head, "the snapshot lost the commits"
+
 def results():
     w = start(A, "--task", "checks")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
     (co / "r").write_text("r\n"); git("add", "r", cwd=co); git("commit", "-qm", "r", cwd=co); oid = git("rev-parse", "HEAD", cwd=co)
@@ -257,7 +284,8 @@ def results():
     wk(A, "close", w["id"])
 
 def watch():
-    quiet = run(GITD, "--root", A, "watch", "proj", "--timeout", "3", "--json", code=3); assert quiet.out == "", quiet.out
+    quiet = run(GITD, "--root", A, "watch", "proj", "--timeout", "3", "--json", code=3); assert quiet.out == "" and quiet.err == "", (quiet.out, quiet.err)
+    typo = run(GITD, "--root", A, "watch", "porj", "--timeout", "5", "--json", code=3); assert typo.out == "" and typo.err.count("cannot read") == 1, typo.err
     p = spawn(GITD, "--root", B, "watch", "proj", "--ref", "agent/*", "--timeout", "12", "--json")
     time.sleep(1.5); w = start(A, "--task", "watched")["worker"]; wk(A, "close", w["id"])
     line = json.loads(p.stdout.readline())
@@ -273,13 +301,94 @@ def opened():
     assert "looks like a secret" in r.err and "branch side" in r.err and "discard" in r.err, r.err
     w = ps(A)[0]; wk(A, "close", w["id"], code=1); wk(A, "close", w["id"], "--discard-local"); assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened]
+def held(co, root=A, **expect):
+    r = js(wk(root, "close", co.name, "--json", code=1))
+    assert not r["removed"] and co.exists(), r
+    for key, part in expect.items(): assert part in (r[key] if key == "reason" else " ".join(r[key])), (key, part, r)
+    return r
+
+def hidden_work():
+    """Work that a snapshot cannot carry keeps the checkout and says where it is."""
+    lib, seed = TMP / "lib", TMP / "seed"; git("init", "-q", "-b", "main", lib); (lib / "l").write_text("l\n"); git("add", "l", cwd=lib); git("commit", "-qm", "l", cwd=lib)
+    allow = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+    git("checkout", "-q", "-B", "withsub", "origin/main", cwd=seed); git("submodule", "add", "-q", lib, "sub", cwd=seed, env=allow)
+    git("commit", "-qm", "sub", cwd=seed); git("push", "-q", "origin", "withsub", cwd=seed); git("checkout", "-q", "-f", "main", cwd=seed)
+    def fresh():
+        w = start(A, "--base", "withsub")["worker"]; return pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    def repo(path):
+        git("init", "-q", path); (path / "n").write_text("n\n"); git("add", "n", cwd=path); git("commit", "-qm", "n", cwd=path)
+    co = fresh(); (co / "new").mkdir(); (co / "new" / "a").write_text("a"); (co / "new" / "run.o").write_text("o")
+    (co / "kept.log").mkdir(); (co / "new" / ".gitignore").write_text("*.log\n"); (co / "new" / "x.log").write_text("precious")
+    assert held(co, reason="ignored files")["ignored"] == ["new/x.log"]; (co / "new" / "x.log").unlink(); wk(A, "close", co.name)
+    co = fresh(); (co / "sub" / "notes").write_text("n"); held(co, reason="not initialised"); (co / "sub" / "notes").unlink(); wk(A, "close", co.name)
+    co = fresh(); git("submodule", "update", "--init", "-q", cwd=co, env=allow)
+    (TMP / ".gitconfig").write_text("[status]\n\tshowUntrackedFiles = no\n")
+    try: (co / "sub" / "new").write_text("n"); held(co, reason="nested git repository sub")
+    finally: (TMP / ".gitconfig").unlink()
+    (co / "sub" / "new").unlink()
+    exclude = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co / "sub")) / "info" / "exclude"; exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text("*.data\n"); (co / "sub" / "r.data").write_text("r"); held(co, ignored="sub/r.data"); wk(A, "close", co.name, "--discard-ignored")
+    for name in ("a\tb", os.fsdecode(b"a\xffb")):
+        co = fresh(); repo(co / name); held(co, reason="nested git repository"); shutil.rmtree(co / name); wk(A, "close", co.name)
+    co = fresh(); (co / "td").mkdir(); (co / "td" / "f").write_text("f"); git("add", "td", cwd=co); git("commit", "-qm", "td", cwd=co); repo(co / "td")
+    held(co, local="repository inside td"); wk(A, "close", co.name, "--discard-local")
+    assert leftovers(A) == []
+
+def removal():
+    """Permissions, an interrupted removal and a vanished checkout neither strand nor lose work."""
+    def fresh():
+        w = start(A)["worker"]; return w, pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    w, co = fresh(); (co / "ro").mkdir(); (co / "ro" / "f").write_text("f"); (co / "ro").chmod(0o555)
+    wk(A, "close", w["id"]); assert not co.exists() and show(saved(w), "ro/f") == "f"
+    w, co = fresh(); (co / "locked").mkdir(); (co / "locked" / "f").write_text("f"); (co / "locked").chmod(0)
+    try:
+        for verb in ("save", "close"):
+            r = wk(A, verb, w["id"], code=1); assert "cannot read part of the checkout" in r.out + r.err, (r.out, r.err)
+    finally: (co / "locked").chmod(0o755)
+    wk(A, "close", w["id"]); assert show(saved(w), "locked/f") == "f"
+    # What a killed `worktree remove` leaves: the record says so and files are gone.
+    w, co = fresh(); (co / "u").write_text("u"); wk(A, "save", w["id"])
+    record = A / "work" / "proj" / f"{w['id']}.json"
+    def interrupted():
+        data = json.loads(record.read_text()); data["state"] = "closing"; record.write_text(json.dumps(data))
+    interrupted(); (co / "u").unlink()
+    r = wk(A, "save", w["id"], code=1); assert "close it to finish" in r.err and show(saved(w), "u") == "u", r.err
+    (co / "later").write_text("later"); wk(A, "close", w["id"]); assert show(saved(w), "later") == "later"
+    w, co = fresh(); (co / "u").write_text("u"); wk(A, "save", w["id"]); record = A / "work" / "proj" / f"{w['id']}.json"
+    interrupted(); (co / "u").unlink()
+    assert "interrupted" in wk(A, "close", w["id"]).out and not co.exists() and show(saved(w), "u") == "u"
+    w, co = fresh(); (co / "only").write_text("only"); stop()
+    try: wk(A, "close", w["id"], code=1)
+    finally: serve()
+    shutil.rmtree(co); wk(A, "close", w["id"]); assert show(saved(w), "only") == "only" and leftovers(A) == []
+
+def shared_store():
+    """One worker's close never deletes what another made, and waits for a git that is running."""
+    def fresh():
+        w = start(A)["worker"]; return w, pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (a, ca), (b, cb) = fresh(), fresh()
+    git("switch", "-q", "main", cwd=cb); (cb / "shared.txt").write_text("stashed by b\n"); git("stash", "push", "-q", "-m", "b-work", cwd=cb)
+    (cb / "bm").write_text("b"); git("add", "bm", cwd=cb); git("commit", "-qm", "b-on-main", cwd=cb); git("switch", "-q", b["branch"], cwd=cb)
+    git("switch", "-q", "main", cwd=ca); git("switch", "-q", a["branch"], cwd=ca)
+    r = js(wk(A, "close", a["id"], "--discard-local", "--json"))
+    assert r["removed"] and r["local"] == [] and len(r["notes"]) == 2, r
+    assert "b-work" in git("stash", "list", cwd=cb) and git("log", "-1", "--format=%s", "main", cwd=cb) == "b-on-main"
+    lock = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=cb)) / "index.lock"; lock.write_text("")
+    assert "git is running" in wk(A, "close", b["id"], "--discard-local", code=1).out and cb.exists()
+    lock.unlink(); wk(A, "close", b["id"], "--discard-local")
+    w, co = fresh(); (co / "x").write_text("1"); git("add", "x", cwd=co); git("commit", "-qm", "one", cwd=co); git("push", "-q", cwd=co)
+    git("commit", "-q", "--amend", "-m", "amended", cwd=co)
+    assert "git push --force-with-lease" in wk(A, "close", w["id"], code=1).out
+    wk(A, "note", w["id"], "--set", "amended", code=1)
+    git("push", "-q", "--force-with-lease", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git]
 passed, failed, skipped = 0, [], []
 try:
     setup()
     for fn in CASES:
         if ONLY and fn.__name__ not in ONLY: continue
-        if fn is secrets and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
+        if fn in (secrets, secret_ctrl_c) and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
         t = time.time()
         try: fn(); passed += 1; print(f"ok   {fn.__name__} ({time.time()-t:.1f}s)", flush=True)
         except Exception as e:
