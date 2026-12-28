@@ -125,7 +125,26 @@ def killed_git_locks():
     wait(lambda: b.status(a.name)["failures"] == 0)
 
 
-SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks]
+def broken_repo_does_not_block_secrets():
+    a, b, base = pair("broken")
+    turn(False)
+    a.cli("init", "Twin")
+    b.cli("init", "twin")
+    key = tmp / "faults_signer"
+    run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key)
+    statement = tmp / "faults_statement"
+    statement.write_text(f"gitd-machines 1\nwriter {a.name}\nversion 1\nparent -\n\n")
+    run("ssh-keygen", "-Y", "sign", "-n", "gitd-secret-v1", "-f", key, statement)
+    signed = statement.read_bytes() + statement.with_suffix(".sig").read_bytes()
+    machines = a.root / "secret" / "data" / "machines"
+    machines.mkdir(parents=True)
+    (machines / a.name).write_bytes(signed)
+    turn(True)
+    wait(lambda: (b.root / "secret/data/machines" / a.name).exists())
+    assert "collision" in b.status(a.name)["error"]
+
+
+SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks, broken_repo_does_not_block_secrets]
 
 ran = 0
 for test in SECTIONS:

@@ -689,10 +689,9 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer) -> s
         let problem = fetched ?? "cannot fetch or apply peer repository"
         if !problem.is_empty() { error = problem }
     }
-    if error.is_empty() {
-        let imported: Option<()> = try fetch_secrets(root, peer)
-        if imported.is_none() { error = "cannot import peer secret snapshot" }
-    }
+    // Even when a repository fails: a revocation must not wait for it.
+    let imported: Option<()> = try fetch_secrets(root, peer)
+    if imported.is_none() && error.is_empty() { error = "cannot import peer secret snapshot" }
     error
 }
 
