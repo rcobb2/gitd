@@ -50,10 +50,19 @@ printf '%s\\n' '{"Self":{"DNSName":"test.example.ts.net.","TailscaleIPs":["100.0
 fake.chmod(0o755)
 
 
+allocated_ports = set()
+
+
 def unused_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Keeper listeners are opened later. Do not hand the same port to two
+    # keepers (or a proxy) while neither has started listening yet.
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in allocated_ports:
+            allocated_ports.add(port)
+            return port
 
 
 def run(*argv, cwd=tmp, inp=None, ok=True):
@@ -88,7 +97,7 @@ class Proxy(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, upstream):
-        super().__init__(("127.0.0.1", 0), Forward)
+        super().__init__(("127.0.0.1", unused_port()), Forward)
         self.upstream = upstream
         self.enabled = True
         self.mode = "normal"
