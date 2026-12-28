@@ -214,6 +214,7 @@ def one_round_per_peer():
         draft.replace(listing)
 
     fake_tailscale = tools / "tailscale"
+    original = fake_tailscale.read_text()
     fake_tailscale.write_text('#!/bin/sh\nexec cat "$TEST_TAILNET"\n')
     fake_tailscale.chmod(0o755)
     keeper = Keeper("overlap")
@@ -233,6 +234,7 @@ def one_round_per_peer():
     finally:
         hold.clear()
         del env["TEST_TAILNET"], env["http_proxy"], env["no_proxy"]
+        fake_tailscale.write_text(original)
         proxy.shutdown()
 
 def wake_skips_backoff():
