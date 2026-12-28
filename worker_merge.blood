@@ -127,7 +127,7 @@ fn merge_branches(ctx: Ctx, child: Record, parent: Record) -> Merged
         let lost = overwritten(into, base, tip)?
         if !lost.is_empty() {
             let reason = "the merge would overwrite files of the parent that are not committed; move them first"
-            return Merged { done: false, reason: reason.clone(), conflicts: lost }
+            return Merged { done: false, reason, conflicts: lost }
         }
         return merge_in_checkout(into, tip, message)?
     }

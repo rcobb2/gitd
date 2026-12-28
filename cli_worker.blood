@@ -357,7 +357,7 @@ fn note(root: str, words: Vec<str>) -> u8
         let (ctx, rec) = reached(root, w)?
         let saved = gitd.worker.save(ctx, rec.id, text, .{})?
         show(w.has("--json"), gitd.worker.render_save_text(saved), gitd.worker.render_save_json(saved))?
-        return 0
+        return if saved.branch_error.is_empty() { 0 } else { 1 }
     }
     let ctx = local(root)?
     let rec = named(ctx, w)?

@@ -379,6 +379,7 @@ def shared_store():
     w, co = fresh(); (co / "x").write_text("1"); git("add", "x", cwd=co); git("commit", "-qm", "one", cwd=co); git("push", "-q", cwd=co)
     git("commit", "-q", "--amend", "-m", "amended", cwd=co)
     assert "git push --force-with-lease" in wk(A, "close", w["id"], code=1).out
+    wk(A, "note", w["id"], "--set", "amended", code=1)
     git("push", "-q", "--force-with-lease", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
 
 CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git]
