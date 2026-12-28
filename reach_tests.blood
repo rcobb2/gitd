@@ -155,7 +155,8 @@ priv fn fixture_parity(dir: str, seed: u64)
     let commits = make_graph(dir, seed)?
     let repo = git.open(dir)?
     let tag = git.refs.resolve_ref(repo, "refs/tags/outer")?
-    let store = git.object.Store.open(repo)?
+    let store = gitd.objread.open(repo)?
+    defer store.close()
     let tips: Vec<git.Oid> = [commits[11], commits[3], commits[0], tag]
     let all = oid_set(git_ok(dir, ["rev-list", "--objects", "--all"])?)?
     let full = plan(repo, mut store, Want { wants: tips.clone() })?
@@ -211,7 +212,8 @@ priv fn shallow_parity(dir: str, seed: u64)
     std.sys.Fs.make_dir_all(src)?
     let commits = make_graph(src, seed)?
     let repo = git.open(src)?
-    let store = git.object.Store.open(repo)?
+    let store = gitd.objread.open(repo)?
+    defer store.close()
     let rng = std.rand.seeded(seed + 34)
     for i in 0..6 {
         let at = std.path.join(dir, "clone-${i}")
@@ -312,7 +314,8 @@ test "want tags, trees and blobs with blob:none; reject broken push edges" {
         let malformed = git.Oid.parse(git_ok(dir, ["hash-object", "--literally", "-w", "-t", "tree", input.clone()])?)?
         std.sys.Fs.write(input, std.bytes.of_str("truncated commit"))?
         let broken = git.Oid.parse(git_ok(dir, ["hash-object", "--literally", "-w", "-t", "commit", input])?)?
-        let store = git.object.Store.open(repo)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
         for oid in [bad_tree, wrong, malformed, broken] { assert !connected(repo, mut store, [oid], [blob])? }
         assert connected(repo, mut store, [tip], [commits[10]])?
         for want in [tip, tree, tag, blob] {

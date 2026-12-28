@@ -3,32 +3,183 @@ namespace gitd.packout
 priv const WRITE_BYTES: u64 = 65_536
 priv const COMPRESSION_LEVEL: u8 = 1
 
-pub fn write(repo: git.Repo, mut store: git.object.Store, objects: Vec<git.Oid>)
+pub struct PackOpts {
+    pub ofs_delta: bool = false
+    pub thin_have: std.BTreeSet<git.Oid> = std.BTreeSet.new()
+}
+
+@derive(Copy)
+priv struct Sent {
+    priv offset: u64
+    priv depth: u64
+}
+
+priv struct Candidate {
+    priv oid: git.Oid
+    priv location: Option<gitd.objread.Location>
+    priv packed: Option<gitd.objread.Packed> = .None
+    priv visiting: bool = false
+    priv sent: Option<Sent> = .None
+}
+
+priv struct Stream {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WRITE_BYTES)
+    priv hash: std.crypto.Sha1 = std.crypto.Sha1.new()
+    priv offset: u64 = 0
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv encoded: Vec<u8> = []
+    priv scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+}
+
+pub fn write(repo: git.Repo, mut store: gitd.objread.Store, objects: Vec<git.Oid>, opts: PackOpts)
     needs { std.sys.Fs, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
     if repo.object_format()? != git.ObjectFormat.Sha1 || store.format != git.ObjectFormat.Sha1 {
         fail gitd.Error.Refused { msg: "only SHA-1 packs are supported" }
     }
-    if objects.len() > std.u32.MAX.to_u64() {
+    if objects.len() > gitd.objread.MAX_ENTRIES {
         fail gitd.Error.Refused { msg: "too many objects for a Git pack" }
     }
-    let pending = std.bytes.Bytes.with_capacity(WRITE_BYTES)
-    let hash = std.crypto.Sha1.new()
-    let header = pack_header(2, objects.len().to_u32())
-    emit(mut pending, header)?
-    let encoded: Vec<u8> = []
-    let scratch = std.compress.deflate.CompressScratch.new()
-    hash.update(header)
-    for oid in objects {
-        let obj = store.read(oid)?
-        encoded.clear()
-        let _ = encode_entry(mut encoded, obj.kind, obj.data.view_of(), mut scratch)
-        let bytes = encoded.view_of()
-        hash.update(bytes)
-        emit(mut pending, bytes)?
+    let candidates = plan(mut store, objects)?
+    let by_oid: std.BTreeMap<git.Oid, u64> = std.BTreeMap.new()
+    for row in 0..candidates.len() { by_oid.insert(candidates[row].oid, row) }
+    let stream = Stream {}
+    let header = pack_header(2, candidates.len().to_u32())
+    stream.push(header)?
+    let stack: Vec<u64> = []
+    for row in 0..candidates.len() {
+        if candidates[row].sent is .Some(_) { continue }
+        base_chain(mut candidates, by_oid, row, mut stack)
+        let i = stack.len()
+        while i != 0 {
+            i -= 1
+            let cur = stack[i]
+            let offset = stream.offset
+            let depth = send_entry(mut stream, mut store, candidates, by_oid, cur, opts)?
+            candidates[cur].sent = .Some(Sent { offset, depth })
+        }
+        stack.clear()
     }
-    let trailer = hash.finish()
-    emit(mut pending, trailer)?
-    if pending.len() != 0 { gitd.Out.write(pending.view_of())? }
+    let trailer = stream.hash.finish()
+    emit(mut stream.pending, trailer)?
+    if stream.pending.len() != 0 { gitd.Out.write(stream.pending.view_of())? }
+}
+
+priv fn plan(mut store: gitd.objread.Store, objects: Vec<git.Oid>) -> Vec<Candidate>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let seen: std.BTreeSet<git.Oid> = std.BTreeSet.new()
+    let candidates: Vec<Candidate> = []
+    for oid in objects {
+        if seen.insert(oid) { candidates.push(Candidate { oid, location: store.locate(oid)? }) }
+    }
+    // Both inspection and copying follow disk order wherever dependencies permit it.
+    candidates.sort_by { a, b =>
+        match (a.location, b.location) {
+            (.Some(x), .Some(y)) => {
+                if x.pack != y.pack { std.Ord.cmp(x.pack, y.pack) } else { std.Ord.cmp(x.offset, y.offset) }
+            },
+            (.Some(_), .None) => .Less,
+            (.None, .Some(_)) => .Greater,
+            (.None, .None) => git.Oid.cmp(a.oid, b.oid),
+        }
+    }
+    for row in 0..candidates.len() {
+        if candidates[row].location is .Some(loc) { candidates[row].packed = .Some(store.inspect(loc)?) }
+    }
+    candidates
+}
+
+priv fn base_chain(mut candidates: Vec<Candidate>, by_oid: std.BTreeMap<git.Oid, u64>, first: u64, mut stack: Vec<u64>) {
+    let row = first
+    while candidates[row].sent.is_none() {
+        candidates[row].visiting = true
+        stack.push(row)
+        let .Some(entry) = candidates[row].packed else { break }
+        let gitd.objread.Kind.Delta { base, .. } = entry.kind else { break }
+        let .Some(parent) = by_oid.get_cloned(base) else { break }
+        if candidates[parent].sent.is_some() { break }
+        if candidates[parent].visiting {
+            // Different copies of the same OID can choose opposite edges in different packs.
+            candidates[row].packed = .None
+            break
+        }
+        row = parent
+    }
+}
+
+priv fn send_entry(mut stream: Stream, mut store: gitd.objread.Store, candidates: Vec<Candidate>,
+    by_oid: std.BTreeMap<git.Oid, u64>, row: u64, opts: PackOpts) -> u64
+    needs { gitd.Out, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let candidate = candidates[row]
+    if candidate.packed is .Some(entry) {
+        match entry.kind {
+            .Full { .. } => {
+                store.raw(entry, mut stream.raw)?
+                stream.push_raw(0)?
+                return 0
+            },
+            .Delta { base, .. } => {
+                if by_oid.get_cloned(base) is .Some(parent) {
+                    if candidates[parent].sent is .Some(sent) && sent.depth < gitd.objread.MAX_DELTA_DEPTH {
+                        let ofs: Option<u64> = if opts.ofs_delta { .Some(sent.offset) } else { .None }
+                        copy_delta(mut stream, mut store, entry, base, ofs)?
+                        return sent.depth + 1
+                    }
+                } else if opts.thin_have.contains(base) {
+                    copy_delta(mut stream, mut store, entry, base, .None)?
+                    return 1
+                }
+            },
+        }
+    }
+    let obj = store.read(candidate.oid)?
+    stream.encoded.clear()
+    let _ = encode_entry(mut stream.encoded, obj.kind, obj.data.view_of(), mut stream.scratch)
+    push(mut stream.hash, mut stream.pending, mut stream.offset, stream.encoded.view_of())?
+    0
+}
+
+priv fn copy_delta(mut stream: Stream, mut store: gitd.objread.Store, entry: gitd.objread.Packed,
+    base: git.Oid, ofs_base: Option<u64>) needs { gitd.Out, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    store.raw(entry, mut stream.raw)?
+    stream.encoded.clear()
+    if ofs_base is .Some(base_at) {
+        put_header(mut stream.encoded, 6, entry.size)
+        put_distance(mut stream.encoded, stream.offset - base_at)
+    } else {
+        put_header(mut stream.encoded, 7, entry.size)
+        for i in 0..20 { stream.encoded.push(base.byte(i)) }
+    }
+    push(mut stream.hash, mut stream.pending, mut stream.offset, stream.encoded.view_of())?
+    stream.push_raw(entry.body - entry.location.offset)?
+}
+
+priv fn put_distance(mut into: Vec<u8>, distance: u64) {
+    let bytes: [u8; 10] = [0; 10]
+    let at: u64 = 9
+    bytes[at] = (distance & 127).to_u8()
+    let left = distance >> 7
+    while left != 0 {
+        left -= 1
+        at -= 1
+        bytes[at] = (left & 127).to_u8() | 128
+        left >>= 7
+    }
+    into.push_bytes(bytes[at..10])
+}
+
+priv fn Stream.push(mut s: Stream, bytes: [u8]) needs { gitd.Out } fails { std.sys.IoError } {
+    push(mut s.hash, mut s.pending, mut s.offset, bytes)?
+}
+
+priv fn Stream.push_raw(mut s: Stream, skip: u64) needs { gitd.Out } fails { std.sys.IoError } {
+    push(mut s.hash, mut s.pending, mut s.offset, s.raw.view_range(skip, s.raw.len()))?
+}
+
+priv fn push(mut hash: std.crypto.Sha1, mut pending: std.bytes.Bytes, mut offset: u64, bytes: [u8])
+    needs { gitd.Out } fails { std.sys.IoError } {
+    hash.update(bytes)
+    offset += bytes.len
+    emit(mut pending, bytes)?
 }
 
 priv fn emit(mut pending: std.bytes.Bytes, bytes: [u8]) needs { gitd.Out } fails { std.sys.IoError } {
@@ -68,6 +219,10 @@ priv fn put_entry_header(mut into: Vec<u8>, kind: git.ObjectKind, size: u64) {
         .Blob => 3,
         .Tag => 4,
     }
+    put_header(mut into, code, size)
+}
+
+priv fn put_header(mut into: Vec<u8>, code: u8, size: u64) {
     let left = size >> 4
     let byte = (code << 4) | (size & 15).to_u8()
     while left != 0 {

@@ -121,7 +121,7 @@ priv enum WalkMode { Have, Send, Check }
 
 // A cut applies to parent edges only. The commit's tree is always traversed.
 priv fn Walk.run(
-    mut walk: Walk, mut store: git.object.Store, cuts: std.SecureMap<Key, bool>,
+    mut walk: Walk, mut store: gitd.objread.Store, cuts: std.SecureMap<Key, bool>,
     stop: std.SecureMap<Key, git.ObjectKind>, trusted: std.SecureMap<Key, bool>, mode: WalkMode, blob_none: bool,
 ) needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
     while !walk.pending.is_empty() || !walk.trees.is_empty() {
@@ -196,7 +196,7 @@ priv fn add_ids(mut set: std.SecureMap<Key, bool>, ids: [git.Oid]) fails { gitd.
 }
 
 priv fn client_boundaries(
-    mut store: git.object.Store, ids: [git.Oid], key: std.crypto.SipKey,
+    mut store: gitd.objread.Store, ids: [git.Oid], key: std.crypto.SipKey,
 ) -> std.SecureMap<Key, bool> needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
     bounded(ids.len, MAX_INPUTS)?
     let client: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
@@ -219,7 +219,7 @@ priv struct CommitAt {
     depth: u64 = 1
 }
 
-priv fn commit_roots(mut store: git.object.Store, ids: [git.Oid]) -> Vec<CommitAt>
+priv fn commit_roots(mut store: gitd.objread.Store, ids: [git.Oid]) -> Vec<CommitAt>
     needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
     bounded(ids.len(), MAX_INPUTS)?
     let roots: Vec<CommitAt> = []
@@ -244,7 +244,7 @@ priv fn commit_roots(mut store: git.object.Store, ids: [git.Oid]) -> Vec<CommitA
 // FIFO means a depth-limited traversal first encounters each commit at its
 // shortest distance from any want, even when merges provide competing paths.
 priv fn select_commits(
-    mut store: git.object.Store, roots: Vec<CommitAt>, depth: u64, since: Option<i64>,
+    mut store: gitd.objread.Store, roots: Vec<CommitAt>, depth: u64, since: Option<i64>,
     excluded: std.SecureMap<Key, u64>, key: std.crypto.SipKey,
 ) -> std.SecureMap<Key, u64> needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
     let seen: std.SecureMap<Key, u64> = std.SecureMap.with_key(key)
@@ -284,7 +284,7 @@ priv struct Shallows {
 // commit then makes its entire ancestry uninteresting, including any ancestor
 // reached by another, newer route (ordinary --since just prunes at that edge).
 priv fn limit_since(
-    mut store: git.object.Store, mut selected: std.SecureMap<Key, u64>,
+    mut store: gitd.objread.Store, mut selected: std.SecureMap<Key, u64>,
     excluded: std.SecureMap<Key, u64>, key: std.crypto.SipKey,
 ) needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
     let old: Vec<CommitAt> = []
@@ -298,7 +298,7 @@ priv fn limit_since(
 }
 
 priv fn shallow_plan(
-    mut store: git.object.Store, w: Want, client: std.SecureMap<Key, bool>, key: std.crypto.SipKey,
+    mut store: gitd.objread.Store, w: Want, client: std.SecureMap<Key, bool>, key: std.crypto.SipKey,
 ) -> Shallows needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
     let out = Shallows { cuts: std.SecureMap.with_key(key) }
     let dated = w.deepen_since is .Some(_) || !w.deepen_not.is_empty()
@@ -357,7 +357,7 @@ priv fn selected_commit(selected: std.SecureMap<Key, u64>, id: Key) -> bool {
 }
 
 priv fn add_tags(
-    repo: git.Repo, mut store: git.object.Store, mut send: Walk, have: Walk,
+    repo: git.Repo, mut store: gitd.objread.Store, mut send: Walk, have: Walk,
 ) needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
     let tags = git.refs.list_tags(repo)?
     bounded(tags.len(), MAX_INPUTS)?
@@ -390,7 +390,7 @@ priv fn add_tags(
 
 /// Computes which objects and shallow updates to send. `include_tag` considers
 /// annotated `refs/tags/*` read through `git.refs` in the supplied repository.
-pub fn plan(repo: git.Repo, mut store: git.object.Store, w: Want) -> Plan
+pub fn plan(repo: git.Repo, mut store: gitd.objread.Store, w: Want) -> Plan
     needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
     let key = walk_key()?
     let empty_kinds: std.SecureMap<Key, git.ObjectKind> = std.SecureMap.with_key(key)
@@ -419,7 +419,7 @@ pub fn plan(repo: git.Repo, mut store: git.object.Store, w: Want) -> Plan
 
 /// Checks new objects without walking past trusted old tips. Returns false for
 /// missing objects, wrong edge types or invalid object data; I/O failures escape.
-pub fn connected(_repo: git.Repo, mut store: git.object.Store, new_tips: Vec<git.Oid>, old_tips: Vec<git.Oid>) -> bool
+pub fn connected(_repo: git.Repo, mut store: gitd.objread.Store, new_tips: Vec<git.Oid>, old_tips: Vec<git.Oid>) -> bool
     needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
     let key = walk_key()?
     let trusted: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
