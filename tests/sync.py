@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import random
+import shlex
 import shutil
 import signal
 import socket
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 
 parser = argparse.ArgumentParser()
@@ -38,6 +40,11 @@ env["PATH"] = f'{tools}:{scratch.parent.parent / "tools"}:{env["PATH"]}'
 fake = tools / "tailscale"
 fake.write_text("""#!/bin/sh
 test "$*" = 'status --json' || exit 42
+if [ -n "$TEST_TAILNET" ]; then
+    cat "$TEST_TAILNET"
+    cp "$TEST_TAILNET" "$TEST_TAILNET.seen"
+    exit
+fi
 printf '%s\\n' '{"Self":{"DNSName":"test.example.ts.net.","TailscaleIPs":["100.0.0.1"]},"CurrentTailnet":{"MagicDNSSuffix":"example.ts.net"},"Peer":{"proxy":{"DNSName":"proxy.example.ts.net.","TailscaleIPs":["100.0.0.2"],"Tags":[]}}}'
 """)
 fake.chmod(0o755)
@@ -85,6 +92,7 @@ class Proxy(http.server.ThreadingHTTPServer):
         self.upstream = upstream
         self.enabled = True
         self.mode = "normal"
+        self.hits = 0
         self.entered = threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -98,6 +106,11 @@ class Forward(http.server.BaseHTTPRequestHandler):
         pass
 
     def proxy(self):
+        self.server.hits += 1
+        if self.path.startswith("http://"):
+            target = urlsplit(self.path)
+            assert target.netloc == "newcomer.example.ts.net:9418"
+            self.path = target.path + (f"?{target.query}" if target.query else "")
         if not self.server.enabled:
             self.send_error(503)
             return
@@ -166,6 +179,7 @@ class Keeper:
         self.tail = unused_port()
         self.proc = None
         self.log = self.root.parent / f"{self.name}.log"
+        self.extra = {}
 
     def configure(self, links):
         config = f"node = {self.name}\nrole = keeper\nlocal_port = {self.local}\ntailnet_port = {self.tail}\n"
@@ -177,7 +191,7 @@ class Keeper:
 
     def start(self):
         with self.log.open("ab") as log:
-            self.proc = subprocess.Popen([binary, "--root", self.root, "serve"], cwd=tmp, env=env,
+            self.proc = subprocess.Popen([binary, "--root", self.root, "serve"], cwd=tmp, env={**env, **self.extra},
                                          stdout=log, stderr=log, start_new_session=True)
         def ready():
             assert self.proc.poll() is None, self.log.read_text()
@@ -216,6 +230,27 @@ class Keeper:
 nodes = [Keeper(name) for name in ("alpha", "beta", "gamma")]
 a, b, c = nodes
 links = {(x.name, y.name): Proxy(y.tail) for x in nodes for y in nodes if x != y}
+tagged = Proxy(c.tail)
+tailnet = tmp / "alpha-tailnet.json"
+a.extra.update(TEST_TAILNET=str(tailnet), http_proxy=tagged.url, no_proxy="127.0.0.1")
+
+
+def tag_keeper(on):
+    status = {
+        "Self": {"DNSName": "test.example.ts.net.", "TailscaleIPs": ["100.0.0.1"]},
+        "CurrentTailnet": {"MagicDNSSuffix": "example.ts.net"},
+        "Peer": {
+            "proxy": {"DNSName": "proxy.example.ts.net.", "TailscaleIPs": ["100.0.0.2"]},
+            "newcomer": {"DNSName": "newcomer.example.ts.net.", "TailscaleIPs": ["100.0.0.3"],
+                         "Tags": ["tag:gitd-keeper"] if on else []},
+        },
+    }
+    draft = tailnet.with_suffix(".new")
+    draft.write_text(json.dumps(status))
+    draft.replace(tailnet)
+
+
+tag_keeper(False)
 for x in nodes:
     x.configure({y.name: links[x.name, y.name] for y in nodes if x != y})
 src = tmp / "source"
@@ -510,12 +545,128 @@ try:
     for node in nodes:
         git("fsck", "--strict", cwd=node.bare())
     section(f"soak: {count} iterations, seed={args.seed}, {args.soak}s")
+
+    remote = tmp / "follow-remote.git"
+    git("init", "-q", "--bare", "-b", "main", remote)
+    before = {n.name: (n.root / "config").read_text() for n in (a, b)}
+    follow = f"remote.following = {remote.as_uri()}\nremote.following.follow = remote\nremote.following.fetch_seconds = 1\n"
+    turn(False)
+    for n in (a, b):
+        n.cli("init", "following")
+        (n.root / "config").write_text(before[n.name] + follow)
+    initial = commit(joint)
+    git("push", "-q", remote, f"{initial}:refs/heads/main", cwd=src)
+    for n in (a, b):
+        wait(lambda: n.ref(repo="following") == initial, 20)
+        # The previous tip was published; following a remote rewrite can safely keep it.
+        git("update-ref", f"refs/gitd/sent/origin/{initial}", initial, cwd=n.bare("following"))
+    replacement = commit()
+    git("push", "-q", "-f", remote, f"{replacement}:refs/heads/main", cwd=src)
+    for n in (a, b):
+        wait(lambda: n.ref(repo="following") == replacement, 20)
+        captured(n, "refs/heads/main", replacement, "following")
+    turn(True)
+    converged(replacement, repo="following", seconds=60)
+    wait(lambda: len({n.ref("refs/gitd/state", "following") for n in nodes}) == 1, 40)
+    for n in nodes:
+        assert not git("for-each-ref", "refs/heads/conflict/", cwd=n.bare("following"))
+    section("two keepers following the same remote rewrite keep a single visible branch")
+
+    def config_errors():
+        return sum(line.startswith("gitd: publish:") for line in a.log.read_text().splitlines())
+
+    config = a.root / "config"
+    seen = config_errors()
+    bad = before[a.name] + follow.replace("follow = remote", "follow = wrong")
+    config.write_text(bad)
+    wait(lambda: config_errors() == seen + 1, 10)
+    time.sleep(2.5)
+    assert config_errors() == seen + 1
+    config.write_text(bad.replace("wrong", "still-wrong"))
+    wait(lambda: config_errors() == seen + 2, 10)
+    section("bad publishing config is logged once per content change")
+
+    real_git = shutil.which("git", path=env["PATH"])
+    slow = tmp / "slow.git"
+    git("init", "-q", "--bare", slow)
+    pids = tmp / "blocked-publish.pids"
+    wrapper = tools / "git"
+    wrapper.write_text(f"""#!/bin/sh
+if [ -n "$TEST_SLOW_REMOTE" ]; then
+    for arg in "$@"; do
+        if [ "$arg" = "$TEST_SLOW_REMOTE" ]; then
+            sleep 120 &
+            blocker=$!
+            printf '%s %s\\n' "$$" "$blocker" > "$TEST_SLOW_PIDS"
+            wait "$blocker"
+            exit 1
+        fi
+    done
+fi
+exec {shlex.quote(real_git)} "$@"
+""")
+    wrapper.chmod(0o755)
+    a.stop()
+    a.cli("init", "blocked")
+    config.write_text(before[a.name] + f"remote.blocked = {slow.as_uri()}\nremote.blocked.fetch_seconds = 1\n")
+    a.extra.update(TEST_SLOW_REMOTE=slow.as_uri(), TEST_SLOW_PIDS=str(pids))
+    a.start()
+    wait(lambda: pids.exists() and len(pids.read_text().split()) == 2, 12)
+    child_pids = [int(pid) for pid in pids.read_text().split()]
+    tip = commit(joint)
+    a.push(tip, "refs/heads/during-publish")
+    wait(lambda: b.ref("refs/heads/during-publish") == tip, 20)
+    assert all(pathlib.Path(f"/proc/{pid}").exists() for pid in child_pids)
+    start = time.monotonic()
+    a.stop()
+    assert time.monotonic() - start < 8
+
+    def exited(pid):
+        try:
+            return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].startswith(" Z ")
+        except FileNotFoundError:
+            return True
+
+    wait(lambda: all(exited(pid) for pid in child_pids), 5)
+    config.write_text(before[a.name])
+    (b.root / "config").write_text(before[b.name])
+    a.start()
+    section("slow file remote leaves sync and pushes running; SIGTERM kills its Git group")
+
+    # A can reach C only over the tagged peer's HTTP proxy. Disable A's inbound tailnet
+    # traffic so its fake status acknowledgment comes from scheduler discovery.
+    for edge in ((a, c), (c, a), (b, c), (c, b), (b, a)):
+        links[edge[0].name, edge[1].name].enabled = False
+    a_pid = a.proc.pid
+    c.cli("init", "new-member")
+    discovered = commit(joint)
+    c.push(discovered, repo="new-member")
+    tag_keeper(True)
+    wait(lambda: a.ref(repo="new-member") == discovered, 85)
+    assert a.proc.pid == a_pid
+    tag_keeper(False)
+    acknowledged_status = tailnet.with_suffix(".json.seen")
+    wait(lambda: acknowledged_status.exists() and acknowledged_status.read_bytes() == tailnet.read_bytes(), 80)
+    departing = commit(discovered)
+    c.push(departing, repo="new-member")
+    b.cli("init", "configured-peer")
+    configured = commit(joint)
+    b.push(configured, repo="configured-peer")
+    a.now()
+    wait(lambda: a.ref(repo="configured-peer") == configured, 35)
+    assert a.ref(repo="new-member") == discovered and a.proc.pid == a_pid
+    hits = tagged.hits
+    a.now()
+    time.sleep(3)
+    assert tagged.hits == hits and a.ref(repo="new-member") == discovered
+    section("tagged keeper joins and leaves live; configured peer continues to sync")
 finally:
     for node in nodes:
         with contextlib.suppress(Exception):
             node.stop()
     for link in links.values():
         link.server_close()
+    tagged.server_close()
     if not args.keep and not sys.exc_info()[0]:
         shutil.rmtree(tmp)
     else:
