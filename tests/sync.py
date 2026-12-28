@@ -125,8 +125,9 @@ class Forward(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"../../escape\n")
             return
         headers = {k: v for k, v in self.headers.items()
-                   if k.lower() not in ("connection", "x-forwarded-for", "tailscale-app-capabilities")}
+                   if k.lower() not in ("connection", "host", "x-forwarded-for", "tailscale-app-capabilities")}
         headers.update({
+            "Host": "test.example.ts.net:9418",
             "X-Forwarded-For": "100.0.0.2",
             "Tailscale-App-Capabilities": '{"example.com/cap/gitd":[{"access":"keeper"}]}',
         })

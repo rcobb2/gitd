@@ -321,3 +321,11 @@ test "the policy example is valid JSON naming both tags and the port" {
         assert text.contains(part)
     }
 }
+
+test "only this machine's own names pass the host check" {
+    let own = parse_status("{\"MagicDNSSuffix\":\"crew.ts.net\",\"Self\":{\"DNSName\":\"Keep1.crew.ts.net.\"},\"Peer\":{\"a\":{\"DNSName\":\"w1.crew.ts.net.\"}}}")?
+    for good in ["keep1", "keep1:9418", "KEEP1.crew.ts.net", "keep1.crew.ts.net.:9418"] { assert is_own_host(own, good) }
+    for bad in ["", ":", ".", ":9418", "evil.example:9418", "w1", "w1.crew.ts.net", "localhost", "127.0.0.1", "[::1]:9418",
+        "keep1.evil.example", "keep1.crew.ts.net.evil.example", "keep1.crew.ts.net..", " keep1"] { assert !is_own_host(own, bad) }
+    assert !is_own_host([], "") && !is_own_host([], "keep1")
+}

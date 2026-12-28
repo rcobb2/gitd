@@ -89,6 +89,9 @@ priv fn identify(site: Site, seen: std.sync.Mutex<gitd.tailnet.Cache>, req: gitd
     }
     let from = only(req, "x-forwarded-for")
     let known = gitd.tailnet.machines(seen, from)
+    // Tailscale already refuses other names. This covers a web page that rebinds its own name to
+    // 127.0.0.1 and talks to the loopback port directly: its scripts can set the identity headers.
+    if !gitd.tailnet.is_own_host(known, only(req, "host") ?? "") { return .None }
     .Some(gitd.tailnet.caller_from_headers(from, only(req, "tailscale-app-capabilities"), known, site.capability))
 }
 
