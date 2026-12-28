@@ -19,7 +19,8 @@ rewrites or annotates them. Repos are ordinary bare repos that stock `git` (incl
 - Validate before trusting: names, lengths, checksums, sizes. Bad input returns an error, never a trap.
 - Everything a client can make grow has a limit constant at the top of its file.
 - A crash at any point leaves refs pointing at complete objects. Order: pack fsync -> idx fsync ->
-  rename into `objects/pack` -> connectivity check -> refs. (The check may run on quarantined packs first.)
+  connectivity check against the quarantined pack -> rename into `objects/pack` -> refs. A pack that no ref
+  accepts is never installed.
 - Untrusted keys go in `std.SecureMap`, not `Map`.
 
 ## On disk
@@ -29,8 +30,10 @@ rewrites or annotates them. Repos are ordinary bare repos that stock `git` (incl
     refs/heads/*, refs/tags/*       normal refs
     refs/gitd/*                     internal; never advertised to clients except keepers
     refs/gitd/kept/<unix>/<oid>     overwritten or deleted tips, kept 30 days
-    gitd/tmp/                       quarantine for incoming packs
+    gitd/tmp/                       quarantine for incoming packs, and replies being sent
+    gitd/push-lock                  held shared by each running push
 <root>/config                       key = value lines
+<root>/maintenance-lock             held while one server maintains the repositories
 ```
 
 A worker branch is `agent/<machine>/<worker>/<topic>`, i.e. `refs/heads/agent/...`.
@@ -52,7 +55,9 @@ Own small HTTP/1.1 server. `struct Request { method, path, query, headers, ... }
 always `Connection: close`. Request bodies (Content-Length, chunked, `Content-Encoding: gzip`,
 `Expect: 100-continue`) are exposed as a `gitd.In` layer that streams from the socket; responses as a
 `gitd.Out` layer using chunked encoding. Strict parser: reject both CL+TE, duplicate CL, bare CR/LF, obs-fold.
-Pool of acceptor tasks (`std.tasks.for_n_unordered`), per-read idle timeout, header size/time limits.
+Pool of acceptor tasks (`std.tasks.for_n_unordered`, in groups of 64, its maximum), header size/time limits.
+A connection that stays silent for 120 s, or moves less than 60 kB in any 120 s the server spends blocked on
+it (500 B/s), is dropped. Time spent making a reply is not blocked time.
 
 ### repo
 `open(root: str, name: str) -> git.Repo R`, `init(root, name) R`, `list(root) -> Vec<str> R`,
@@ -106,8 +111,32 @@ Text encoding with `encode`/`decode` that rejects malformed input.
 - Answer a repo the caller may not read exactly like one that does not exist.
 
 ### upload, receive, serve
-Fetch, push and HTTP routing. `serve.App(Site { root, capability, door })` is one `httpd.Handler` per listener.
-`tests/e2e.py` drives the built binary with stock git; every change must keep it passing.
+Fetch, push and HTTP routing. `serve.App(Site { root, capability, door }, gates, stop)` is one `httpd.Handler`
+per listener. At startup `serve` removes the ref locks a killed server left (only those with a gitd witness).
+`tests/e2e.py` drives the built binary with stock git; every change must keep it passing. `tests/server.py`
+covers the limits and upkeep below.
+
+`fetch --deepen=N` counts N commits beyond the shallowest boundary of the client that the wants reach, as
+`upload-pack` 2.56 does.
+
+#### Limits
+- Connections: 96 acceptors per listener. One tailnet machine holds at most 32, the local door 80; over that
+  the answer is 503 with `Retry-After`.
+- Pack generation: clones take turns weighted by the repository's object count (room for 400k; each counts at
+  least 100k), so four of an 80k repository run at once. Fetches of at most 2000 objects have 4 places of their
+  own. A larger one found there starts over in the clone queue. The reply is written to a file in `gitd/tmp`
+  under the turn and sent afterwards, so a slow reader holds neither turn nor caches. The gates are shared by
+  both listeners. Pushes being ingested are not counted.
+- glibc is held to two malloc arenas; without that, freed memory piles up per thread.
+- Pushes are refused at 960 packs (`objread.MAX_PACKS` - 64).
+
+#### Maintenance (`maintain`, config `maintenance = auto|off`)
+Every minute `serve` looks for a repository with more than 50 packs (not counting kept ones) or 2000 loose
+objects, and runs the installed git on it, one repository at a time, at nice 19 and idle disk priority:
+`repack -d -l --cruft --cruft-expiration=2.weeks.ago`, then `prune --expire=2.weeks.ago`. Bitmaps,
+multi-pack-index and commit-graph are not written; a cruft pack is an ordinary pack to our readers. All refs
+are roots, `refs/gitd/*` included, so kept tips go only by the 30-day rule. A repository with a push running
+is left for later, SIGTERM kills the run, and one that fails or stays over a limit rests for an hour.
 
 ### Commands
 Each area has `cli_<area>.blood` (namespace `gitd.cli_<area>`) exporting
