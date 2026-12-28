@@ -16,6 +16,7 @@ usage: gitd worker <command> [--json] [--root DIR]
   path [worker]
   ps
   reap                                       save and close workers whose process died
+  sweep <repo>                               drop what closed workers left in the local store
 
 [worker] defaults to the checkout you are in, else $$GITD_WORKER.
 """
@@ -161,6 +162,7 @@ struct Placed { worker: gitd.worker.Record, dir: str }
 @derive(std.Json)
 struct Resumed { resumed: gitd.worker.ResumeResult, dir: str }
 
+@derive(Copy)
 struct Launch { seconds: u64, mask: bool }
 
 fn launch_options(w: Words) -> Option<Launch> {
@@ -199,7 +201,7 @@ fn run_with_secrets(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, arg
     let outer = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     let ran: Option<u64> = .None
     let why = ""
-    let held: Result<(), std.sys.IoError> = try {
+    let held: Result<gitd.worker.RunResult, std.sys.IoError> = try {
         let running = gitd.worker.start_autosave(helper)?
         try {
             provide { gitd.secret.Console.Live } {
@@ -211,11 +213,12 @@ fn run_with_secrets(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, arg
             e => why = e.message(),
         }
         gitd.worker.stop_autosave(ctx, rec, move running)?
+        let closed = gitd.worker.finish_run(ctx, rec, ran ?? 127)
         gitd.worker.drain_signals(outer)?
+        closed
     }
     std.sys.Signals.close(move outer)?
-    held?
-    let result = gitd.worker.finish_run(ctx, rec, ran ?? 127)
+    let result = held?
     if !why.is_empty() { result.close.notes.push("the command could not be run: $why") }
     result
 }
@@ -410,6 +413,17 @@ fn all(root: str, verb: str, words: Vec<str>) -> u8
 
 fn number(w: Words, flag: str) -> u64 { std.num.parse_u64(w.value(flag)) ?? 0 }
 
+fn sweep(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec {}) else { return usage() }
+    if w.args.len() != 1 || !w.run.is_empty() { return usage() }
+    let ctx = with_keeper(root, w.args[0])?
+    let swept = gitd.worker.sweep_store(ctx, w.args[0], .{})?
+    show(w.has("--json"), gitd.worker.render_sweep_text(swept), gitd.worker.render_sweep_json(swept))?
+    0
+}
+
 // The two commands gitd runs itself while a worker's command is running.
 fn helper(root: str, verb: str, words: Vec<str>) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
@@ -445,6 +459,7 @@ fn dispatch(root: str, verb: str, rest: Vec<str>) -> u8
         "close" => close(root, rest, false)?,
         "finish" => close(root, rest, true)?,
         "path" | "history" => one(root, verb, rest)?,
+        "sweep" => sweep(root, rest)?,
         "ps" | "reap" => all(root, verb, rest)?,
         "attach" | "autosave" => helper(root, verb, rest)?,
         "help" => {

@@ -187,10 +187,13 @@ pub fn reap(ctx: Ctx) -> Vec<CloseResult>
     let out: Vec<CloseResult> = Vec.new()
     for rec in ps(ctx)? {
         if rec.state != "orphan" { continue }
-        out.push(try { close(ctx, rec.id, CloseOpts {})? } catch {
+        let result = try { close(ctx, rec.id, CloseOpts {})? } catch {
             std.sys.IoError { kind, path } => kept(rec, "I/O error: ${std.sys.io(kind, path)}"),
             e => kept(rec, e.message()),
-        })
+        }
+        // Its own runner may have finished it while we waited for the lock.
+        if !result.removed && !std.sys.Fs.exists(record_path(ctx, rec.repo, rec.id))? { continue }
+        out.push(result)
     }
     out
 }

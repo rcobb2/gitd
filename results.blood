@@ -123,7 +123,7 @@ fn read_entry(store: str, oid: str, path: str, machine: str) -> Option<TestResul
     let parts = path.split("/")
     if parts.len() < 3 || !parts[parts.len() - 1].ends_with(".json") { return .None }
     let text = gitd.gitcmd.text(store, ["cat-file", "blob", oid.clone()])?
-    let decoded: Option<TestResult> = try { .Some(std.json.decode<TestResult>(text)?) } catch { _ => .None }
+    let decoded: Option<TestResult> = try std.json.decode<TestResult>(text)
     let .Some(found) = decoded else { return .None }
     let last = parts[parts.len() - 1].clone()
     let names: Vec<str> = Vec.new()
@@ -216,7 +216,7 @@ fn glob(pattern: str, text: str) -> bool {
 }
 
 fn snapshot_of(ctx: gitd.worker.Ctx, repo: str, pattern: str) -> Option<Map<str, str>>
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Env, std.sys.Process }
 {
     let found: Option<gitd.worker.Remote> = try gitd.worker.ls_remote(ctx, repo, "/")
     let .Some(remote) = found else { return .None }
@@ -268,7 +268,7 @@ pub fn watch(ctx: gitd.worker.Ctx, repo: str, opts: Watch) -> u8
     let seen: Option<Map<str, str>> = .None
     loop {
         let polled = std.sys.Clock.now()
-        if snapshot_of(ctx, name, opts.pattern)? is .Some(now) {
+        if snapshot_of(ctx, name, opts.pattern) is .Some(now) {
             if seen is .Some(before) {
                 for c in changes(before, now) { std.sys.Stdio.write_out(render_change(c, opts.json))? }
             }

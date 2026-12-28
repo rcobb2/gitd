@@ -50,8 +50,6 @@ fn attach_problem(ctx: Ctx, id: str, pid: u64) -> str needs { std.sys.Clock, std
     }
 }
 
-/// Starts `argv` in the checkout with the caller's stdio, forwards signals, and returns its
-/// exit status (128 + signal when killed).
 /// The variables a command run as worker `rec` sees.
 pub fn worker_env(ctx: Ctx, rec: Record) -> Vec<str> {
     [
@@ -60,6 +58,8 @@ pub fn worker_env(ctx: Ctx, rec: Record) -> Vec<str> {
     ]
 }
 
+/// Starts `argv` in the checkout with the caller's stdio, forwards signals, and returns its
+/// exit status (128 + signal when killed).
 fn execute(ctx: Ctx, rec: Record, argv: Vec<str>, env: Vec<str>) -> u64
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError, gitd.Error }
@@ -183,8 +183,8 @@ pub fn run(ctx: Ctx, worker: str, argv: Vec<str>, env: Vec<str>, opts: RunOpts) 
 {
     if argv.is_empty() { fail refused("no command to run") }
     let rec = idle_worker(ctx, worker)?
-    // Held across the command so that a Ctrl-C arriving as it dies cannot kill us before the
-    // worker is saved; pending ones are dropped before the close.
+    // Held until the worker is saved and closed, so that a Ctrl-C meant for the command cannot
+    // kill us too; pending ones are dropped before release.
     let outer = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     let why = ""
     let ran: Result<u64, std.sys.IoError> = try {
@@ -204,10 +204,15 @@ pub fn run(ctx: Ctx, worker: str, argv: Vec<str>, env: Vec<str>, opts: RunOpts) 
             },
         }
     }
+    // Still held while saving: an impatient second Ctrl-C must not leave the work unsaved.
+    let closed: Result<RunResult, std.sys.IoError> = match ran {
+        .Ok(status) => .Ok(finish_run(ctx, rec, status)),
+        .Err(e) => .Err(e),
+    }
     let drained: Result<(), std.sys.IoError> = try drain_signals(outer)
     std.sys.Signals.close(move outer)?
     drained?
-    let result = finish_run(ctx, rec, ran?)
+    let result = closed?
     if !why.is_empty() { result.close.notes.push("the command could not be run: $why") }
     result
 }

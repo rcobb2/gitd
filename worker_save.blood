@@ -280,17 +280,18 @@ fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Sav
     upload(ctx, mut rec, move snap, note, Upload { allow_secrets, branch: true })?
 }
 
+@derive(Copy)
 struct Upload { allow_secrets: bool, branch: bool }
 
 fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload) -> Saved
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
     if !how.allow_secrets { refuse_secrets(co, snap)? }
     // A save without a note keeps the handoff note already left.
-    let note = if note.is_empty() { rec.note.clone() } else { note.clone() }
-    let oid = snapshot_commit(co, rec, snap, note)?
+    let kept_note = if note.is_empty() { rec.note.clone() } else { note.clone() }
+    let oid = snapshot_commit(co, rec, snap, kept_note)?
     let store = store_of(ctx, rec.repo)
     let _ = git(store, ["update-ref", "refs/gitd/saved/${rec.id}", oid.clone()])?
     let target = saved_ref(rec)
@@ -306,7 +307,7 @@ fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload
     }
     rec.last_saved = oid.clone()
     rec.last_state = fingerprint(snap)
-    rec.note = clip(note, MAX_NOTE)
+    rec.note = clip(kept_note, MAX_NOTE)
     rec.last_active = now_secs()
     write_record(ctx, rec)?
     let result = SaveResult {

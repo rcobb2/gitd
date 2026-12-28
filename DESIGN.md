@@ -135,6 +135,12 @@ track the remote's (for repos that squash-merge pull requests).
 
 ### worker
 Checkouts tied to one task. `Ctx { root, machine, keeper }`: `keeper` is any keeper's URL (localhost on a keeper).
+`machine` is `node` from the config, else the tailnet name; a record keeps the name it was made under. The keeper
+is localhost when `role = keeper`, else the first `peer` that answers for the repo.
+
+- Autosaves are a helper process (`gitd worker autosave`), not a thread; they upload the snapshot, never the branch.
+- A worker is the checkout holding the current directory, else `$GITD_WORKER`.
+- Results are `<commit>/<name>/<worker>.json` on `agent/<machine>/_results`; the machine comes from the branch.
 
 ### secret
 Named values handed to commands as environment variables, never written in the clear. `age` encrypts and

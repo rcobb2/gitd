@@ -5,7 +5,7 @@ const PROBE_NS: u64 = 10_000_000_000u64
 
 /// `node` from the config, else this machine's tailnet name.
 pub fn machine_of(config: gitd.config.Config) -> str
-    needs { std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Process } fails { gitd.Error }
 {
     if config.node is .Some(name) { return name.clone() }
     let machines: Option<Vec<gitd.tailnet.Machine>> = try gitd.tailnet.status()
@@ -26,7 +26,7 @@ fn trimmed_url(url: str) -> str {
 /// A keeper keeps its own workers on localhost; anyone else takes the first peer that answers
 /// for `repo`. With none answering it is still the first, so that the failure names it.
 pub fn keeper_url(config: gitd.config.Config, repo: str) -> str
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Process } fails { gitd.Error }
 {
     if config.role == .Keeper { return "http://localhost:${config.local_port}" }
     if config.peers.is_empty() {
