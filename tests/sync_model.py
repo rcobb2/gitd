@@ -18,6 +18,7 @@ parser.add_argument("binary", type=pathlib.Path)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--rounds", type=int, default=6)
 parser.add_argument("--ops", type=int, default=14)
+parser.add_argument("--no-wait", action="store_true", help="act again before a keeper has captured a write")
 parser.add_argument("--connected", action="store_true", help="skip simulated outages and restores")
 opts = parser.parse_args()
 
@@ -171,7 +172,8 @@ def operate():
             absent.discard(ref)
             if stock:
                 node.now()
-            captured(node, ref, new)
+            if not opts.no_wait:
+                captured(node, ref, new)
         elif kind == "delete" and stable:
             absent.add(ref)
 
@@ -180,11 +182,13 @@ def states():
     return [git("rev-parse", "--verify", "--quiet", "refs/gitd/state", cwd=n.bare(), ok=None) for n in nodes]
 
 
-def visible(node, prefix):
-    have = refs(node)
+def visible(node, ref):
+    """Commits reachable from this name or from one of its conflict branches, not from any other."""
+    kind, short = ref.split("/", 2)[1:]
     seen = set()
-    for name, oid in have.items():
-        if name.startswith(prefix):
+    for name, oid in refs(node).items():
+        parts = name.split("/", 4)
+        if name == ref or (parts[1:3] == [kind, "conflict"] and parts[4] == short):
             seen |= ancestors(oid)
     return seen
 
@@ -228,9 +232,8 @@ def quiesce(batch):
         raise AssertionError(f"batch {batch}: state and refs did not settle within 75s: {states()}")
     took = since - started
     for node in nodes:
-        live = {prefix: visible(node, prefix) for prefix in ("refs/heads/", "refs/tags/")}
         for ref, tips in required.items():
-            missing = tips - live[ref[:ref.index("/", 5) + 1]]
+            missing = tips - visible(node, ref)
             assert not missing, f"batch {batch}: {node.name} lost {ref}: {sorted(m[:7] for m in missing)}"
         assert not (absent & refs(node).keys()), f"batch {batch}: deleted names returned on {node.name}"
         git("fsck", "--connectivity-only", cwd=node.bare())
