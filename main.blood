@@ -55,6 +55,7 @@ pub fn main() -> u8 {
                 "serve" => {
                     let watched = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
                     defer { let _ = try std.sys.Signals.close(move watched) }
+                    provide { gitd.serve.Glibc } { gitd.serve.bound_arenas() }
                     provide { std.tasks.PoolTasks } { gitd.serve.run(a.root, watched)? }
                 }
                 "sync" => return gitd.cli_sync.command(a.root, a.words[1..a.words.len()].to_vec()),

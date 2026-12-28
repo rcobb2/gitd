@@ -79,7 +79,7 @@ priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str): gitd.receive.Po
     }
 }
 
-pub layer App(site: Site): gitd.httpd.Handler
+pub layer App(site: Site, gates: std.sync.Shared<gitd.upload.Gates>, stop: std.sync.Shared<std.sync.Atomic<u64>>): gitd.httpd.Handler
     needs { gitd.httpd.Transport, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let seen: std.sync.Mutex<gitd.tailnet.Cache> = std.sync.Mutex.new(gitd.tailnet.Cache.new())
     let last_notice: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -94,7 +94,7 @@ pub layer App(site: Site): gitd.httpd.Handler
                 plain(503, "too many connections from this caller\n")?
                 return
             }
-            try { answer(site, caller, req, last_notice)? } catch {
+            try { provide { gitd.upload.PackTurns(gates, stop) } { answer(site, caller, req, last_notice)? } } catch {
                 e => { open.with { mut counts => unclaim(mut counts, who) }; fail e }
             }
             open.with { mut counts => unclaim(mut counts, who) }
@@ -140,7 +140,7 @@ priv fn missing() needs { gitd.Out, gitd.httpd.Response } fails { std.sys.IoErro
 }
 
 priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.Request, last_notice: std.sync.Atomic<u64>)
-    needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.upload.Turns }
     fails { gitd.Error, std.sys.IoError } {
     let .Some(who) = caller else { plain(403, "forbidden\n")?; return }
     if req.path == "/_gitd/repos" && req.method == "GET" {
@@ -253,6 +253,21 @@ priv fn notify(site: Site, who: gitd.tailnet.Caller, req: gitd.httpd.Request, la
     plain(200, "ok\n")?
 }
 
+// glibc gives each busy thread an arena of its own and keeps in it what was freed there, so peak
+// memory would follow the number of threads that ever made a pack (750 MB, against 390 with two).
+@target(os: "linux", os: "macos")
+pub shareable extern service Glibc {
+    @target(os: "linux") pub fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+}
+
+priv const M_ARENA_MAX: i32 = -8i32
+priv const ARENAS: i32 = 2i32
+
+/// Call before any thread starts.
+pub fn bound_arenas() needs { Glibc } {
+    if std.os.linux() { let _ = Glibc.mallopt(M_ARENA_MAX, ARENAS) }
+}
+
 priv fn options() -> gitd.httpd.Options { gitd.httpd.Options { acceptors: ACCEPTORS } }
 
 priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -282,8 +297,10 @@ priv fn plain_server(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watc
     let stop = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move stop)
     let env = git_environment()
+    let gates = std.sync.Shared.new(gitd.upload.gates())
+    defer std.sync.Shared.release(move gates)
     scope {
-        let pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, options(), stop)? } }
+        let pool = fork { provide { App(site, gates, stop) } { gitd.httpd.serve_until(local, options(), stop)? } }
         let upkeep = fork { if cfg.maintenance { gitd.maintain.run(site.root, env, stop) } }
         let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
         gitd.httpd.request_stop(stop)
@@ -319,9 +336,11 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
     let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet, keeper: true }
     let env = git_environment()
     std.sys.Stdio.eprintln("tailscale serve --bg --http=9418 --accept-app-caps=${cfg.capability} ${cfg.tailnet_port}")
+    let gates = std.sync.Shared.new(gitd.upload.gates())
+    defer std.sync.Shared.release(move gates)
     scope {
-        let local_pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, options(), stop)? } }
-        let tail_pool = fork { provide { App(tail_site) } { gitd.httpd.serve_until(tail, options(), stop)? } }
+        let local_pool = fork { provide { App(site, gates, stop) } { gitd.httpd.serve_until(local, options(), stop)? } }
+        let tail_pool = fork { provide { App(tail_site, gates, stop) } { gitd.httpd.serve_until(tail, options(), stop)? } }
         let scheduler = fork {
             provide { gitd.sync.GitProcess(env, stop), gitd.publish.KeeperCommands(env, stop) } {
                 gitd.sync.run(site.root, node, cfg, stop)

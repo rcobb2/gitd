@@ -78,12 +78,12 @@ priv fn read_request() -> Option<Request> needs { gitd.In } fails { gitd.Error, 
 
 /// `POST git-upload-pack`: one command per request. Errors the client should read are sent as `ERR`.
 pub fn serve(repo: git.Repo, internal: bool)
-    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out, Turns } fails { gitd.Error, git.Error, std.sys.IoError } {
     serve_only(repo, internal, gitd.sync.STATE_REF)?
 }
 
 priv fn serve_only(repo: git.Repo, internal: bool, allowed: str)
-    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out, Turns } fails { gitd.Error, git.Error, std.sys.IoError } {
     let .Some(req) = read_request()? else { return }
     match req.command {
         "ls-refs" => ls_refs(repo, req.args, internal, allowed)?,
@@ -94,12 +94,12 @@ priv fn serve_only(repo: git.Repo, internal: bool, allowed: str)
 
 /// `serve`, with failures turned into a message the user sees.
 pub fn respond(repo: git.Repo, internal: bool)
-    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out, Turns } fails { gitd.Error, std.sys.IoError } {
     respond_only(repo, internal, gitd.sync.STATE_REF)?
 }
 
 pub fn respond_only(repo: git.Repo, internal: bool, allowed: str)
-    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, gitd.In, gitd.Out, Turns } fails { gitd.Error, std.sys.IoError } {
     try { serve_only(repo, internal, allowed)? } catch {
         gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
             | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => gitd.upload.send_error(msg)?,
@@ -229,47 +229,169 @@ priv fn parse_fetch(repo: git.Repo, args: Vec<str>) -> Fetch
     f
 }
 
-priv fn fetch(repo: git.Repo, args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Random, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let f = parse_fetch(repo, args)?
+// Generating a pack costs about 100 MB for 80k objects (two 48 MiB caches' worth), so only so
+// many are made at once. Clones queue for room counted in repository objects, four of up to 100k
+// or one of 400k. Small fetches have places of their own and do not wait behind them.
+priv const CLONE_ROOM: u64 = 400_000
+priv const CLONE_LEAST: u64 = 100_000
+priv const SMALL_PLACES: u64 = 4
+priv const SMALL_PACK: u64 = 2000
+priv const SEND_BYTES: u64 = 65_536
+
+pub struct Gates {
+    priv clones: std.sync.Semaphore
+    priv small: std.sync.Semaphore
+}
+
+pub fn gates() -> Gates {
+    Gates { clones: std.sync.Semaphore.new(CLONE_ROOM), small: std.sync.Semaphore.new(SMALL_PLACES) }
+}
+
+/// A turn at making a pack. `take` waits, and fails only when the server is stopping.
+pub service Turns {
+    fn take(clone: bool, cost: u64) fails { std.sys.IoError }
+    fn give(clone: bool, cost: u64)
+}
+
+pub layer PackTurns(gates: std.sync.Shared<Gates>, stop: std.sync.Shared<std.sync.Atomic<u64>>): Turns
+    needs { std.sys.Clock } {
+    fn take(clone: bool, cost: u64) fails { std.sys.IoError } {
+        let wait = std.time.millis(100)
+        loop {
+            if stop.with({ a => a.load(.Acquire) != 0 }) { fail std.sys.io(.TimedOut, "stopping") }
+            let got = gates.with { g =>
+                if clone { g.clones.acquire_timeout(cost, wait) } else { g.small.acquire_timeout(1, wait) }
+            }
+            if got { return }
+        }
+    }
+    fn give(clone: bool, cost: u64) {
+        gates.with { g => if clone { g.clones.release(cost) } else { g.small.release(1) } }
+    }
+}
+
+// The reply is written to a file first: the turn then ends with the work, not when a slow client
+// has finished reading.
+priv layer Spool(path: str): gitd.Out needs { std.sys.Fs } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let done: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes)? }
+        std.sys.Fs.close(move fd)?
+        done?
+    }
+}
+
+/// How many objects the packs hold, read from their headers.
+priv fn packed_objects(repo: git.Repo) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for e in std.sys.Fs.list(repo.packs_dir())? {
+        if !e.name.ends_with(".pack") { continue }
+        try {
+            let fd = std.sys.Fs.open("${repo.packs_dir()}/${e.name}", .ReadNonBlockNoFollow)?
+            let head = std.bytes.Bytes.new()
+            let got: Result<u64, std.sys.IoError> = try { std.sys.Fs.read_at(fd, 8, 4, mut head)? }
+            std.sys.Fs.close(move fd)?
+            if got? == 4 {
+                let n: u64 = 0
+                for b in head.view_of() { n = n * 256 + b.to_u64() }
+                total += n
+            }
+        } catch {
+            // Repacked away meanwhile.
+            std.sys.IoError { kind: .NotFound, .. } => {},
+            _ => ?,
+        }
+    }
+    total
+}
+
+// Refuses a bad request while `ERR` still works, answers a negotiation round, and otherwise says
+// whether this looks like a clone: whole commits wanted and nothing held. The object store is
+// closed again before anything waits.
+priv fn negotiate(repo: git.Repo, f: Fetch) -> Option<bool>
+    needs { std.sys.Fs, gitd.Out } fails { gitd.Error, git.Error, std.sys.IoError } {
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
     if f.want.wants.is_empty() { fail gitd.Error.Protocol { msg: "fetch without wants" } }
+    let history = false
     for id in f.want.wants {
         if !present(mut store, id)? { fail gitd.Error.NotFound { msg: "not our ref ${id.to_hex()}" } }
+        if !(store.read_header(id)?.kind is .Blob | .Tree) { history = true }
     }
+    if f.done { return .Some(history && f.want.haves.is_empty()) }
+    // Never claims "ready": the client keeps offering commits until it runs out, then sends
+    // `done`. That costs a round trip at most and never sends a larger pack than needed.
     let out = std.bytes.Bytes.new()
-    if !f.done {
-        // Never claims "ready": the client keeps offering commits until it runs out, then sends
-        // `done`. That costs a round trip at most and never sends a larger pack than needed.
-        acknowledge(mut store, f.want.haves, mut out)?
-        gitd.pkt.flush(mut out)
-        gitd.Out.write(out.view_of())?
-        return
-    }
-    // Decide everything that can fail before the first byte, while `ERR` still works.
-    let plan = gitd.reach.plan(repo, mut store, f.want)?
-    if f.shallow_reply {
-        gitd.pkt.put_str(mut out, "shallow-info\n")?
-        for id in plan.shallow { gitd.pkt.put_str(mut out, "shallow ${id.to_hex()}\n")? }
-        for id in plan.unshallow { gitd.pkt.put_str(mut out, "unshallow ${id.to_hex()}\n")? }
-        gitd.pkt.delim(mut out)
-    }
-    gitd.pkt.put_str(mut out, "packfile\n")?
-    gitd.Out.write(out.view_of())?
-    try { provide { Band } { gitd.packout.write(repo, mut store, plan.objects, .{ ofs_delta: f.ofs_delta })? } } catch {
-        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        _ => {
-            // Too late for `ERR`: say why on the error channel, then cut the reply short.
-            out.clear()
-            gitd.pkt.band(mut out, 3, "an object in this repository could not be read\n")?
-            gitd.Out.write(out.view_of())?
-            fail std.sys.io(.Invalid, "pack")
-        }
-    }
-    out.clear()
+    acknowledge(mut store, f.want.haves, mut out)?
     gitd.pkt.flush(mut out)
     gitd.Out.write(out.view_of())?
+    .None
+}
+
+// Writes the whole reply to `spool`. False, with nothing written, if a fetch taken for small is not.
+priv fn make_pack(repo: git.Repo, f: Fetch, spool: str, clone: bool, cost: u64) -> bool
+    needs { std.sys.Fs, std.sys.Random, Turns } fails { gitd.Error, git.Error, std.sys.IoError } {
+    Turns.take(clone, cost)?
+    defer Turns.give(clone, cost)
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
+    let plan = gitd.reach.plan(repo, mut store, f.want)?
+    if !clone && plan.objects.len() > SMALL_PACK { return false }
+    provide { Spool(spool.clone()) } {
+        let out = std.bytes.Bytes.new()
+        if f.shallow_reply {
+            gitd.pkt.put_str(mut out, "shallow-info\n")?
+            for id in plan.shallow { gitd.pkt.put_str(mut out, "shallow ${id.to_hex()}\n")? }
+            for id in plan.unshallow { gitd.pkt.put_str(mut out, "unshallow ${id.to_hex()}\n")? }
+            gitd.pkt.delim(mut out)
+        }
+        gitd.pkt.put_str(mut out, "packfile\n")?
+        gitd.Out.write(out.view_of())?
+        provide { Band } { gitd.packout.write(repo, mut store, plan.objects, .{ ofs_delta: f.ofs_delta })? }
+        out.clear()
+        gitd.pkt.flush(mut out)
+        gitd.Out.write(out.view_of())?
+    }
+    true
+}
+
+priv fn send_file(path: str) needs { std.sys.Fs, gitd.Out } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let sent: Result<(), std.sys.IoError> = try {
+        let chunk = std.bytes.Bytes.with_capacity(SEND_BYTES)
+        let at: u64 = 0
+        loop {
+            chunk.clear()
+            let n = std.sys.Fs.read_at(fd, at, SEND_BYTES, mut chunk)?
+            if n == 0 { break }
+            gitd.Out.write(chunk.view_of())?
+            at += n
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    sent?
+}
+
+priv fn fetch(repo: git.Repo, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, gitd.Out, Turns } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let f = parse_fetch(repo, args)?
+    let .Some(cloning) = negotiate(repo, f)? else { return }
+    let size = if cloning { packed_objects(repo)? } else { 0 }
+    let clone = size > SMALL_PACK
+    let cost = std.num.min<u64>(std.num.max<u64>(size, CLONE_LEAST), CLONE_ROOM)
+    let dir = gitd.repo.quarantine_dir(repo)
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, seed) = std.sys.Fs.temp_seed("send")
+    let spool = "$dir/send-$pid-$seed"
+    let fd = std.sys.Fs.open(spool, .CreateNew)?
+    std.sys.Fs.close(move fd)?
+    defer { let _ = try std.sys.Fs.remove(spool) }
+    if !make_pack(repo, f, spool, clone, cost)? {
+        // A client far behind: queue with the clones, holding nothing while waiting.
+        let whole = std.num.min<u64>(std.num.max<u64>(packed_objects(repo)?, CLONE_LEAST), CLONE_ROOM)
+        let _ = make_pack(repo, f, spool, true, whole)?
+    }
+    send_file(spool)?
 }
 
 priv fn acknowledge(mut store: gitd.objread.Store, haves: Vec<git.Oid>, mut out: std.bytes.Bytes)

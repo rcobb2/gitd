@@ -297,7 +297,86 @@ esac
     wait(lambda: subprocess.run(["pgrep", "-g", pid], capture_output=True).returncode != 0, 5, "git to be gone")
 
 
-SECTIONS = [maintenance, maintenance_interrupt, stale_locks, connection_caps, slow_clients]
+def peak_mb(pid):
+    return int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmHWM")).split()[1]) // 1024
+
+
+def history(bare, commits, start):
+    """Adds `commits` to main of a bare repository, four objects each."""
+    rnd, out = random.Random(3), []
+    for i in range(commits):
+        body = "".join(f"{rnd.randrange(10**9)}\n" for _ in range(30))
+        head = f"from {start}\n" if i == 0 else ""
+        out.append(f"commit refs/heads/main\ncommitter t <t@e> {1700000000 + i} +0000\ndata 2\nc\n\n{head}"
+                   f"M 644 inline d{i % 40}/f{i % 500}\ndata {len(body)}\n{body}\n")
+    git("fast-import", "--quiet", cwd=bare, inp="".join(out).encode(), env={**ENV, "GIT_DIR": str(bare)})
+    git("repack", "-adq", cwd=bare)
+
+
+def memory(clients=16):
+    """Many clones of an 80k-object repository at once: bounded memory, and small fetches do not queue."""
+    s = Server("memory", "maintenance = off\n")
+    s.seed("big")
+    s.seed("tiny")
+    behind, current = TMP / "behind", TMP / "current"
+    git("clone", "-q", s.url("big"), behind)
+    git("clone", "-q", s.url("tiny"), current)
+    b = s.bare("big")
+    history(b, 20000, git("rev-parse", "main", cwd=b).strip())
+    s.stop()
+    s.start()
+    head = git("rev-parse", "main", cwd=b).strip()
+    start = time.monotonic()
+    clones = [subprocess.Popen(["git", "clone", "-q", "--bare", s.url("big"), TMP / f"m{i}"], env=ENV,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for i in range(clients)]
+    clones.append(subprocess.Popen(["git", "fetch", "-q", "origin"], cwd=behind, env=ENV,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+    time.sleep(2)
+    w = TMP / "memory-tiny"
+    commit(w, "more", "more\n")
+    git("push", "-q", "origin", "HEAD:main", cwd=w)
+    t = time.monotonic()
+    git("fetch", "-q", "origin", cwd=current)
+    small = time.monotonic() - t
+    waiting = sum(c.poll() is None for c in clones)
+    for c in clones:
+        err = c.communicate(timeout=600)[1]
+        assert c.returncode == 0, err
+    took, peak = time.monotonic() - start, peak_mb(s.p.pid)
+    print(f"     {clients} clones in {took:.1f}s, server peak {peak} MB; a small fetch took {small:.2f}s with {waiting} still waiting")
+    assert peak < 600, f"{peak} MB"
+    assert small < 5 and waiting > 0, (small, waiting)
+    assert git("rev-parse", "origin/main", cwd=behind).strip() == head
+    git("fsck", "--connectivity-only", cwd=behind)
+    for i in (0, clients - 1):
+        git("fsck", "--full", cwd=TMP / f"m{i}")
+    assert not list((b / "gitd/tmp").glob("send-*")), "spool files left behind"
+    s.stop()
+
+
+def unread_replies():
+    """Clients that never read their pack do not keep anyone else from getting one."""
+    s = Server("unread", "maintenance = off\n")
+    s.seed("a")
+    b = s.bare("a")
+    history(b, 1000, git("rev-parse", "main", cwd=b).strip())
+    head = git("rev-parse", "main", cwd=b).strip()
+    body = pkt(b"command=fetch\n") + b"0001" + pkt(f"want {head}\n".encode()) + pkt(b"done\n") + b"0000"
+    held = []
+    for _ in range(12):
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect(("127.0.0.1", s.port))
+        c.sendall(post_head("a/git-upload-pack", "upload", len(body)) + body)
+        held.append(c)
+    time.sleep(3)
+    git("clone", "-q", "--bare", s.url("a"), TMP / "unread-clone", timeout=60)
+    for c in held:
+        c.close()
+    s.stop()
+
+
+SECTIONS = [memory, unread_replies, maintenance, maintenance_interrupt, stale_locks, connection_caps, slow_clients]
 
 if __name__ == "__main__":
     wanted = sys.argv[2:]
