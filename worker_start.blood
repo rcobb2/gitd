@@ -1,0 +1,177 @@
+// Creating a worker: the shared store, the shallow fetch and the linked checkout.
+namespace gitd.worker
+
+// ---------------------------------------------------------------------------
+// Start
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.sys.Random.bytes(n)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "random"),
+    }
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        out.push_byte(digits.byte(bytes[i].to_u64() / 16))
+        out.push_byte(digits.byte(bytes[i].to_u64() % 16))
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+fn new_id(ctx: Ctx, repo: str, name: str, remote: Remote) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, gitd.Error }
+{
+    for _ in 0..32 {
+        let r = random(5)?
+        let stem = if slug(name, 24).is_empty() {
+            let a = ADJECTIVES[r[0].to_u64() % 16]
+            let n = NOUNS[r[1].to_u64() % 16]
+            "$a-$n"
+        } else {
+            slug(name, 24)
+        }
+        let id = "$stem-${hex([r[2], r[3], r[4]])}"
+        let prefix = "refs/heads/agent/${machine_name(ctx)}/$id/"
+        let pushed = any_prefix(remote.refs, prefix)
+        if !pushed && !std.sys.Fs.exists("${repo_dir(ctx, repo)}/$id")?
+            && !std.sys.Fs.exists(record_path(ctx, repo, id))?
+        {
+            return id
+        }
+    }
+    fail gitd.Error.Conflict { msg: "could not find a free worker id" }
+}
+
+fn any_prefix(refs: Vec<RemoteRef>, prefix: str) -> bool {
+    for r in refs {
+        if r.name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+struct Origin { oid: str, base: str, parent: str, fetch_base: bool }
+
+/// The keeper branch of worker `id` on any machine, never its `_saved` snapshot.
+fn agent_branch(remote: Remote, id: str) -> Option<(str, str)> {
+    for r in remote.refs {
+        let p = r.name.split("/")
+        if p.len() == 6 && p[2] == "agent" && p[4] == id && p[5] != "_saved" {
+            return .Some((r.name[11..r.name.len()].clone(), r.oid.clone()))
+        }
+    }
+    .None
+}
+
+fn start_from_worker(ctx: Ctx, repo: str, from: str, remote: Remote) -> Origin
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !valid_id(from) { fail refused("invalid worker id") }
+    let store = store_of(ctx, repo)
+    let trunk = remote.default_branch.clone()
+    let path = record_path(ctx, repo, from)
+    if std.sys.Fs.exists(path)? {
+        let parent = read_record(path)?
+        let oid = rev(store, "refs/heads/${parent.branch}")?
+        let on_keeper = !remote_oid(remote, "refs/heads/${parent.base}").is_empty()
+        return Origin { oid, base: parent.base.clone(), parent: from.clone(), fetch_base: on_keeper }
+    }
+    let .Some(found) = agent_branch(remote, from) else {
+        fail gitd.Error.NotFound { msg: "no branch for worker $from on the keeper" }
+    }
+    let branch = found.0.clone()
+    let fetch_base = !remote_oid(remote, "refs/heads/$trunk").is_empty()
+    if !has_commit(store, found.1)? {
+        let since = if fetch_base { trunk.clone() } else { "" }
+        fetch_since(ctx, repo, since, ["+refs/heads/$branch:refs/remotes/origin/$branch"])?
+    }
+    Origin { oid: found.1.clone(), base: trunk, parent: from.clone(), fetch_base }
+}
+
+fn start_point(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Origin
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !opts.from_worker.is_empty() {
+        return start_from_worker(ctx, repo, opts.from_worker, remote)?
+    }
+    let store = store_of(ctx, repo)
+    let fallback = if remote.default_branch.is_empty() { "main" } else { remote.default_branch.clone() }
+    let base = if opts.base.is_empty() { fallback } else { opts.base.clone() }
+    if !valid_branch(store, base)? { fail refused("invalid base branch name") }
+    let tip = remote_oid(remote, "refs/heads/$base")
+    if tip.is_empty() {
+        for r in remote.refs {
+            if r.name.starts_with("refs/heads/") { fail gitd.Error.NotFound { msg: "no branch $base on the keeper" } }
+        }
+        return Origin { oid: "", base, parent: "", fetch_base: false }
+    }
+    let oid = fetch_tip(ctx, repo, base, tip, opts.history)?
+    Origin { oid, base, parent: "", fetch_base: true }
+}
+
+struct NewCheckout { path: str, branch: str, oid: str }
+
+// Locked so that `git worktree prune`, run by an automatic gc, can never drop it.
+fn add_worktree(store: str, at: NewCheckout, flags: Vec<str>)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let NewCheckout { path, branch, oid } = move at.clone()
+    let args: Vec<str> = ["worktree", "add", "--quiet", "--lock", "--reason", "gitd worker", "-b", branch.clone()]
+    for f in flags { args.push(f.clone()) }
+    if oid.is_empty() { args.push("--orphan") } else { args.push("--no-track") }
+    args.push("--end-of-options")
+    args.push(path.clone())
+    if !oid.is_empty() { args.push(oid.clone()) }
+    let _ = git(store, args)?
+}
+
+fn discard_checkout(store: str, path: str, branch: str) needs { std.sys.Env, std.sys.Process } {
+    // Already failing: the first error is the one worth reporting.
+    let _ = try gitd.gitcmd.probe(store, ["worktree", "unlock", path.clone()])
+    let _ = try gitd.gitcmd.probe(store, ["worktree", "remove", "--force", path.clone()])
+    let _ = try gitd.gitcmd.probe(store, ["branch", "--quiet", "-D", "--end-of-options", branch.clone()])
+}
+
+fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let store = ensure_store(ctx, repo)?
+    let remote = ls_remote(ctx, repo, store)?
+    let id = new_id(ctx, repo, opts.name, remote)?
+    let origin = start_point(ctx, repo, opts, remote)?
+    let topic_of = if opts.name.is_empty() { slug(opts.task, 32) } else { slug(opts.name, 32) }
+    let topic = if topic_of.is_empty() { "work" } else { topic_of }
+    let branch = "agent/${machine_name(ctx)}/$id/$topic"
+    let now = now_secs()
+    let rec = Record {
+        id, repo: repo.clone(), branch, base: origin.base.clone(), base_oid: origin.oid.clone(),
+        task: clip(opts.task, MAX_TASK), parent: origin.parent.clone(), pid: 0, pid_start: 0,
+        host: machine_name(ctx), created: now, last_active: now, last_saved: "", pushed: "",
+        note: "", state: "saved",
+    }
+    let path = checkout_path(ctx, rec)
+    add_worktree(store, NewCheckout { path: path.clone(), branch: rec.branch.clone(), oid: origin.oid.clone() }, [])?
+    errdefer discard_checkout(store, path, rec.branch)
+    configure_branch(ctx, rec, origin.fetch_base)?
+    write_record(ctx, rec)?
+    rec
+}
+
+/// Creates a worker: a new branch and a checkout holding only the tip of its base branch.
+pub fn start(ctx: Ctx, repo: str, opts: StartOpts) -> Record
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
+    let name = repo_name(repo)?
+    std.sys.Fs.make_dir_all(repo_dir(ctx, name))?
+    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { start_locked(ctx, name, opts)? }?
+}
+
+fn clip(text: str, max: u64) -> str {
+    let clean = text.replace("\0", "")
+    if clean.len() <= max { return clean }
+    clean[0..clean.floor_char_boundary(max)].clone()
+}

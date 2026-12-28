@@ -1,0 +1,289 @@
+// Snapshotting everything in a checkout and uploading it without touching the checkout.
+namespace gitd.worker
+
+// ---------------------------------------------------------------------------
+// Snapshot and save
+
+fn checkout_gitdir(co: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
+    git(co, ["rev-parse", "--absolute-git-dir"])?
+}
+
+fn refuse_unfinished(co: str, gitdir: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let states: Vec<(str, str)> = [
+        ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase or am"),
+        ("sequencer", "cherry-pick or revert sequence"),
+    ]
+    for s in states {
+        if std.sys.Fs.exists("$gitdir/${s.0}")? {
+            fail refused("cannot save in the middle of a ${s.1}: finish or abort it first")
+        }
+    }
+    if !git(co, ["ls-files", "--unmerged"])?.is_empty() {
+        fail refused("cannot save with unresolved conflicts in the index")
+    }
+    if gitd.gitcmd.probe(co, ["config", "--bool", "core.sparseCheckout"])? is .Some(v) && v == "true" {
+        fail refused("sparse checkouts cannot be saved yet")
+    }
+}
+
+fn index_git(co: str, index: str, args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = gitd.gitcmd.run(co, args, ["GIT_INDEX_FILE=$index"], gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    std.sys.decode_utf8_lossy(out).trim()
+}
+
+fn drop_file(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// The staged tree and the tree of every file that is not ignored, built in throwaway indexes
+/// so that the user's index, HEAD, branch and files are never written.
+fn snapshot(co: str) -> Snapshot
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let gitdir = checkout_gitdir(co)?
+    refuse_unfinished(co, gitdir)?
+    let tag = hex(random(6)?.view_of())
+    let staged = "$gitdir/gitd-staged-$tag"
+    let full = "$gitdir/gitd-full-$tag"
+    defer drop_file(staged)
+    defer drop_file(full)
+    if std.sys.Fs.exists("$gitdir/index")? {
+        std.sys.Fs.write(staged, std.sys.Fs.read("$gitdir/index")?)?
+    }
+    let index_tree = index_git(co, staged, ["write-tree"])?
+    // A fresh index has no stat cache or assume-unchanged bits, so every file is really read.
+    let _ = index_git(co, full, ["read-tree", index_tree.clone()])?
+    let _ = index_git(co, full, ["add", "--all"])?
+    check_nested(co, full)?
+    let work_tree = index_git(co, full, ["write-tree"])?
+    let head = rev(co, "HEAD^{commit}")?
+    let head_ref = gitd.gitcmd.probe(co, ["symbolic-ref", "-q", "HEAD"])? ?? ""
+    Snapshot { head, head_ref, index_tree, work_tree }
+}
+
+// A nested repository is recorded as a bare commit id, so its content would be lost: only a
+// submodule with nothing of its own to lose is acceptable.
+fn check_nested(co: str, index: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = gitd.gitcmd.run(co, ["ls-files", "--stage", "-z"], ["GIT_INDEX_FILE=$index"], gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    for entry in gitd.gitcmd.records(out.view_of()) {
+        if !entry.starts_with("160000 ") { continue }
+        let halves = entry.split("\t")
+        if halves.len() != 2 { continue }
+        let path = halves[1].clone()
+        let sub = "$co/$path"
+        if !std.sys.Fs.exists("$sub/.git")? { continue }
+        let oid = entry[7..47].clone()
+        let committed = gitd.gitcmd.probe(co, ["rev-parse", "-q", "--verify", "HEAD:$path"])? ?? ""
+        let clean = committed == oid && rev(sub, "HEAD")? == oid
+            && git(sub, ["status", "--porcelain"])?.is_empty()
+            && git(sub, ["rev-list", "-n1", "--all", "--not", "--remotes"])?.is_empty()
+        if !clean { fail refused("nested git repository $path holds work that cannot be saved") }
+    }
+}
+
+pub fn secret_name(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() == 0 { return false }
+    let base = slug_keep_case_lower(parts[parts.len() - 1])
+    base.starts_with(".env") || base.ends_with(".pem") || base.ends_with(".key")
+        || base.ends_with(".p12") || base.starts_with("id_rsa") || base.starts_with("id_ed25519")
+        || base.starts_with("credentials")
+}
+
+fn slug_keep_case_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    for i in 0..out.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { let window = out.slice_mut(i, i + 1)
+            window[0] = c + 32u8 }
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Paths that are in `tree` and not in `before`.
+fn added_paths(co: str, before: str, tree: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = net(co, ["diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=A", before.clone(), tree.clone()])?
+    gitd.gitcmd.records(out.view_of())
+}
+
+/// Paths of `tree` whose first lines announce a private key.
+fn key_paths(co: str, tree: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["grep", "-a", "-n", "-z", "--full-name", "-E", "-e", KEY_PATTERN, tree.clone()]
+    let done = gitd.gitcmd.exec(co, args, [], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    if done.code == 1 { return Vec.new() }
+    if done.code != 0 { fail gitd.gitcmd.failure(args, done) }
+    let found: Vec<str> = Vec.new()
+    // Each match is `tree:path NUL line-number NUL text LF`.
+    let text = std.sys.decode_utf8_lossy(done.stdout)
+    let parts = text.split("\0")
+    let name = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        let line = std.num.parse_u64(parts[i]) ?? 99
+        if line <= 3 && name.len() > tree.len() + 1 { found.push(name[tree.len() + 1..name.len()].clone()) }
+        let rest = parts[i + 1].clone()
+        let end = rest.find("\n") ?? rest.len()
+        name = if end < rest.len() { rest[end + 1..rest.len()].clone() } else { "" }
+        i = i + 2
+    }
+    found
+}
+
+fn refuse_secrets(co: str, snap: Snapshot)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let before = if snap.head.is_empty() { EMPTY_TREE } else { snap.head.clone() }
+    let bad: Vec<str> = Vec.new()
+    for tree in [snap.index_tree.clone(), snap.work_tree.clone()] {
+        let added = added_paths(co, before, tree)?
+        if added.is_empty() { continue }
+        let keys = key_paths(co, tree)?
+        for p in added {
+            if (secret_name(p) || keys.contains(p)) && !bad.contains(p) { bad.push(p.clone()) }
+        }
+    }
+    if !bad.is_empty() {
+        let names = std.text.join(bad, ", ")
+        fail refused("these files look like secrets and were not uploaded: $names (ignore them, or allow secrets explicitly)")
+    }
+}
+
+fn commit(co: str, tree: str, parents: Vec<str>, message: str) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = ["commit-tree", tree.clone()]
+    for p in parents {
+        if !p.is_empty() {
+            args.push("-p")
+            args.push(p.clone())
+        }
+    }
+    args.push("-m")
+    args.push(message.clone())
+    let identity: Vec<str> = [
+        "GIT_AUTHOR_NAME=gitd", "GIT_AUTHOR_EMAIL=gitd@localhost", "GIT_COMMITTER_NAME=gitd",
+        "GIT_COMMITTER_EMAIL=gitd@localhost",
+    ]
+    let out = gitd.gitcmd.run(co, args, identity, gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    std.sys.decode_utf8_lossy(out).trim()
+}
+
+fn one_line(text: str) -> str { clip(text.replace("\r", " ").replace("\n", " "), 512) }
+
+/// The snapshot commit: tree = working files, first parent = HEAD, second = a commit of the
+/// staged tree, so both are reachable and therefore uploaded.
+fn snapshot_commit(co: str, rec: Record, snap: Snapshot, note: str) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let id = rec.id.clone()
+    let index = commit(co, snap.index_tree, [snap.head.clone()], "gitd: staged files of $id")?
+    let head = if snap.head.is_empty() { "unborn" } else { snap.head.clone() }
+    let head_ref = if snap.head_ref.is_empty() { "detached" } else { snap.head_ref.clone() }
+    let text = clip(note, MAX_NOTE).trim()
+    let body = if text.is_empty() { "" } else { "$text\n\n" }
+    let task = one_line(rec.task)
+    let base = rec.base.clone()
+    let message = "gitd: snapshot of $id\n\n${body}Gitd-Version: 1\nGitd-Worker: $id\nGitd-Head: $head\nGitd-Head-Ref: $head_ref\nGitd-Index: $index\nGitd-Base: $base\nGitd-Task: $task\n"
+    commit(co, snap.work_tree, [snap.head.clone(), index.clone()], message)?
+}
+
+/// `.Some(reason)` when the keeper refused the push.
+fn push(store: str, url: str, flags: Vec<str>, spec: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let args: Vec<str> = ["push", "--porcelain", "--no-verify"]
+    for f in flags { args.push(f.clone()) }
+    args.push("--end-of-options")
+    args.push(url.clone())
+    args.push(spec.clone())
+    let done = gitd.gitcmd.exec(store, args, [], gitd.gitcmd.NETWORK_TIMEOUT_NS, 0)?
+    if done.code == 0 { return .None }
+    .Some(gitd.gitcmd.failure(args, done).message())
+}
+
+/// Puts the worker branch on the keeper. It is overwritten only when the keeper still has what
+/// this worker last put there, so commits pushed by someone else are never discarded.
+fn push_branch(ctx: Ctx, rec: Record) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, rec.repo)
+    let branch = "refs/heads/${rec.branch}"
+    let local = rev(store, branch)?
+    if local.is_empty() { return "" }
+    let url = url_of(ctx, rec.repo)
+    let there = remote_oid(ls_remote(ctx, rec.repo, store)?, branch)
+    if there == local || (!there.is_empty() && is_ancestor(store, local, there)?) { return "" }
+    let flags: Vec<str> = Vec.new()
+    if !there.is_empty() && !is_ancestor(store, there, local)? {
+        if there != rec.pushed {
+            return "the keeper's ${rec.branch} was moved by someone else and was not overwritten"
+        }
+        flags.push("--force-with-lease=$branch:$there")
+    }
+    push(store, url, flags, "$branch:$branch")? ?? ""
+}
+
+struct Saved { result: SaveResult, snap: Snapshot }
+
+fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Saved
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, rec)
+    if !std.sys.Fs.exists("$co/.git")? { fail gitd.Error.NotFound { msg: "the checkout $co is missing" } }
+    let snap = snapshot(co)?
+    if !allow_secrets { refuse_secrets(co, snap)? }
+    let oid = snapshot_commit(co, rec, snap, note)?
+    let store = store_of(ctx, rec.repo)
+    let _ = git(store, ["update-ref", "refs/gitd/saved/${rec.id}", oid.clone()])?
+    let target = saved_ref(ctx, rec.id)
+    if push(store, url_of(ctx, rec.repo), [], "+$oid:$target")? is .Some(why) {
+        fail refused("could not upload the snapshot: $why")
+    }
+    let error = push_branch(ctx, rec)?
+    let local = rev(store, "refs/heads/${rec.branch}")?
+    if error.is_empty() { rec.pushed = local.clone() }
+    rec.last_saved = oid.clone()
+    rec.note = clip(note, MAX_NOTE)
+    rec.last_active = now_secs()
+    write_record(ctx, rec)?
+    let result = SaveResult {
+        worker: rec.id.clone(), branch: rec.branch.clone(), saved: oid, head: snap.head.clone(),
+        branch_pushed: error.is_empty() && !local.is_empty(), branch_error: error,
+    }
+    Saved { result, snap }
+}
+
+// Re-read under the lock: a concurrent close may have removed the worker meanwhile.
+fn reload(ctx: Ctx, rec: Record) -> Record needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+    let path = record_path(ctx, rec.repo, rec.id)
+    if !std.sys.Fs.exists(path)? { fail gitd.Error.NotFound { msg: "worker ${rec.id} was already closed" } }
+    read_record(path)?
+}
+
+/// Uploads everything in the checkout, committed or not, without changing the checkout.
+pub fn save(ctx: Ctx, worker: str, note: str, opts: SaveOpts) -> SaveResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let found = find(ctx, worker)?
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        let done = save_locked(ctx, mut rec, note, opts.allow_secrets)?
+        let Saved { result, .. } = move done
+        result
+    }?
+}

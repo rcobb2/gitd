@@ -1,0 +1,285 @@
+// Taking over saved work, fetching more history and tidying the shared store.
+namespace gitd.worker
+
+// ---------------------------------------------------------------------------
+// Resume
+
+struct Source { id: str, branch: str, tip: str, saved_ref: str, saved: str }
+
+struct Trailers { head: str, head_ref: str, index: str, base: str, task: str, note: str }
+
+/// The worker id in `from`, a worker id or an agent branch.
+fn source_id(from: str) -> str {
+    let wanted = if from.starts_with("refs/heads/") { from[11..from.len()].clone() } else { from.clone() }
+    let parts = wanted.split("/")
+    if parts.len() >= 3 && parts[0] == "agent" { parts[2].clone() } else { wanted.clone() }
+}
+
+/// `from` is a worker id or an `agent/<machine>/<worker>/<topic>` branch.
+fn locate(remote: Remote, from: str) -> Source fails { gitd.Error } {
+    let wanted = if from.starts_with("refs/heads/") { from[11..from.len()].clone() } else { from.clone() }
+    let parts = wanted.split("/")
+    let by_branch = parts.len() >= 3 && parts[0] == "agent"
+    let id = if by_branch { parts[2].clone() } else { wanted.clone() }
+    if !valid_id(id) { fail refused("not a worker id or agent branch") }
+    let machines: Vec<str> = Vec.new()
+    let found = Source { id: id.clone(), branch: "", tip: "", saved_ref: "", saved: "" }
+    for r in remote.refs {
+        let p = r.name.split("/")
+        if p.len() != 6 || p[1] != "heads" || p[2] != "agent" || p[4] != id { continue }
+        if by_branch && p[3] != parts[1] { continue }
+        if !machines.contains(p[3]) { machines.push(p[3].clone()) }
+        if p[5] == "_saved" {
+            found.saved_ref = r.name.clone()
+            found.saved = r.oid.clone()
+        } else {
+            found.branch = r.name[11..r.name.len()].clone()
+            found.tip = r.oid.clone()
+        }
+    }
+    if machines.len() == 0 { fail gitd.Error.NotFound { msg: "the keeper has no work for $id" } }
+    if machines.len() > 1 { fail gitd.Error.Conflict { msg: "$id exists on several machines: give the branch name" } }
+    found
+}
+
+fn trailer(lines: Vec<str>, key: str) -> str {
+    let prefix = "$key: "
+    for line in lines {
+        if line.starts_with(prefix) { return line[prefix.len()..line.len()].clone() }
+    }
+    ""
+}
+
+/// Parses a snapshot commit object; only the last paragraph is trusted as trailers, so a note
+/// that imitates them changes nothing.
+pub fn parse_snapshot(object: str) -> Option<Trailers> {
+    let paragraphs = object.trim().split("\n\n")
+    if paragraphs.len() < 3 { return .None }
+    let lines = paragraphs[paragraphs.len() - 1].lines()
+    let note: Vec<str> = Vec.new()
+    for i in 2..paragraphs.len() - 1 { note.push(paragraphs[i].clone()) }
+    let head = trailer(lines, "Gitd-Head")
+    let t = Trailers {
+        head: if head == "unborn" { "" } else { head.clone() },
+        head_ref: trailer(lines, "Gitd-Head-Ref"),
+        index: trailer(lines, "Gitd-Index"),
+        base: trailer(lines, "Gitd-Base"),
+        task: trailer(lines, "Gitd-Task"),
+        note: std.text.join(note, "\n\n"),
+    }
+    let head_ok = head == "unborn" || valid_oid(head)
+    if trailer(lines, "Gitd-Version") != "1" || !head_ok || !valid_oid(t.index) { return .None }
+    .Some(t)
+}
+
+fn read_snapshot(ctx: Ctx, repo: str, id: str, src: Source) -> Trailers
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, repo)
+    fetch(ctx, repo, ["--depth=1"], ["+${src.saved_ref}:refs/gitd/resume/$id"])?
+    let object = git(store, ["cat-file", "commit", src.saved.clone()])?
+    let .Some(t) = parse_snapshot(object) else {
+        fail gitd.Error.Corrupt { msg: "the saved commit is not a gitd snapshot" }
+    }
+    if !t.base.is_empty() && !valid_branch(store, t.base)? {
+        fail gitd.Error.Corrupt { msg: "the snapshot names an invalid base branch" }
+    }
+    t
+}
+
+struct Plan { start: str, work: str, index: str, detach: str, switch: str, notes: Vec<str> }
+
+/// Decides where the new branch and HEAD go so the checkout looks as the old one did.
+fn plan(store: str, src: Source, t: Trailers) -> Plan
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let p = Plan { start: t.head.clone(), work: src.saved.clone(), index: t.index.clone(), detach: "", switch: "", notes: Vec.new() }
+    let on_branch = t.head_ref == "refs/heads/${src.branch}"
+        || t.head_ref.starts_with("refs/heads/agent/") && t.head_ref.split("/").len() == 6
+            && t.head_ref.split("/")[4] == src.id
+    if !on_branch && !t.head.is_empty() {
+        if !src.tip.is_empty() { p.start = src.tip.clone() }
+        let other = if t.head_ref.starts_with("refs/heads/") { t.head_ref[11..t.head_ref.len()].clone() } else { "" }
+        if !other.is_empty() && valid_branch(store, other)? && rev(store, t.head_ref)?.is_empty() {
+            p.switch = other
+        } else if !other.is_empty() {
+            p.notes.push("HEAD was on $other, which exists here already, so HEAD is detached")
+        }
+        p.detach = t.head.clone()
+    } else if !src.tip.is_empty() && src.tip != t.head && !t.head.is_empty() && is_ancestor(store, t.head, src.tip)? {
+        let head_tree = git(store, ["rev-parse", "${t.head}^{tree}"])?
+        let clean = git(store, ["rev-parse", "${src.saved}^{tree}"])? == head_tree
+            && git(store, ["rev-parse", "${t.index}^{tree}"])? == head_tree
+        if clean {
+            p.start = src.tip.clone()
+            p.work = src.tip.clone()
+            p.index = src.tip.clone()
+        } else {
+            p.notes.push("the keeper's branch has commits newer than this snapshot; merge ${src.branch}")
+        }
+    }
+    p
+}
+
+fn restore(co: str, p: Plan)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let _ = git(co, ["read-tree", "--reset", "-u", p.work.clone()])?
+    if !p.switch.is_empty() {
+        let _ = git(co, ["update-ref", "refs/heads/${p.switch}", p.detach.clone()])?
+        let _ = git(co, ["symbolic-ref", "HEAD", "refs/heads/${p.switch}"])?
+    } else if !p.detach.is_empty() {
+        let _ = git(co, ["update-ref", "--no-deref", "HEAD", p.detach.clone()])?
+    }
+    let _ = git(co, ["read-tree", p.index.clone()])?
+    let _ = gitd.gitcmd.probe(co, ["update-index", "-q", "--refresh"])?
+}
+
+fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let store = ensure_store(ctx, repo)?
+    let remote = ls_remote(ctx, repo, store)?
+    let src = locate(remote, from)?
+    let parts = src.branch.split("/")
+    let topic = if parts.len() == 4 { parts[3].clone() } else { "work" }
+    let id = new_id(ctx, repo, "", remote)?
+    let t = if src.saved.is_empty() {
+        Trailers { head: src.tip.clone(), head_ref: "refs/heads/${src.branch}", index: src.tip.clone(), base: remote.default_branch.clone(), task: "", note: "" }
+    } else {
+        read_snapshot(ctx, repo, id, src)?
+    }
+    let base_tip = remote_oid(remote, "refs/heads/${t.base}")
+    let specs: Vec<str> = Vec.new()
+    if !src.saved.is_empty() { specs.push("+${src.saved_ref}:refs/gitd/resume/$id") }
+    if !src.tip.is_empty() { specs.push("+refs/heads/${src.branch}:refs/remotes/origin/${src.branch}") }
+    fetch_since(ctx, repo, if base_tip.is_empty() { "" } else { t.base }, specs)?
+    if !base_tip.is_empty() { let _ = fetch_tip(ctx, repo, t.base, base_tip, 1)? }
+    let saved = if src.saved.is_empty() { src.tip.clone() } else { src.saved.clone() }
+    let p = plan(store, Source { id: src.id.clone(), branch: src.branch.clone(), tip: src.tip.clone(), saved_ref: src.saved_ref.clone(), saved }, t)?
+    let now = now_secs()
+    let rec = Record {
+        id: id.clone(), repo: repo.clone(), branch: "agent/${machine_name(ctx)}/$id/$topic",
+        base: t.base.clone(), base_oid: base_tip.clone(), task: t.task.clone(), parent: src.id.clone(),
+        pid: 0, pid_start: 0, host: machine_name(ctx), created: now, last_active: now,
+        last_saved: "", pushed: "", note: t.note.clone(), state: "saved",
+    }
+    let co = checkout_path(ctx, rec)
+    let flags: Vec<str> = if p.start.is_empty() { [] } else { ["--no-checkout"] }
+    add_worktree(store, NewCheckout { path: co.clone(), branch: rec.branch.clone(), oid: p.start.clone() }, flags)?
+    errdefer discard_checkout(store, co, rec.branch)
+    restore(co, p)?
+    configure_branch(ctx, rec, !base_tip.is_empty())?
+    write_record(ctx, rec)?
+    let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/gitd/resume/$id"])?
+    let Plan { notes, .. } = move p
+    ResumeResult { worker: rec, source: src.id.clone(), note: t.note.clone(), notes }
+}
+
+/// Takes over another worker's saved state in a new worker here, restoring its commits, staged
+/// changes and unstaged files.
+pub fn resume(ctx: Ctx, repo: str, from: str) -> ResumeResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
+    let name = repo_name(repo)?
+    std.sys.Fs.make_dir_all(repo_dir(ctx, name))?
+    // A source on this machine may hold newer work than the keeper: upload it first.
+    let id = source_id(from)
+    if valid_id(id) && std.sys.Fs.exists(record_path(ctx, name, id))? {
+        let local = read_record(record_path(ctx, name, id))?
+        if alive(local) { fail refused("worker $id is still running here") }
+        if std.sys.Fs.exists(checkout_path(ctx, local))? { let _ = save(ctx, id, local.note, SaveOpts {})? }
+    }
+    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { resume_locked(ctx, name, from)? }?
+}
+
+// ---------------------------------------------------------------------------
+// Deepen and sweep
+
+/// Downloads the rest of the history of the worker's base and branch.
+pub fn deepen(ctx: Ctx, worker: str) -> DeepenResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let rec = find(ctx, worker)?
+    std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) {
+        let store = store_of(ctx, rec.repo)
+        let remote = ls_remote(ctx, rec.repo, store)?
+        let specs: Vec<str> = Vec.new()
+        for b in [rec.base.clone(), rec.branch.clone()] {
+            if !remote_oid(remote, "refs/heads/$b").is_empty() { specs.push("+refs/heads/$b:refs/remotes/origin/$b") }
+        }
+        let fetched = !specs.is_empty() && is_shallow(store)?
+        if fetched { fetch(ctx, rec.repo, ["--unshallow"], specs)? }
+        let head = rev(checkout_path(ctx, rec), "HEAD")?
+        let commits = if head.is_empty() {
+            0
+        } else {
+            std.num.parse_u64(git(checkout_path(ctx, rec), ["rev-list", "--count", "HEAD"])?) ?? 0
+        }
+        DeepenResult { worker: rec.id.clone(), fetched, commits }
+    }?
+}
+
+/// Whether a ref in the store is only a leftover of gitd's own bookkeeping.
+fn stale_ref(ctx: Ctx, name: str, checked_out: bool, records: Vec<Record>, remote: Remote) -> bool {
+    let p = name.split("/")
+    if checked_out { return false }
+    if name.starts_with("refs/gitd/resume/") { return true }
+    if name.starts_with("refs/gitd/saved/") {
+        return p.len() == 4 && !has_id(records, p[3])
+    }
+    if name.starts_with("refs/remotes/origin/") {
+        let branch = name[20..name.len()].clone()
+        for r in records {
+            if r.base == branch || r.branch == branch { return false }
+        }
+        return true
+    }
+    // A closed worker's local branch goes only if the keeper holds its commits.
+    if name.starts_with("refs/heads/agent/${machine_name(ctx)}/") && p.len() == 6 && !has_id(records, p[4]) {
+        return !remote_oid(remote, name).is_empty()
+    }
+    false
+}
+
+fn has_id(records: Vec<Record>, id: str) -> bool {
+    for r in records {
+        if r.id == id { return true }
+    }
+    false
+}
+
+fn sweep_locked(ctx: Ctx, repo: str, prune: str) -> SweepResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, repo)
+    let records = records_of(ctx, repo)?
+    let remote = ls_remote(ctx, repo, store)?
+    let listing = git(store, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(worktreepath)"])?
+    let removed: Vec<str> = Vec.new()
+    for line in listing.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 2 { continue }
+        let name = parts[0].clone()
+        let busy = parts.len() > 2 && !parts[2].is_empty()
+        if !stale_ref(ctx, name, busy, records, remote) { continue }
+        // A branch with commits the keeper lacks stays, whatever the records say.
+        if name.starts_with("refs/heads/") && !is_ancestor(store, parts[1], remote_oid(remote, name))? { continue }
+        let _ = git(store, ["update-ref", "-d", name.clone(), parts[1].clone()])?
+        removed.push(name)
+    }
+    let _ = net(store, ["gc", "--quiet", "--prune=$prune"])?
+    SweepResult { repo: repo.clone(), removed_refs: removed }
+}
+
+/// Drops refs left by closed workers and collects unreferenced objects older than `prune`.
+pub fn sweep_store(ctx: Ctx, repo: str, opts: SweepOpts) -> SweepResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let name = repo_name(repo)?
+    if !std.sys.Fs.exists(store_of(ctx, name))? { fail gitd.Error.NotFound { msg: "no local store for $name" } }
+    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { sweep_locked(ctx, name, opts.prune)? }?
+}

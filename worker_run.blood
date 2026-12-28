@@ -1,0 +1,107 @@
+// Running a command as a worker.
+namespace gitd.worker
+
+// ---------------------------------------------------------------------------
+// Run
+
+/// Records the process working in a worker, so that `ps` and `reap` can tell when it dies.
+pub fn attach(ctx: Ctx, worker: str, pid: u64)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
+{
+    let found = find(ctx, worker)?
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        if alive(rec) && rec.pid != pid { fail refused("worker $worker already has a running process") }
+        rec.pid = pid
+        rec.pid_start = process_start(pid)
+        rec.last_active = now_secs()
+        rec.state = "running"
+        write_record(ctx, rec)?
+    }?
+}
+
+fn forward(watcher: std.sys.SignalWatcher, pid: u64)
+    needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    while std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+        // A terminal already delivers Ctrl-C and Ctrl-\ to the whole foreground group.
+        if (sig is .Int | .Quit) && std.sys.Stdio.is_tty(0) { continue }
+        // The child may have exited between the signal and here.
+        let _ = try std.sys.Process.kill(pid, sig.number())
+    }
+}
+
+fn await_exit(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, pid: u64)
+    needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    loop {
+        forward(watcher, pid)?
+        if child.wait_within(POLL_NS)?.is_some() { break }
+    }
+}
+
+fn attach_problem(ctx: Ctx, id: str, pid: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        attach(ctx, id, pid)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => "I/O error: ${std.sys.io(kind, path)}",
+        e => e.message(),
+    }
+}
+
+/// Starts `argv` in the checkout with the caller's stdio, forwards signals, and returns its
+/// exit status (128 + signal when killed).
+fn execute(ctx: Ctx, rec: Record, argv: Vec<str>, env: Vec<str>) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.cwd = checkout_path(ctx, rec)
+    let extra: Vec<str> = env.clone()
+    extra.push("GITD_WORKER=${rec.id}")
+    extra.push("GITD_REPO=${rec.repo}")
+    extra.push("GITD_BRANCH=${rec.branch}")
+    cmd.env = .Some(gitd.gitcmd.environment(extra))
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    let problem = ""
+    let ran = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+        let pid = child.pid().to_u64()
+        problem = attach_problem(ctx, rec.id, pid)
+        let waited: Result<(), std.sys.IoError> = if problem.is_empty() {
+            try await_exit(mut child, watcher, pid)
+        } else {
+            .Ok(())
+        }
+        if !problem.is_empty() || waited.is_err() {
+            std.sys.IoChild.abort(move child)
+            waited?
+            255
+        } else {
+            gitd.gitcmd.exit_code(std.sys.IoChild.close_exit(move child)?)
+        }
+    }
+    std.sys.Signals.close(move watcher)?
+    if !problem.is_empty() { fail refused(problem) }
+    ran?
+}
+
+/// Runs a command as the worker's process, then finishes the worker.
+pub fn run(ctx: Ctx, worker: str, argv: Vec<str>, env: Vec<str>) -> RunResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    if argv.is_empty() { fail refused("no command to run") }
+    let rec = find(ctx, worker)?
+    if alive(rec) { fail refused("worker $worker already has a running process") }
+    let status = execute(ctx, rec, argv, env)?
+    let closed = try { close(ctx, worker, CloseOpts {})? } catch {
+        std.sys.IoError { kind, path } => kept(rec, "I/O error: ${std.sys.io(kind, path)}"),
+        e => kept(rec, e.message()),
+    }
+    RunResult { worker: worker.clone(), status, close: closed }
+}
