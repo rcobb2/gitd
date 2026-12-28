@@ -430,7 +430,15 @@ def stopped_autosave():
     two.write_text(""); out, err = p.communicate(timeout=60)
     assert p.returncode == 0 and err.decode().count("not saving automatically") == 1, err.decode()
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave]
+def build_note():
+    w = start(A, "--task", "build")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / ".gitignore").write_text("*.o\nbuild/\nnode_modules/\n"); (co / "build").mkdir(); (co / "build" / "big").write_bytes(os.urandom(3 << 20))
+    (co / "node_modules").mkdir(); (co / "node_modules" / "m.js").write_text("x"); (co / "a.o").write_text("o")
+    r = js(wk(A, "close", w["id"], "--json")); assert r["removed"], r
+    line = [n for n in r["notes"] if n.startswith("discarded build output")]
+    assert len(line) == 1 and "MiB" in line[0] and all(n in line[0] for n in ("build/", "node_modules/", "a.o")), r
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note]
 passed, failed, skipped = 0, [], []
 try:
     setup()
