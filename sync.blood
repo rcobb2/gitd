@@ -436,10 +436,15 @@ priv fn peer_url(peer: gitd.config.Peer, suffix: str) -> str {
     if peer.url.ends_with("/") { "${peer.url}$suffix" } else { "${peer.url}/$suffix" }
 }
 
-priv fn control(peer: gitd.config.Peer, path: str, body: Option<str>) -> str
+priv fn control(peer: gitd.config.Peer, path: str, body: Option<str>, include_headers: bool = false) -> str
     needs { std.sys.Process } fails { gitd.Error, std.sys.IoError } {
     let cmd = std.sys.command("curl")
     cmd.args = ["-q", "--silent", "--fail", "--max-time", "5", "--max-filesize", "2097152", "--proto", "=http,https"]
+    if include_headers {
+        cmd.args.push("--include")
+        cmd.args.push("--header")
+        cmd.args.push("Git-Protocol: version=2")
+    }
     if body is .Some(repo) {
         cmd.args.push("--header")
         cmd.args.push("Content-Type: $NOTIFY_TYPE")
@@ -485,7 +490,26 @@ priv fn has_state(advert: str) -> bool {
     advert.lines().find { line => line.ends_with("\t$STATE_REF") && !line.starts_with("ref: ") }.is_some()
 }
 
-priv fn ensure_repo(root: str, name: str, advert: str) -> git.Repo
+priv fn initial_head(root: str, peer: gitd.config.Peer, name: str, advert: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$root/repos/$name.git")? { return .None }
+    let head = default_branch(advert)
+    if head.is_some() { return head }
+    let answer: Option<str> = try control(peer, "$name/info/refs?service=git-upload-pack", .None, true)
+    let .Some(text) = answer else { return .None }
+    let header = "x-gitd-default-branch:"
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { break }
+        if std.text.ascii_lower_str(line).starts_with(header) {
+            let target = line[header.len()..line.len()].trim().clone()
+            if target.starts_with("refs/heads/") && normal(target) { return .Some(target) }
+        }
+    }
+    .None
+}
+
+priv fn ensure_repo(root: str, name: str, head: Option<str>) -> git.Repo
     needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
     let lock = std.sys.Fs.lock_path("$root/sync-repos-lock")?
     defer std.sys.Fs.Lock.release(move lock)
@@ -496,22 +520,18 @@ priv fn ensure_repo(root: str, name: str, advert: str) -> git.Repo
         if std.text.ascii_lower_str(existing) == low { fail refusal("case-insensitive repository collision") }
     }
     if names.len() >= MAX_REPOS { fail refusal("keeper repository limit reached") }
-    gitd.repo.init(root, name)?
-    let repo = gitd.repo.open(root, name)?
-    if default_branch(advert) is .Some(head) {
-        std.sys.Fs.write_durable("${repo.common_dir}/HEAD", "ref: $head\n", .Stable)?
-    }
-    repo
+    gitd.repo.init_head(root, name, head)?
+    gitd.repo.open(root, name)?
 }
 
 priv fn fetch_repo(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, name: str)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, name)
     let advert = advertised(root, url)?
-    let repo = ensure_repo(root, name, advert)?
+    let repo = ensure_repo(root, name, initial_head(root, peer, name, advert)?)?
     let prefix = "refs/gitd/peers/${peer.name}"
     let args: Vec<str> = [
-        "fetch", "--atomic", "--prune", "--no-tags", "--no-write-fetch-head",
+        "fetch", "--atomic", "--prune", "--no-prune-tags", "--no-tags", "--no-write-fetch-head",
         "--no-recurse-submodules", "--no-auto-gc", "--", url,
         "+refs/heads/*:$prefix/heads/*", "+refs/tags/*:$prefix/tags/*",
     ]
@@ -738,7 +758,7 @@ priv fn fetch_secrets(root: str, peer: gitd.config.Peer)
     if text.is_empty() { return }
     let repo = ensure_secret_repo(root)?
     let dest = "refs/gitd/peers/${peer.name}/secrets"
-    let _ = network(repo.common_dir, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+    let _ = network(repo.common_dir, ["fetch", "--no-tags", "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules",
         "--no-auto-gc", "--", url, "+$SECRET_REF:$dest"], MAX_LIST)?
     let id = ref_id(repo, dest)?
     let store = gitd.objread.open(repo)?

@@ -133,6 +133,7 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
         .Advertise { push } => {
             let kind = if push { "receive" } else { "upload" }
             gitd.httpd.Response.header("Content-Type", "application/x-git-${kind}-pack-advertisement")?
+            if internal && !secret && !push { default_header(repo)? }
             if push { gitd.receive.advertise_or_error(repo, false)? }
             else if v2(req) { gitd.upload.advertise()? }
             else { gitd.upload.refuse_old_protocol()? }
@@ -156,6 +157,16 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
                 }
             }
             if site.keeper && !changed.is_empty() { let _ = try gitd.sync.wake(site.root, r.repo, true) }
+        }
+    }
+}
+
+// `git ls-remote --symref` omits an unborn HEAD. Send it as keeper-only discovery metadata.
+priv fn default_header(repo: git.Repo) needs { std.sys.Fs, gitd.httpd.Response } fails { std.sys.IoError } {
+    let head: Option<git.refs.Ref> = try git.refs.read_head(repo)
+    if head is .Some(r) && r.target is .Symbolic { target } {
+        if target.starts_with("refs/heads/") && gitd.refs.valid_ref_name(target) {
+            gitd.httpd.Response.header("X-Gitd-Default-Branch", target)?
         }
     }
 }

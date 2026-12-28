@@ -132,7 +132,11 @@ class Forward(http.server.BaseHTTPRequestHandler):
         })
         body = self.rfile.read(int(headers.get("Content-Length", "0")))
         try:
-            status, data = request(self.server.upstream, self.command, self.path, body, headers)
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.server.upstream, timeout=4)) as conn:
+                conn.request(self.command, self.path, body, headers)
+                response = conn.getresponse()
+                status, data = response.status, response.read()
+                unborn = response.getheader("X-Gitd-Default-Branch")
             self.send_response(status)
             # Git requires the protocol MIME type. Get it from the request path (other
             # responses are plain text); HTTPConnection has already decoded chunk framing.
@@ -141,6 +145,8 @@ class Forward(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", f"application/x-git-{service}-advertisement")
             elif self.path.endswith("git-upload-pack"):
                 self.send_header("Content-Type", "application/x-git-upload-pack-result")
+            if unborn:
+                self.send_header("X-Gitd-Default-Branch", unborn)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -280,6 +286,21 @@ try:
     section("partition, conflict branches and merge push")
 
     turn(False)
+    branch = "refs/heads/accept"
+    left, right = commit(joint), commit(joint)
+    a.push(left, branch)
+    b.push(right, branch)
+    captured(a, branch, left)
+    captured(b, branch, right)
+    turn(True)
+    conflict = "refs/heads/conflict/beta/accept"
+    wait(lambda: a.ref(conflict) == right)
+    a.push("", conflict)
+    converged(left, branch)
+    assert not a.ref(conflict)
+    section("deleting a derived branch accepts the displayed primary")
+
+    turn(False)
     first = commit(joint)
     later = commit(first)
     a.push(first)
@@ -312,6 +333,21 @@ try:
     for node in nodes:
         assert git("symbolic-ref", "HEAD", cwd=node.bare("stock")) == "refs/heads/topic"
     section("stock Git capture and default branch adoption")
+    turn(False)
+    a.cli("init", "empty")
+    git("symbolic-ref", "HEAD", "refs/heads/future", cwd=a.bare("empty"))
+    turn(True)
+    wait(lambda: all(n.bare("empty").exists() for n in nodes))
+    for node in nodes:
+        assert git("symbolic-ref", "HEAD", cwd=node.bare("empty")) == "refs/heads/future"
+    section("unborn default branch is set atomically at repo creation")
+
+    git("config", "fetch.pruneTags", "true", cwd=b.bare())
+    tag = "refs/tags/local-only"
+    b.push(later, tag)
+    captured(b, tag, later)
+    converged(later, tag)
+    section("Git's configured tag pruning cannot modify normal refs")
 
     backup = tmp / "backup"
     b.stop()
@@ -398,7 +434,7 @@ try:
         for n in (b, c):
             assert (n.root / "secret/data/machines/alpha").read_bytes() == pending
             assert not (n.root / "secret/data/secrets/_all/TOKEN").exists()
-        assert request(a.local, "GET", "/_gitd/repos") == (200, b"project\nstock\n")
+        assert request(a.local, "GET", "/_gitd/repos") == (200, b"empty\nproject\nstock\n")
         assert request(a.local, "GET", "/_gitd/.secrets/info/refs?service=git-upload-pack")[0] == 404
         section("secret tree is keeper-only and received files pass through secret.import")
 
