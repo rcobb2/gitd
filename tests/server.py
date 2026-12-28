@@ -237,6 +237,9 @@ def maintenance():
     young, old = loose(b, b"young and unreachable\n"), loose(b, b"old and unreachable\n", 40)
     before = packs(b)
     assert before > 50, before
+    leftover = b / "objects/pack/tmp_pack_killed"
+    leftover.write_bytes(b"partial")
+    os.utime(leftover, (time.time() - 2 * 86400,) * 2)
     time.sleep(13)
     assert packs(b) == before, "maintenance = off was ignored"
     s.stop()
@@ -253,7 +256,8 @@ def maintenance():
     wait(lambda: packs(b) <= 2, 90, "maintenance")
     for what, oid in (("kept tip", kept), ("kept blob", kept_blob), ("young unreachable object", young), ("tree", tree)):
         assert exists(b, oid), "lost the " + what
-    assert not exists(b, old), "an unreachable object older than two weeks survived"
+    assert exists(b, old), "maintenance deleted an object; a tip moved during a repack would go the same way"
+    assert not leftover.exists(), "a day-old temporary pack survived"
     assert not list((b / "objects/pack").glob("*.bitmap")) and not (b / "objects/pack/multi-pack-index").exists()
     git("fsck", "--full", cwd=b)
     git("clone", "-q", s.url("a"), TMP / "upkeep-clone")

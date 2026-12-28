@@ -133,9 +133,13 @@ covers the limits and upkeep below.
 #### Maintenance (`maintain`, config `maintenance = auto|off`)
 Every minute `serve` looks for a repository with more than 50 packs (not counting kept ones) or 2000 loose
 objects, and runs the installed git on it, one repository at a time, at nice 19 and idle disk priority:
-`repack -d -l --cruft --cruft-expiration=2.weeks.ago`, then `prune --expire=2.weeks.ago`. Bitmaps,
-multi-pack-index and commit-graph are not written; a cruft pack is an ordinary pack to our readers. All refs
-are roots, `refs/gitd/*` included, so kept tips go only by the 30-day rule. A repository with a push running
+`repack -d -l --cruft`, and removes day-old temporary files from `objects/pack`. Bitmaps, multi-pack-index and
+commit-graph are not written; a cruft pack is an ordinary pack to our readers.
+
+**It never deletes an object.** Unreachable ones stay in the cruft pack. Git does not read refs atomically
+(`refs/gitd/` comes before `refs/heads/`), so a tip moved from a branch to a kept ref during a repack can be
+seen under neither; with any expiry, two weeks included, an old tip is then lost. Reclaiming the space means
+running `git gc` by hand while the server is stopped. A repository with a push running
 is left for later, SIGTERM kills the run, and one that fails or stays over a limit rests for an hour.
 
 ### Commands

@@ -1,8 +1,8 @@
 namespace gitd.maintain
 
 // Unattended upkeep: the installed git repacks a repository that has gathered too many packs or
-// loose objects. Only pack files and `objects/??` are touched, never refs. Every ref is a root,
-// `refs/gitd/*` included, so kept tips go only when our own 30-day rule removes their refs.
+// loose objects. Refs are never touched and no object is ever deleted, so what our own 30-day rule
+// expires is only the kept ref; its objects stay until someone runs `git gc` by hand.
 
 // Each push adds a pack and every lookup searches them all; reads stop working at 1024.
 pub const PACK_LIMIT: u64 = 50
@@ -18,6 +18,7 @@ priv const SCAN_PERIOD: u64 = 60 * SECOND
 // After a run that failed, or left the repository still over a limit.
 priv const RETRY_PERIOD: u64 = 3600 * SECOND
 priv const RUN_TIMEOUT: u64 = 6 * 3600 * SECOND
+priv const STALE_TEMPORARY_NS: i64 = 86_400_000_000_000
 
 // Readers use only `.idx` and `.pack`, so nothing else is asked for. A cruft pack is an ordinary
 // pair to them. One thread and a small window keep the memory and the CPU modest.
@@ -33,15 +34,27 @@ priv fn settings() -> Vec<str> {
     args
 }
 
-// Unreachable objects younger than two weeks stay, in the cruft pack or loose.
-priv fn steps() -> Vec<Vec<str>> {
-    let repack = settings()
-    for a in ["repack", "-d", "-l", "-n", "-q", "--cruft", "--cruft-expiration=2.weeks.ago", "--no-write-bitmap-index"] {
-        repack.push(a.clone())
+// Nothing is ever deleted: unreachable objects move to a cruft pack and stay there. Git reads
+// `refs/gitd/` before `refs/heads/`, so a tip moved from a branch to a kept ref in between is seen
+// under neither, and any expiry, even two weeks', then deletes it (58 of 849 such moves in a test).
+priv fn repack() -> Vec<str> {
+    let args = settings()
+    for a in ["repack", "-d", "-l", "-n", "-q", "--cruft", "--no-write-bitmap-index"] { args.push(a.clone()) }
+    args
+}
+
+// What a killed repack leaves half written, under git's own names for it.
+priv fn drop_temporaries(packs: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    for n in entries(packs)? {
+        if !n.starts_with("tmp_") && !n.starts_with(".tmp-") { continue }
+        let path = "$packs/$n"
+        // Another process may finish with it meanwhile.
+        try { if now - std.sys.Fs.stat(path)?.modified.ns > STALE_TEMPORARY_NS { std.sys.Fs.remove(path)? } } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {},
+            _ => ?,
+        }
     }
-    let prune = settings()
-    for a in ["prune", "--expire=2.weeks.ago"] { prune.push(a.clone()) }
-    [repack, prune]
 }
 
 /// Looks after every repository under `root`, one at a time, until `stop` is set.
@@ -78,14 +91,10 @@ priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64
         let dir = repo.common_dir.clone()
         if std.sys.Clock.now() < (resting.get_cloned(dir) ?? 0) || !due(repo)? || pushing(repo)? { continue }
         let _ = std.sys.Stdio.eprintln("gitd: maintaining $dir")
-        for args in steps() {
-            let out = gitd.gitcmd.exec_background(dir, args, env, RUN_TIMEOUT, 65536, stop)?
-            if stopping(stop) { return }
-            if out.code != 0 {
-                let _ = std.sys.Stdio.eprintln("gitd: maintenance of $dir failed: ${out.stderr.trim()}")
-                break
-            }
-        }
+        drop_temporaries(repo.packs_dir())?
+        let out = gitd.gitcmd.exec_background(dir, repack(), env, RUN_TIMEOUT, 65536, stop)?
+        if stopping(stop) { return }
+        if out.code != 0 { let _ = std.sys.Stdio.eprintln("gitd: maintenance of $dir failed: ${out.stderr.trim()}") }
         if due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
     }
 }
