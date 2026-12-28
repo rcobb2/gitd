@@ -1,0 +1,8 @@
+namespace gitd
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        std.sys.Stdio.eprintln("usage: gitd <command>")
+        2
+    } }
+}

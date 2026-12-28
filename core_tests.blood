@@ -1,0 +1,18 @@
+namespace gitd
+
+test "memory streams round trip in chunks" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("hello world")
+    let sink = std.sync.Mutex.new(std.bytes.Bytes.new())
+    // `sink` is linear: finish the fallible work first, then take it back on every path.
+    let ran: Result<(), std.sys.IoError> = provide { In.Memory(move src), Out.Memory(sink) } {
+        try {
+            let b = std.bytes.Bytes.new()
+            while In.read(mut b, 4)? > 0 {}
+            Out.write(b.view_of())?
+        }
+    }
+    let got = std.sync.Mutex.into_inner(move sink)
+    ran?
+    assert got.to_str()? == "hello world"
+}

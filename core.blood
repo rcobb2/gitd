@@ -1,0 +1,54 @@
+namespace gitd
+
+// Shared contract for every gitd module: the error type and the two byte-stream services that
+// the protocol code is written against, so it runs over HTTP, stdio or memory unchanged.
+
+/// Message text is safe to show to a remote client: never put a secret or a host path in it.
+@derive(Show, Eq)
+pub enum Error {
+    /// The peer sent something malformed.
+    Protocol { msg: str },
+    /// Understood, but not allowed or not supported.
+    Refused { msg: str },
+    /// Pack or object data that fails validation.
+    Corrupt { msg: str },
+    NotFound { msg: str },
+    /// A compare-and-swap lost, or histories diverged.
+    Conflict { msg: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Protocol { msg } | .Refused { msg } | .Corrupt { msg } | .NotFound { msg } | .Conflict { msg } => msg.clone(),
+    }
+}
+
+/// Request body. `read` appends up to `max` bytes and returns the count; `0` is end of input.
+pub service In {
+    fn read(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError }
+}
+
+/// Response body. `write` sends every byte or fails.
+pub service Out {
+    fn write(bytes: [u8]) fails { std.sys.IoError }
+}
+
+/// In-memory request body for tests.
+pub layer In.Memory(move data: std.bytes.Bytes): In {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn read(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let from = std.sync.Atomic.load(at, std.sync.Ordering.Acquire)
+        let left = data.len() - from
+        let n = if max < left { max } else { left }
+        into.push_bytes(data.view_range(from, from + n))
+        std.sync.Atomic.store(at, from + n, std.sync.Ordering.Release)
+        n
+    }
+}
+
+/// Collects a response for tests into a mutex the caller owns.
+pub layer Out.Memory(sink: view std.sync.Mutex<std.bytes.Bytes>): Out {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        sink.with { mut b => b.push_bytes(bytes) }
+    }
+}
