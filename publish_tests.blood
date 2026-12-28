@@ -101,6 +101,10 @@ fn sh(cwd: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fa
     gitd.gitcmd.text(cwd, all)?
 }
 
+priv fn test_tick(root: str, now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    provide { InteractiveCommands(gitd.gitcmd.environment([])) } { tick(root, now) }
+}
+
 test "tick fetches what is due, backs off from a broken remote and never fails" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -114,22 +118,22 @@ test "tick fetches what is due, backs off from a broken remote and never fails" 
         sh("$base/work", ["push", "-q", "$base/remote.git", "main"])?
         gitd.repo.init(root, "x")?
         std.sys.Fs.write("$root/config", std.bytes.of_str("remote.x = file://$base/remote.git\nremote.x.fetch_seconds = 100\nremote.gone = file://$base/none\n"))?
-        tick(root, 1000)
+        assert test_tick(root, 1000).is_none()
         let site = open_site(root, "x")?
         assert(sh(site.dir, ["rev-parse", "main"])? == sh("$base/work", ["rev-parse", "main"])?)
         assert(load_state(site)?.next_try == 1100)
         sh("$base/work", ["commit", "-q", "--allow-empty", "-m", "two"])?
         sh("$base/work", ["push", "-q", "$base/remote.git", "main"])?
-        tick(root, 1050)
+        assert test_tick(root, 1050).is_none()
         assert(load_state(site)?.last_attempt == 1000)
         std.sys.Fs.rename("$base/remote.git", "$base/away.git")?
-        tick(root, 1100)
+        assert test_tick(root, 1100).is_none()
         let broken = load_state(site)?
         assert(broken.failures == 1)
         assert(broken.next_try >= 1200 && !broken.error.is_empty())
-        tick(root, broken.next_try)
+        assert test_tick(root, broken.next_try).is_none()
         assert(load_state(site)?.next_try - broken.next_try > broken.next_try - 1100)
         std.sys.Fs.write("$root/config", std.bytes.of_str("remote.x = ext::sh\n"))?
-        tick(root, 99_999)
+        assert test_tick(root, 99_999).is_some()
     }
 }

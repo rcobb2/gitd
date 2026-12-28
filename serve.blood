@@ -246,7 +246,6 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
     let tail = listen(cfg.tailnet_port)?
     defer std.sys.Net.close_quiet(move tail)
     let node = gitd.sync.start(site.root, cfg)?
-    let peers = gitd.sync.discover(cfg)
     let stop = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move stop)
     let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet, keeper: true }
@@ -255,7 +254,11 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
     scope {
         let local_pool = fork { provide { App(site) } { gitd.httpd.serve_until(local, .{}, stop)? } }
         let tail_pool = fork { provide { App(tail_site) } { gitd.httpd.serve_until(tail, .{}, stop)? } }
-        let scheduler = fork { provide { gitd.sync.GitProcess(env, stop) } { gitd.sync.run(site.root, node, peers, stop) } }
+        let scheduler = fork {
+            provide { gitd.sync.GitProcess(env, stop), gitd.publish.KeeperCommands(env, stop) } {
+                gitd.sync.run(site.root, node, cfg, stop)
+            }
+        }
         let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
         gitd.httpd.request_stop(stop)
         std.tasks.Task.cancel(move scheduler)

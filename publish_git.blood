@@ -1,6 +1,43 @@
 // One configured repository: the two ways git is run on it, its lock, and its fetch state.
 namespace gitd.publish
 
+pub shareable service Commands {
+    fn exec(dir: str, args: Vec<str>, extra: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError }
+    fn var(name: str) -> Option<str>
+    fn stopping() -> bool
+}
+
+priv fn env_var(env: Vec<str>, name: str) -> Option<str> {
+    let prefix = "$name="
+    for entry in env {
+        if entry.starts_with(prefix) { return .Some(entry[prefix.len()..entry.len()].clone()) }
+    }
+    .None
+}
+
+priv fn command_env(env: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let fixed: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    for e in extra { fixed.push(e.clone()) }
+    gitd.gitcmd.overlay(env, fixed)
+}
+
+pub layer InteractiveCommands(env: Vec<str>): Commands needs { std.sys.Process } {
+    fn exec(dir: str, args: Vec<str>, extra: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError } {
+        gitd.gitcmd.exec_with_environment(dir, args, command_env(env, extra), timeout, limit)?
+    }
+    fn var(name: str) -> Option<str> { env_var(env, name) }
+    fn stopping() -> bool { false }
+}
+
+pub layer KeeperCommands(env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>): Commands
+    needs { std.sys.Process, std.sys.Clock } {
+    fn exec(dir: str, args: Vec<str>, extra: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError } {
+        gitd.gitcmd.exec_interruptible(dir, args, command_env(env, extra), timeout, limit, stop)?
+    }
+    fn var(name: str) -> Option<str> { env_var(env, name) }
+    fn stopping() -> bool { stop.with { flag => std.sync.Atomic.load(flag, .Acquire) != 0 } }
+}
+
 // ---- running git ---------------------------------------------------------------------------------
 
 /// One configured repository, opened.
@@ -37,18 +74,26 @@ priv fn glob(prefix: str) -> str { "--glob=$prefix" }
 priv fn local(dir: str, args: Vec<str>) -> gitd.gitcmd.Finished
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
+    provide { InteractiveCommands(gitd.gitcmd.environment([])) } { local_cmd(dir, args)? }
+}
+
+priv fn local_cmd(dir: str, args: Vec<str>) -> gitd.gitcmd.Finished needs { Commands } fails { std.sys.IoError } {
     let env: Vec<str> = [
         "GIT_DIR=$dir", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
         "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
     ]
-    gitd.gitcmd.exec(dir, args, env, gitd.gitcmd.LOCAL_TIMEOUT_NS, MAX_LIST_BYTES)?
+    Commands.exec(dir, args, env, gitd.gitcmd.LOCAL_TIMEOUT_NS, MAX_LIST_BYTES)?
 }
 
 /// Stdout of a local command that must succeed and fit in memory.
 priv fn local_text(dir: str, args: Vec<str>) -> str
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    let done = local(dir, args)?
+    provide { InteractiveCommands(gitd.gitcmd.environment([])) } { local_text_cmd(dir, args)? }
+}
+
+priv fn local_text_cmd(dir: str, args: Vec<str>) -> str needs { Commands } fails { std.sys.IoError, gitd.Error } {
+    let done = local_cmd(dir, args)?
     if done.truncated { fail gitd.Error.Refused { msg: "too much to check at once: publish an earlier commit first" } }
     if done.code != 0 { fail gitd.gitcmd.failure(args, done) }
     std.sys.decode_utf8_lossy(done.stdout)
@@ -64,8 +109,12 @@ priv fn count_of(text: str) -> u64 fails { gitd.Error } {
 priv fn ancestor(dir: str, a: git.Oid, b: git.Oid) -> bool
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
+    provide { InteractiveCommands(gitd.gitcmd.environment([])) } { ancestor_cmd(dir, a, b)? }
+}
+
+priv fn ancestor_cmd(dir: str, a: git.Oid, b: git.Oid) -> bool needs { Commands } fails { std.sys.IoError, gitd.Error } {
     let args: Vec<str> = ["merge-base", "--is-ancestor", "$a", "$b"]
-    let done = local(dir, args)?
+    let done = local_cmd(dir, args)?
     if done.code > 1 { fail gitd.gitcmd.failure(args, done) }
     done.code == 0
 }
@@ -73,14 +122,14 @@ priv fn ancestor(dir: str, a: git.Oid, b: git.Oid) -> bool
 priv fn sq(word: str) -> str { "'${std.text.join(word.split("'"), "'\\''")}'" }
 
 /// The user's own ssh command, told never to prompt and to give up on a dead connection.
-priv fn ssh_command(dir: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let base: Option<str> = std.sys.Env.var("GIT_SSH_COMMAND")
+priv fn ssh_command(dir: str) -> str needs { Commands } fails { std.sys.IoError } {
+    let base: Option<str> = Commands.var("GIT_SSH_COMMAND")
     if base is .None {
-        let found = gitd.gitcmd.exec(dir, ["config", "--get", "core.sshCommand"], ["GIT_DIR=$dir"],
+        let found = Commands.exec(dir, ["config", "--get", "core.sshCommand"], ["GIT_DIR=$dir"],
             gitd.gitcmd.LOCAL_TIMEOUT_NS, 4096)?
         if found.code == 0 { base = .Some(std.sys.decode_utf8_lossy(found.stdout).trim()) }
     }
-    let program = sq(std.sys.Env.var("GIT_SSH") ?? "ssh")
+    let program = sq(Commands.var("GIT_SSH") ?? "ssh")
     "${base ?? program} -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 }
 
@@ -89,6 +138,10 @@ priv fn ssh_command(dir: str) -> str needs { std.sys.Env, std.sys.Process } fail
 priv fn network(dir: str, args: Vec<str>, timeout_ns: u64) -> gitd.gitcmd.Finished
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
+    provide { InteractiveCommands(gitd.gitcmd.environment([])) } { network_cmd(dir, args, timeout_ns)? }
+}
+
+priv fn network_cmd(dir: str, args: Vec<str>, timeout_ns: u64) -> gitd.gitcmd.Finished needs { Commands } fails { std.sys.IoError } {
     let env: Vec<str> = [
         "GIT_DIR=$dir", "GIT_ASKPASS=", "SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=never",
         "GCM_INTERACTIVE=never", "GIT_ALLOW_PROTOCOL=https:ssh:file:http", "GIT_NO_REPLACE_OBJECTS=1",
@@ -104,7 +157,7 @@ priv fn network(dir: str, args: Vec<str>, timeout_ns: u64) -> gitd.gitcmd.Finish
         all.push(setting.clone())
     }
     for a in args { all.push(a.clone()) }
-    gitd.gitcmd.exec(dir, all, env, timeout_ns, MAX_NETWORK_OUTPUT)?
+    Commands.exec(dir, all, env, timeout_ns, MAX_NETWORK_OUTPUT)?
 }
 
 /// Git hands its `-c` settings to the far side of a `file:` remote, where `core.hooksPath` would
