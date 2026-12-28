@@ -221,7 +221,7 @@ priv fn parse_fetch(repo: git.Repo, args: Vec<str>) -> Fetch
             f.want.deepen_not.push(ref_arg(refs ?? [], a[11..a.len()])?)
             f.shallow_reply = true
         }
-        else if a == "deepen-relative" { fail gitd.Error.Refused { msg: "--deepen is not supported; use --depth or --unshallow" } }
+        else if a == "deepen-relative" { f.want.relative = true }
         else if a == "filter blob:none" { f.want.blob_none = true }
         else if a.starts_with("filter ") { fail gitd.Error.Refused { msg: "only --filter=blob:none is supported" } }
         else { fail gitd.Error.Protocol { msg: "unknown fetch argument" } }

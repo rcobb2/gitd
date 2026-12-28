@@ -18,6 +18,8 @@ pub struct Want {
     pub deepen_not: Vec<git.Oid> = []
     pub include_tag: bool = false
     pub blob_none: bool = false
+    /// `depth` is counted beyond the client's boundaries (`fetch --deepen`).
+    pub relative: bool = false
 }
 
 pub struct Plan {
@@ -327,7 +329,25 @@ priv fn shallow_plan(
     let excludes = commit_roots(mut store, w.deepen_not)?
     let roots = commit_roots(mut store, w.wants)?
     let excluded = select_commits(mut store, excludes, 0, .None, empty, key)?
-    let selected = select_commits(mut store, roots, w.depth, w.deepen_since, excluded, key)?
+    // As upload-pack: `--deepen=N` is a depth of N beyond the shallowest boundary of the client
+    // that the wants reach, and nothing at all when they reach none.
+    let depth = w.depth
+    if w.relative && depth != 0 {
+        let whole = select_commits(mut store, roots, 0, .None, excluded, key)?
+        let nearest: u64 = 0
+        for id in client.keys_view() {
+            if whole.get_cloned(id) is .Some(level) && level != 0 && (nearest == 0 || level < nearest) {
+                nearest = level
+            }
+        }
+        if nearest == 0 {
+            for id in client.keys_view() { out.cuts.insert(id, true) }
+            return out
+        }
+        depth = std.num.min<u64>(depth, INFINITE_DEPTH) + nearest
+        roots = commit_roots(mut store, w.wants)?
+    }
+    let selected = select_commits(mut store, roots, depth, w.deepen_since, excluded, key)?
     if w.deepen_since is .Some(_) && !w.deepen_not.is_empty() {
         limit_since(mut store, mut selected, excluded, key)?
     }
@@ -337,7 +357,7 @@ priv fn shallow_plan(
         if level == 0 { continue }
         found = true
         let already_shallow = client.contains(id)
-        let limit = level == w.depth || store.is_shallow(id.oid)
+        let limit = level == depth || store.is_shallow(id.oid)
         // Only a date/exclusion walk can omit a parent before the depth
         // boundary. The depth walk can usually use the level alone.
         let parents: Vec<git.Oid> = if !limit && (dated || already_shallow) {
