@@ -1,0 +1,96 @@
+// `gitd result add|list`: record and read check results for a commit.
+namespace gitd.cli_result
+
+const USAGE: str = """
+usage: gitd result add <commit|HEAD> --name NAME --status pass|fail [--note T] [--repo R] [--json]
+       gitd result list <commit> [--repo R] [--json]
+
+The repository and worker come from the checkout you are in, else $$GITD_REPO and $$GITD_WORKER.
+"""
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE.trim())
+    2
+}
+
+struct Where { repo: str, worker: str }
+
+fn locate(ctx: gitd.worker.Ctx, repo: str) -> Where
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
+{
+    let worker = gitd.cli_worker.current(ctx)?
+    let found: Option<str> = if !repo.is_empty() {
+        .Some(repo.clone())
+    } else if worker is .Some(id) {
+        .Some(gitd.worker.find(ctx, id)?.repo.clone())
+    } else {
+        std.sys.Env.var("GITD_REPO")
+    }
+    let .Some(name) = found else { fail gitd.Error.NotFound { msg: "which repository? pass --repo" } }
+    Where { repo: name, worker: worker ?? "manual" }
+}
+
+/// A full object id as given, else what git makes of it in the current directory.
+fn resolve(what: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
+    if gitd.worker.valid_oid(what) { return what.clone() }
+    let oid = gitd.worker.rev(".", "$what^{commit}")?
+    if oid.is_empty() { fail gitd.Error.NotFound { msg: "no commit $what here" } }
+    oid
+}
+
+fn render(results: Vec<gitd.results.TestResult>) -> str {
+    let out = ""
+    for r in results {
+        let note = gitd.worker.printable(r.note.replace("\n", " "))
+        out.push("${r.status}\t${r.name}\t${r.machine}\t${r.worker}\t$note\n")
+    }
+    if results.is_empty() { out.push("no results\n") }
+    out
+}
+
+fn dispatch(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let spec = gitd.cli_worker.Spec { values: ["--name", "--status", "--note", "--repo"] }
+    let .Some(w) = gitd.cli_worker.parse(words, spec) else { return usage() }
+    if w.args.len() != 2 || !w.run.is_empty() || (w.args[0] != "add" && w.args[0] != "list") { return usage() }
+    let adding = w.args[0] == "add"
+    if adding && (w.value("--name").is_empty() || w.value("--status").is_empty()) { return usage() }
+    let here = gitd.cli_worker.local(root)?
+    let at = locate(here, w.value("--repo"))?
+    let commit = resolve(w.args[1])?
+    let ctx = gitd.cli_worker.with_keeper(root, at.repo)?
+    let json = w.has("--json")
+    if !adding {
+        let results = gitd.results.list(ctx, at.repo, commit)?
+        gitd.cli_worker.show(json, render(results), std.json.encode(results))?
+        return 0
+    }
+    ctx.machine = gitd.worker.machine_of(gitd.config.load(ctx.root)?)?
+    let made = gitd.results.add(ctx, at.repo, gitd.results.TestResult {
+        commit, name: w.value("--name"), machine: "", worker: at.worker.clone(),
+        status: w.value("--status"), note: w.value("--note"), time: 0,
+    })?
+    gitd.cli_worker.show(json, "recorded ${made.status} ${made.name} at ${made.commit}\n", std.json.encode(made))?
+    0
+}
+
+pub fn command(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    if words.len() > 0 && words[0] == "help" {
+        std.sys.Stdio.eprintln(USAGE.trim())
+        return 0
+    }
+    try { dispatch(root, words)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("gitd: ${std.sys.io(kind, path)}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("gitd: ${gitd.worker.printable(e.message())}")
+            1
+        },
+    }
+}

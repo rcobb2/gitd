@@ -1,0 +1,125 @@
+// Work made in a checkout that no upload carries: stashes and side branches. Closing a worker
+// must not leave the user believing the keeper has them.
+namespace gitd.worker
+
+struct Stash { oid: str, subject: str, droppable: bool }
+struct Leftovers { branches: Vec<str>, stashes: Vec<Stash> }
+
+fn Leftovers.is_empty(l: Leftovers) -> bool { l.branches.is_empty() && l.stashes.is_empty() }
+
+fn Leftovers.lines(l: Leftovers) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for b in l.branches { out.push("branch $b has commits that were not uploaded") }
+    for s in l.stashes { out.push("stash ${s.oid[0..12]}: ${s.subject}") }
+    out
+}
+
+/// The branches this checkout has been on and the commits its HEAD has pointed at.
+struct History { visited: Vec<str>, made: Vec<str> }
+
+fn head_history(co: str, rec: Record) -> History
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let h = History { visited: [rec.branch.clone()], made: Vec.new() }
+    let log = gitd.gitcmd.probe(co, ["log", "-g", "--format=%H%x09%gs", "HEAD"])? ?? ""
+    for line in log.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        if parts[0] != rec.base_oid { h.made.push(parts[0].clone()) }
+        if !parts[1].starts_with("checkout: moving from ") { continue }
+        let words = parts[1].split(" ")
+        if words.len() != 6 { continue }
+        h.visited.push(words[3].clone())
+        h.visited.push(words[5].clone())
+    }
+    h
+}
+
+/// `On <branch>: message` or `WIP on <branch>: <oid> subject`.
+fn stash_branch(subject: str) -> str {
+    let rest = if subject.starts_with("WIP on ") {
+        subject[7..subject.len()].clone()
+    } else if subject.starts_with("On ") {
+        subject[3..subject.len()].clone()
+    } else {
+        ""
+    }
+    let parts = rest.split(":")
+    if parts.len() == 0 { "" } else { parts[0].clone() }
+}
+
+fn own_stashes(co: str, h: History, others: Vec<str>) -> Vec<Stash>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let out: Vec<Stash> = Vec.new()
+    let log = gitd.gitcmd.probe(co, ["log", "-g", "--format=%H%x09%P%x09%gs", "refs/stash", "--"])? ?? ""
+    for line in log.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 || parts[0].len() < 12 { continue }
+        let branch = stash_branch(parts[2])
+        let parents = parts[1].split(" ")
+        // A stash made on a detached HEAD names no branch: report it, but never drop it on a guess.
+        let detached = branch == "(no branch)" && parents.len() > 0 && h.made.contains(parents[0])
+        let named = branch != "(no branch)" && h.visited.contains(branch) && !others.contains(branch)
+        if named || detached {
+            out.push(Stash { oid: parts[0].clone(), subject: parts[2].clone(), droppable: named })
+        }
+    }
+    out
+}
+
+/// What this worker made that neither the snapshot nor any keeper branch contains.
+fn leftovers(ctx: Ctx, rec: Record, head: str) -> Leftovers
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, rec)
+    let store = store_of(ctx, rec.repo)
+    let h = head_history(co, rec)?
+    let others: Vec<str> = Vec.new()
+    for r in records_of(ctx, rec.repo)? {
+        if r.id != rec.id { others.push(r.branch.clone()) }
+    }
+    let published: Vec<str> = Vec.new()
+    if !head.is_empty() { published.push(head.clone()) }
+    let local = rev(store, "refs/heads/${rec.branch}")?
+    if !local.is_empty() { published.push(local) }
+    for r in ls_remote(ctx, rec.repo, store)?.refs { published.push(r.oid.clone()) }
+    let branches: Vec<str> = Vec.new()
+    let listing = git(store, ["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads"])?
+    for line in listing.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 || !parts[0].starts_with("refs/heads/") { continue }
+        let name = parts[0][11..parts[0].len()].clone()
+        if name == rec.branch || others.contains(name) { continue }
+        if !h.visited.contains(name) && !h.made.contains(parts[1]) { continue }
+        let args: Vec<str> = ["rev-list", "-n1", "--ignore-missing", parts[1].clone(), "--not"]
+        for p in published { args.push(p.clone()) }
+        if !git(store, args)?.is_empty() { branches.push(name) }
+    }
+    Leftovers { branches, stashes: own_stashes(co, h, others)? }
+}
+
+fn drop_stashes(co: str, left: Leftovers)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let doomed: Vec<str> = Vec.new()
+    for s in left.stashes {
+        if s.droppable { doomed.push(s.oid.clone()) }
+    }
+    if doomed.is_empty() { return }
+    let all = git(co, ["stash", "list", "--format=%H"])?.lines()
+    // From the oldest, so that the positions still to be dropped do not shift.
+    let i = all.len()
+    while i > 0 {
+        i = i - 1
+        if doomed.contains(all[i]) { let _ = git(co, ["stash", "drop", "--quiet", "stash@{$i}"])? }
+    }
+}
+
+fn delete_branches(store: str, left: Leftovers)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    for b in left.branches {
+        let _ = git(store, ["branch", "--quiet", "-D", "--end-of-options", b.clone()])?
+    }
+}

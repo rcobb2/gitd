@@ -1,0 +1,298 @@
+"""Black-box checks of `gitd worker`, `result` and `watch` against a real `gitd serve`.
+
+usage: python3 -I tests/worker.py GITD_BINARY [CASE ...]
+The secrets case needs age and age-keygen on PATH, and is reported as skipped without them.
+"""
+import json, os, pathlib, pty, random, select, shutil, signal, subprocess, sys, tempfile, time
+
+GITD = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2:]
+TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-workers-")); BIN = TMP / "bin"; BIN.mkdir(); (BIN / "gitd").symlink_to(GITD)
+PORT = random.randint(20000, 40000)
+ENV = {"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(TMP), "TMPDIR": str(TMP), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+       **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
+KEEPER, A, B = TMP / "keeper", TMP / "alpha", TMP / "beta"
+REPO = KEEPER / "repos" / "proj.git"
+server = None; procs = []
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
+def run(*a, cwd=TMP, code=0, inp=None, env=None):
+    r = subprocess.run([str(x) for x in a], cwd=cwd, env={**ENV, **(env or {})}, input=inp, capture_output=True, timeout=180)
+    if code is not None: assert r.returncode == code, f"{a} -> {r.returncode}, wanted {code}\n{r.stdout.decode(errors='replace')[-2000:]}\n{r.stderr.decode(errors='replace')[-3000:]}"
+    r.out, r.err = r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+    return r
+def git(*a, **k): return run("git", *a, **k).out.strip()
+def wk(root, *a, **k): return run(GITD, "--root", root, "worker", *a, **k)
+def js(r): return json.loads(r.out)
+def start(root, *a, **k): return js(wk(root, "start", "proj", "--json", *a, **k))
+def spawn(*a, **k):
+    p = subprocess.Popen([str(x) for x in a], env=ENV, cwd=TMP, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **k)
+    procs.append(p); return p
+def until(what, fn, secs=30):
+    end = time.time() + secs
+    while time.time() < end:
+        if (v := fn()): return v
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+def on_keeper(ref): return run("git", "rev-parse", "-q", "--verify", ref, cwd=REPO, code=None).out.strip()
+def show(ref, path): return git("show", f"{ref}:{path}", cwd=REPO)
+def saved(w): return f"refs/heads/{w['branch'].rsplit('/', 1)[0]}/_saved"
+def ps(root): return js(wk(root, "ps", "--json"))
+def leftovers(root):
+    work = root / "work" / "proj"
+    dirs = [p.name for p in work.iterdir() if p.is_dir() and p.name != "store.git"] if work.exists() else []
+    store = work / "store.git"
+    if not store.exists(): return dirs
+    trees = git("worktree", "list", "--porcelain", cwd=store).count("worktree ") - 1
+    return dirs + git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=store).split() + ["worktree"] * trees
+
+def serve():
+    global server
+    server = subprocess.Popen([GITD, "--root", str(KEEPER), "serve"], env=ENV, stdout=subprocess.PIPE, stderr=open(TMP / "serve.log", "ab"))
+    assert b"serving" in server.stdout.readline()
+def stop():
+    server.terminate(); server.wait(10)
+
+def setup():
+    for root, text in ((KEEPER, f"role = keeper\nlocal_port = {PORT}\ntailnet_port = {PORT+1}\nnode = keep\n"),
+                       (A, f"node = alpha\npeer = k=http://localhost:{PORT}\n"), (B, f"node = beta\npeer = k=http://localhost:{PORT}\n")):
+        root.mkdir(); (root / "config").write_text(text)
+    run(GITD, "--root", KEEPER, "init", "proj"); serve()
+    seed = TMP / "seed"; git("clone", "-q", f"http://localhost:{PORT}/proj", seed)
+    for i in range(5):
+        (seed / "shared.txt").write_text(f"line {i}\n"); (seed / f"f{i}").write_text(f"{i}\n"); git("add", "-A", cwd=seed); git("commit", "-qm", f"c{i}", cwd=seed)
+    (seed / ".gitignore").write_text("*.o\n"); git("add", "-A", cwd=seed); git("commit", "-qm", "ignore", cwd=seed); git("push", "-q", "origin", "HEAD:main", cwd=seed)
+
+def lifecycle():
+    r = wk(A, "start", "proj", "--task", "Fix the thing")
+    co = pathlib.Path(r.out.strip()); assert co.is_dir() and r.out == f"{co}\n", r.out
+    assert git("rev-list", "--count", "HEAD", cwd=co) == "1", "start is not shallow"
+    (co / "new").write_text("x\n")
+    assert ps(A)[0]["state"] == "saved"
+    assert wk(A, "path", cwd=co).out.strip() == str(co)
+    assert "6 commits" in wk(A, "history", cwd=co).out and git("rev-list", "--count", "HEAD", cwd=co) == "6"
+    (co / "keep.o").write_text("o\n")
+    wk(A, "close", cwd=co); assert not co.exists() and leftovers(A) == []
+    assert "removed_refs" in js(wk(A, "sweep", "proj", "--json"))
+    w = start(A, "--task", "two", "--base", "main")["worker"]
+    c = js(wk(A, "close", w["id"], "--json")); assert c["removed"] is True
+    probe = TMP / "probe"
+    r = wk(A, "start", "proj", "--task", "cmd", "--", "sh", "-c",
+           f'pwd > {probe}; echo "$GITD_WORKER $GITD_REPO $GITD_BRANCH" >> {probe}; echo c > made; git add made; git commit -qm made; echo u > untracked; echo out; exit 3', code=3)
+    assert r.out == "out\n", r.out
+    where, ids = probe.read_text().splitlines(); wid, repo, branch = ids.split()
+    assert repo == "proj" and branch.startswith(f"agent/alpha/{wid}/") and where.endswith(wid)
+    assert not pathlib.Path(where).exists() and leftovers(A) == [] and ps(A) == []
+    assert show(branch, "made") == "c" and show(f"agent/alpha/{wid}/_saved", "untracked") == "u"
+    r = wk(A, "start", "proj", "--json", "--", "sh", "-c", "echo noise; true")
+    assert js(r)["status"] == 0 and js(r)["close"]["removed"] and "noise" in r.err
+    r = wk(A, "start", "proj", "--", "/no/such/program", code=127); assert leftovers(A) == [], r.err
+
+def usage():
+    for bad in ((), ("start",), ("start", "proj", "--nope"), ("start", "proj", "--"), ("open", "proj"), ("start", "proj", "--secret", "X"), ("close", "a", "b"), ("frob",)):
+        wk(A, *bad, code=2)
+    for bad in (("close", "nope"), ("start", "absent"), ("resume", "proj", "nobody")):
+        r = wk(A, *bad, "--json", code=1); assert r.out == "" and r.err.startswith("gitd: "), r.err
+    run(GITD, "--root", A, "result", "add", code=2); run(GITD, "--root", A, "watch", code=2); run(GITD, "--root", A, "watch", "proj", "--timeout", "x", code=2)
+    assert "usage: gitd worker" in wk(A, "help").err
+
+def crash_and_reap():
+    probe = TMP / "crash"
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--task", "crash", "--", "sh", "-c",
+              f"echo precious > p; git add p; git commit -qm precious; echo loose > l; pwd > {probe}; exec sleep 60")
+    until("the command", lambda: probe.exists() and probe.read_text())
+    co = pathlib.Path(probe.read_text().strip()); assert ps(A)[0]["state"] == "running"
+    assert js(wk(A, "reap", "--json")) == [], "reaped a running worker"
+    wk(A, "close", co.name, code=1); assert co.exists()
+    os.killpg(p.pid, signal.SIGKILL); p.wait(10)
+    until("the orphan", lambda: ps(A)[0]["state"] == "orphan", 10)
+    w = ps(A)[0]; reaped = js(wk(A, "reap", "--json"))
+    assert len(reaped) == 1 and reaped[0]["removed"], reaped
+    assert leftovers(A) == [] and show(w["branch"], "p") == "precious" and show(saved(w), "l") == "loose"
+
+def resume_elsewhere():
+    w = start(A, "--task", "handover")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "done").write_text("d\n"); git("add", "done", cwd=co); git("commit", "-qm", "done", cwd=co)
+    (co / "staged").write_text("s\n"); git("add", "staged", cwd=co); (co / "shared.txt").write_text("edited\n"); (co / "scratch").write_text("u\n")
+    status = git("status", "--porcelain", cwd=co)
+    wk(A, "note", "--set", "parser is half done", cwd=co)
+    assert wk(A, "note", w["id"]).out == "parser is half done\n"
+    r = js(wk(B, "resume", "proj", w["id"], "--json")); there = pathlib.Path(r["dir"])
+    assert str(there).startswith(str(B)) and r["resumed"]["worker"]["branch"].startswith("agent/beta/")
+    assert git("status", "--porcelain", cwd=there) == status, (status, git("status", "--porcelain", cwd=there))
+    assert wk(B, "note", cwd=there).out == "parser is half done\n"
+    assert git("log", "-1", "--format=%s", cwd=there) == "done" and git("merge-base", "HEAD", "origin/main", cwd=there)
+    wk(B, "close", r["resumed"]["worker"]["id"]); wk(A, "close", w["id"])
+    r = wk(B, "resume", "proj", w["branch"], "--", "sh", "-c", "cat done scratch"); assert r.out == "d\nu\n", r.out
+    assert leftovers(A) == [] and leftovers(B) == []
+
+def parallel():
+    root = TMP / "gamma"; root.mkdir(); (root / "config").write_text(f"node = gamma\npeer = k=http://localhost:{PORT}\n")
+    ps_ = [spawn(GITD, "--root", root, "worker", "start", "proj", "--task", f"job {i}", "--", "sh", "-c",
+                 f"echo {i} > job{i}; git add -A; git commit -qm job{i}; printf '%s' \"$GITD_BRANCH\" > {TMP}/branch{i}") for i in range(10)]
+    for p in ps_:
+        out, err = p.communicate(timeout=180); assert p.returncode == 0, err.decode()
+    for i in range(10): assert show((TMP / f"branch{i}").read_text(), f"job{i}") == str(i)
+    assert leftovers(root) == [] and ps(root) == []
+
+def autosave():
+    probe, stopf = TMP / "auto", TMP / "auto.stop"
+    script = (f'printf %s "$GITD_BRANCH" > {probe}; i=0; while [ ! -e {stopf} ]; do i=$((i+1)); echo $i > counter; '
+              'echo $i >> log; git add log; git commit -qm "step $i"; sleep 0.05; done')
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--task", "auto", "--autosave", "1", "--", "sh", "-c", script)
+    branch = until("the command", lambda: probe.exists() and probe.read_text())
+    ref = f"refs/heads/{branch.rsplit('/', 1)[0]}/_saved"
+    seen = set()
+    until("three automatic saves", lambda: seen.add(on_keeper(ref)) or len(seen - {""}) >= 3, 40)
+    assert on_keeper(branch) == "", "an automatic save pushed the branch"
+    assert p.poll() is None, p.stderr.read()
+    stopf.write_text("")
+    out, err = p.communicate(timeout=60); assert p.returncode == 0 and b"index.lock" not in err, err.decode()
+    assert show(branch, "log").splitlines()[:3] == ["1", "2", "3"] and leftovers(A) == []
+    probe.unlink(); stopf.unlink()
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--autosave", "0", "--", "sh", "-c", f'printf %s "$GITD_BRANCH" > {probe}; echo x > x; while [ ! -e {stopf} ]; do sleep 0.1; done')
+    branch = until("the command", lambda: probe.exists() and probe.read_text()); time.sleep(2.5)
+    ref = f"refs/heads/{branch.rsplit('/', 1)[0]}/_saved"; assert on_keeper(ref) == "", "--autosave 0 saved"
+    stopf.write_text(""); p.communicate(timeout=60); assert show(ref, "x") == "x"
+
+def keeper_down():
+    w = start(A, "--task", "offline")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "c").write_text("c\n"); git("add", "c", cwd=co); git("commit", "-qm", "offline", cwd=co); (co / "d").write_text("d\n")
+    probe, go = TMP / "down", TMP / "down.go"
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--task", "midrun", "--", "sh", "-c",
+              f'echo m > m; printf %s "$GITD_BRANCH" > {probe}; while [ ! -e {go} ]; do sleep 0.1; done')
+    branch = until("the command", lambda: probe.exists() and probe.read_text())
+    stop()
+    try:
+        r = wk(A, "close", w["id"], code=1); assert co.exists() and (co / "d").read_text() == "d\n", r.err
+        go.write_text(""); out, err = p.communicate(timeout=60); assert p.returncode == 1, err.decode()
+        states = {x["task"]: x["state"] for x in ps(A)}; assert states == {"offline": "saved", "midrun": "orphan"}, states
+        wk(A, "reap", code=1); assert len(ps(A)) == 2
+        r = wk(A, "start", "proj", code=1); assert len(ps(A)) == 2, r.err
+    finally: serve()
+    wk(A, "reap"); wk(A, "close", w["id"])
+    assert leftovers(A) == [] and show(w["branch"], "c") == "c" and show(saved(w), "d") == "d"
+    assert show(f"{branch.rsplit('/', 1)[0]}/_saved", "m") == "m"
+
+def subagents():
+    parent = start(A, "--task", "parent")["worker"]; pco = pathlib.Path(wk(A, "path", parent["id"]).out.strip())
+    (pco / "p").write_text("p\n"); git("add", "p", cwd=pco); git("commit", "-qm", "parent", cwd=pco)
+    child = start(A, "--from", parent["id"], "--task", "child")["worker"]; cco = pathlib.Path(wk(A, "path", child["id"]).out.strip())
+    assert (cco / "p").read_text() == "p\n" and child["parent"] == parent["id"]
+    (cco / "shared.txt").write_text("child\n"); git("commit", "-qam", "child edit", cwd=cco)
+    (pco / "shared.txt").write_text("parent\n"); git("commit", "-qam", "parent edit", cwd=pco)
+    before = git("rev-parse", "HEAD", cwd=pco), git("rev-parse", "HEAD", cwd=cco)
+    r = js(wk(A, "finish", "--into-parent", "--json", cwd=cco, code=1))
+    assert not r["merged"] and r["conflicts"] == ["shared.txt"], r
+    assert (git("rev-parse", "HEAD", cwd=pco), git("rev-parse", "HEAD", cwd=cco)) == before and git("status", "--porcelain", cwd=pco) == ""
+    wk(A, "close", child["id"]); wk(A, "close", parent["id"])
+    # The way an agent does it, from inside its own command: cwd picks the child over GITD_WORKER.
+    probe = TMP / "sub"
+    script = ('set -e; child=$(gitd worker start proj --from "$GITD_WORKER" --task sub); (cd "$child"; echo s > sub.txt; git add sub.txt; '
+              f'git commit -qm sub-work; gitd worker finish --into-parent); test "$(cat sub.txt)" = s; printf %s "$GITD_BRANCH" > {probe}')
+    wk(A, "start", "proj", "--task", "lead", "--", "sh", "-c", script)
+    assert show(probe.read_text(), "sub.txt") == "s" and leftovers(A) == [] and ps(A) == []
+
+def ctrl_c():
+    probe = TMP / "pty"
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--task", "interrupt", "--", "sh", "-c",
+                         f'echo half > half; printf %s "$GITD_BRANCH" > {probe}; sleep 60; echo not-reached > late'], ENV)
+    seen = b""; done = None; sent = False; end = time.time() + 60
+    while done is None and time.time() < end:
+        if select.select([fd], [], [], 0.05)[0]:
+            try: seen += os.read(fd, 4096)
+            except OSError: time.sleep(0.05)
+        if not sent and probe.exists() and probe.read_text():
+            time.sleep(0.3); os.write(fd, b"\x03"); time.sleep(0.02); os.write(fd, b"\x03"); sent = True
+        got, status = os.waitpid(pid, os.WNOHANG)
+        if got: done = status
+    if done is None: os.kill(pid, signal.SIGKILL); raise AssertionError(f"Ctrl-C did not end it: {seen!r}")
+    assert os.WIFEXITED(done) and os.WEXITSTATUS(done) == 130, (done, seen)
+    branch = probe.read_text()
+    assert leftovers(A) == [] and ps(A) == [], seen
+    assert show(f"{branch.rsplit('/', 1)[0]}/_saved", "half") == "half"
+    assert on_keeper(f"{branch.rsplit('/', 1)[0]}/_saved:late") == ""
+
+def secrets():
+    value = "s3cr3t-" + os.urandom(12).hex()
+    run(GITD, "--root", A, "secret", "init"); run(GITD, "--root", A, "secret", "set", "TOKEN", "--repo", "proj", inp=value.encode())
+    probe, go = TMP / "sec", TMP / "sec.go"
+    script = (f'echo "len=${{#TOKEN}} value=$TOKEN w=$GITD_WORKER r=$GITD_REPO"; test "$PWD" = "$(git rev-parse --show-toplevel)"; '
+              f'git config --get remote.origin.url >/dev/null; echo x > x; printf %s "$GITD_BRANCH" > {probe}; while [ ! -e {go} ]; do sleep 0.1; done')
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--secret", "TOKEN", "--autosave", "1", "--", "sh", "-c", script)
+    branch = until("the command", lambda: probe.exists() and probe.read_text())
+    wid = branch.split("/")[2]; ref = f"refs/heads/agent/alpha/{wid}/_saved"
+    assert ps(A)[0]["state"] == "running", ps(A)
+    until("an automatic save", lambda: on_keeper(ref))
+    helpers = []
+    for proc in pathlib.Path("/proc").glob("[0-9]*"):
+        try: cmd, env = (proc / "cmdline").read_bytes(), (proc / "environ").read_bytes()
+        except OSError: continue
+        if str(A).encode() not in cmd: continue
+        assert value.encode() not in cmd, "a secret is in a command line"
+        if b"autosave\0" in cmd or cmd.startswith(str(GITD).encode() + b"\0--root"):
+            helpers.append(proc.name); assert value.encode() not in env, f"a secret reached {cmd!r}"
+    assert len(helpers) >= 2, helpers
+    go.write_text(""); out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err.decode()
+    assert out.decode() == f"len={len(value)} value=*** w={wid} r=proj\n", out
+    assert value.encode() not in out + err and leftovers(A) == []
+    assert run("git", "grep", "-q", value, ref, branch, cwd=REPO, code=None).returncode == 1
+    r = wk(A, "start", "proj", "--secret", "TOKEN", "--no-mask", "--", "sh", "-c", 'printf %s "$TOKEN"'); assert r.out == value, "--no-mask"
+    r = wk(A, "start", "proj", "--secret", "ABSENT", "--", "true", code=127); assert leftovers(A) == [] and "ABSENT" in r.err, r.err
+
+def results():
+    w = start(A, "--task", "checks")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    (co / "r").write_text("r\n"); git("add", "r", cwd=co); git("commit", "-qm", "r", cwd=co); oid = git("rev-parse", "HEAD", cwd=co)
+    run(GITD, "--root", A, "result", "add", "HEAD", "--name", "tests/linux", "--status", "fail", "--note", "2 failures\x1b[31m", cwd=co)
+    run(GITD, "--root", A, "result", "add", "HEAD", "--name", "tests/linux", "--status", "pass", cwd=co)
+    run(GITD, "--root", B, "result", "add", oid, "--name", "tests/linux", "--status", "fail", "--note", "beta says no\x1b[31m", "--repo", "proj")
+    got = js(run(GITD, "--root", B, "result", "list", oid, "--repo", "proj", "--json"))
+    assert [(x["machine"], x["worker"], x["status"]) for x in got] == [("alpha", w["id"], "pass"), ("beta", "manual", "fail")], got
+    text = run(GITD, "--root", A, "result", "list", "HEAD", cwd=co).out
+    assert "tests/linux" in text and "\x1b" not in text, repr(text)
+    run(GITD, "--root", A, "result", "add", "HEAD", "--name", "../x", "--status", "pass", cwd=co, code=1)
+    assert on_keeper("refs/heads/agent/alpha/_results") and on_keeper("refs/heads/agent/beta/_results")
+    wk(A, "close", w["id"])
+
+def watch():
+    quiet = run(GITD, "--root", A, "watch", "proj", "--timeout", "3", "--json", code=3); assert quiet.out == "", quiet.out
+    p = spawn(GITD, "--root", B, "watch", "proj", "--ref", "agent/*", "--timeout", "12", "--json")
+    time.sleep(1.5); w = start(A, "--task", "watched")["worker"]; wk(A, "close", w["id"])
+    line = json.loads(p.stdout.readline())
+    assert line["old"] == "" and line["ref"].startswith(f"refs/heads/agent/alpha/{w['id']}/") and len(line["new"]) == 40, line
+    out, err = p.communicate(timeout=30); assert p.returncode == 3, err
+    assert all("agent/" in json.loads(x)["ref"] for x in out.decode().splitlines())
+
+def opened():
+    git("push", "-q", "origin", "HEAD:refs/heads/topic", cwd=TMP / "seed")
+    wk(A, "open", "proj", "topic", "--", "sh", "-c", "test \"$(git symbolic-ref --short HEAD)\" = topic && echo t > t && git add t && git commit -qm on-topic")
+    assert show("refs/heads/topic", "t") == "t" and leftovers(A) == []
+    r = wk(A, "start", "proj", "--", "sh", "-c", "echo TOKEN=1 > .env; git add .env; git commit -qm env; git checkout -q -b side; echo s > s; git add s; git commit -qm s; git checkout -q -", code=1)
+    assert "looks like a secret" in r.err and "branch side" in r.err and "discard" in r.err, r.err
+    w = ps(A)[0]; wk(A, "close", w["id"], code=1); wk(A, "close", w["id"], "--discard-local"); assert leftovers(A) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened]
+passed, failed, skipped = 0, [], []
+try:
+    setup()
+    for fn in CASES:
+        if ONLY and fn.__name__ not in ONLY: continue
+        if fn is secrets and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
+        t = time.time()
+        try: fn(); passed += 1; print(f"ok   {fn.__name__} ({time.time()-t:.1f}s)", flush=True)
+        except Exception as e:
+            import traceback; failed.append(fn.__name__); print(f"FAIL {fn.__name__}: {traceback.format_exc()[-2500:]}", flush=True)
+            for root in (A, B):
+                for x in ps(root): wk(root, "close", x["id"], "--discard-local", "--discard-ignored", "--allow-secrets", code=None)
+finally:
+    for p in procs:
+        if p.poll() is None:
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+    if server: server.kill()
+    if not failed: shutil.rmtree(TMP, ignore_errors=True)
+    else: print(f"left {TMP}")
+print(f"{passed} passed, {len(failed)} failed, {len(skipped)} skipped: {failed}")
+sys.exit(1 if failed else 0)

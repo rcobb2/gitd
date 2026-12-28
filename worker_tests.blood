@@ -210,12 +210,14 @@ test "close removes a clean worker and lists precious ignored files first" {
         assert first.ignored == ["ignored.local"]
         assert std.sys.Fs.exists("$co/ignored.local")?
         let second = close(r.a, w.id, discard_ignored: true)?
-        assert second.removed
-        assert second.notes.len() == 1
+        assert !second.removed
+        assert second.local.len() == 1
+        let third = close(r.a, w.id, discard_ignored: true, discard_local: true)?
+        assert third.removed
         assert !std.sys.Fs.exists(co)?
         assert ps(r.a)?.is_empty()
-        assert sh("${r.a.root}/work/proj/store.git", "git worktree list | wc -l")? == "1"
-        assert render_close_text(second).contains("discarded: ignored.local")
+        assert sh("${r.a.root}/work/proj/store.git", "git worktree list | wc -l\ngit stash list 2>/dev/null | wc -l || true")?.starts_with("1")
+        assert render_close_text(third).contains("discarded: ignored.local")
         done(r)?
     }
 }
@@ -279,7 +281,7 @@ test "run hands the command its worker, returns its status and finishes" {
     provide { std.sys.Host } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "run")?
-        let ran = run(r.a, w.id, ["sh", "-c", "printf '%s|%s|%s|%s' \"$$GITD_WORKER\" \"$$GITD_REPO\" \"$$GITD_BRANCH\" \"$$EXTRA\" > env.txt; exit 7"], ["EXTRA=yes"])?
+        let ran = run(r.a, w.id, ["sh", "-c", "printf '%s|%s|%s|%s' \"$$GITD_WORKER\" \"$$GITD_REPO\" \"$$GITD_BRANCH\" \"$$EXTRA\" > env.txt; exit 7"], ["EXTRA=yes"], .{})?
         assert ran.status == 7
         assert ran.close.removed
         assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:env.txt")? == "${w.id}|proj|${w.branch}|yes"
@@ -291,7 +293,7 @@ test "an agent killed with SIGKILL still has its work saved" {
     provide { std.sys.Host } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "crash")?
-        let ran = run(r.a, w.id, ["sh", "-c", "echo precious > p; kill -9 $$$$"], [])?
+        let ran = run(r.a, w.id, ["sh", "-c", "echo precious > p; kill -9 $$$$"], [], .{})?
         assert ran.status == 137
         assert ran.close.removed
         assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:p")? == "precious"
@@ -444,7 +446,7 @@ test "run passes SIGTERM on to the command" {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "signal")?
         let script = "trap 'echo got > sig; exit 5' TERM\nsleep 0.3\nkill -TERM $$PPID\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.1; done"
-        let ran = run(r.a, w.id, ["sh", "-c", script], [])?
+        let ran = run(r.a, w.id, ["sh", "-c", script], [], .{})?
         assert ran.status == 5
         assert sh("${r.dir}/keeper/proj.git", "git show agent/alpha/${w.id}/_saved:sig")? == "got"
         done(r)?

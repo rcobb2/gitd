@@ -1,0 +1,165 @@
+// Folding a subagent's worker back into the worker it branched from.
+namespace gitd.worker
+
+@derive(std.Json)
+pub struct MergeResult {
+    worker: str,
+    parent: str,
+    merged: bool,
+    closed: bool,
+    /// Why nothing was merged, or why the merged child was kept.
+    reason: str,
+    conflicts: Vec<str>,
+    local: Vec<str>,
+    ignored: Vec<str>,
+}
+
+struct Merged { done: bool, reason: str, conflicts: Vec<str> }
+
+fn not_merged(reason: str) -> Merged { Merged { done: false, reason: reason.clone(), conflicts: Vec.new() } }
+
+fn current_branch(co: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    gitd.gitcmd.probe(co, ["symbolic-ref", "-q", "HEAD"])? ?? ""
+}
+
+/// The files that would conflict, without touching anything.
+fn conflicting(store: str, ours: str, theirs: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let args: Vec<str> = [
+        "merge-tree", "--write-tree", "--name-only", "--no-messages", ours.clone(), theirs.clone(),
+    ]
+    let ran = gitd.gitcmd.exec(store, args, [], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    if ran.code != 0 && ran.code != 1 { fail gitd.gitcmd.failure(args, ran) }
+    let out: Vec<str> = Vec.new()
+    if ran.code == 0 { return out }
+    let lines = std.sys.decode_utf8_lossy(ran.stdout).lines()
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { break }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+fn merge_in_checkout(co: str, tip: str, message: str) -> Merged
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let identity: Vec<str> = if gitd.gitcmd.probe(co, ["var", "GIT_COMMITTER_IDENT"])?.is_some() {
+        []
+    } else {
+        [
+            "GIT_AUTHOR_NAME=gitd", "GIT_AUTHOR_EMAIL=gitd@localhost", "GIT_COMMITTER_NAME=gitd",
+            "GIT_COMMITTER_EMAIL=gitd@localhost",
+        ]
+    }
+    let args: Vec<str> = ["merge", "--quiet", "--no-edit", "-m", message.clone(), tip.clone()]
+    let ran = gitd.gitcmd.exec(co, args, identity, gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    if ran.code == 0 { return Merged { done: true, reason: "", conflicts: Vec.new() } }
+    let gitdir = checkout_gitdir(co)?
+    if std.sys.Fs.exists("$gitdir/MERGE_HEAD")? { let _ = git(co, ["merge", "--abort"])? }
+    not_merged(gitd.gitcmd.failure(args, ran).message())
+}
+
+fn merge_branches(ctx: Ctx, child: Record, parent: Record) -> Merged
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, child.repo)
+    let from = checkout_path(ctx, child)
+    let into = checkout_path(ctx, parent)
+    if !std.sys.Fs.exists("$from/.git")? || !std.sys.Fs.exists("$into/.git")? {
+        return not_merged("a checkout is missing")
+    }
+    let from_dir = checkout_gitdir(from)?
+    refuse_unfinished(from, from_dir)?
+    if current_branch(from)? != "refs/heads/${child.branch}" {
+        return not_merged("the worker's checkout is not on its branch ${child.branch}")
+    }
+    if !git(from, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        return not_merged("the worker has uncommitted changes; commit or remove them first")
+    }
+    let tip = rev(store, "refs/heads/${child.branch}")?
+    let base = rev(store, "refs/heads/${parent.branch}")?
+    if tip.is_empty() || (!base.is_empty() && is_ancestor(store, tip, base)?) {
+        return Merged { done: true, reason: "", conflicts: Vec.new() }
+    }
+    let into_dir = checkout_gitdir(into)?
+    refuse_unfinished(into, into_dir)?
+    if std.sys.Fs.exists("$into_dir/index.lock")? { return not_merged("the parent is busy with git; try again") }
+    if !base.is_empty() {
+        let conflicts = conflicting(store, base, tip)?
+        if !conflicts.is_empty() {
+            return Merged { done: false, reason: "the branches conflict; both are unchanged", conflicts }
+        }
+    }
+    let message = "Merge worker ${child.id}: ${one_line(child.task)}"
+    if current_branch(into)? == "refs/heads/${parent.branch}" {
+        return merge_in_checkout(into, tip, message)?
+    }
+    // The parent has something else checked out, so its branch can move without its files.
+    let target = if base.is_empty() || is_ancestor(store, base, tip)? {
+        tip.clone()
+    } else {
+        let tree = git(store, ["merge-tree", "--write-tree", base.clone(), tip.clone()])?
+        commit(store, tree, [base.clone(), tip.clone()], message)?
+    }
+    let old = if base.is_empty() { "0000000000000000000000000000000000000000" } else { base.clone() }
+    let _ = git(store, ["update-ref", "refs/heads/${parent.branch}", target, old])?
+    Merged { done: true, reason: "", conflicts: Vec.new() }
+}
+
+fn merge_locked(ctx: Ctx, child: Record, parent: Record) -> Merged
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    // Both locks in id order, so that two finishes cannot wait on each other.
+    let child_first = child.id < parent.id
+    let first = if child_first { child.clone() } else { parent.clone() }
+    let second = if child_first { parent.clone() } else { child.clone() }
+    std.sys.Fs.with_lock(worker_lock(ctx, first), std.os.FlockMode.Exclusive) {
+        std.sys.Fs.with_lock(worker_lock(ctx, second), std.os.FlockMode.Exclusive) {
+            merge_branches(ctx, reload(ctx, child)?, reload(ctx, parent)?)?
+        }?
+    }?
+}
+
+/// Merges the worker's commits into its parent's branch and closes it. A conflict, or anything
+/// else in the way, is reported and leaves both workers as they were.
+pub fn finish_into_parent(ctx: Ctx, worker: str, opts: CloseOpts) -> MergeResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let child = find(ctx, worker)?
+    if child.parent.is_empty() { fail refused("$worker was not started from another worker") }
+    let path = record_path(ctx, child.repo, child.parent)
+    if !std.sys.Fs.exists(path)? {
+        fail refused("the parent worker ${child.parent} is not on this machine")
+    }
+    let parent = read_record(path)?
+    let merged = merge_locked(ctx, child, parent)?
+    let result = MergeResult {
+        worker: child.id.clone(), parent: child.parent.clone(), merged: merged.done, closed: false,
+        reason: merged.reason.clone(), conflicts: merged.conflicts.clone(), local: Vec.new(),
+        ignored: Vec.new(),
+    }
+    if !merged.done { return result }
+    let closed = close(ctx, worker, opts)?
+    result.closed = closed.removed
+    result.reason = closed.reason.clone()
+    result.local = closed.local.clone()
+    result.ignored = closed.ignored.clone()
+    result
+}
+
+pub fn render_merge_text(r: MergeResult) -> str {
+    if !r.merged {
+        let out = "nothing merged: ${printable(r.reason)}\n"
+        for c in r.conflicts { out.push("  conflict: ${printable(c)}\n") }
+        return out
+    }
+    let out = "merged ${r.worker} into ${r.parent}\n"
+    if r.closed { out.push("closed ${r.worker}\n") } else { out.push("kept ${r.worker}: ${printable(r.reason)}\n") }
+    for l in r.local { out.push("  only here: ${printable(l)}\n") }
+    for p in r.ignored { out.push("  ignored: ${printable(p)}\n") }
+    out
+}
+
+pub fn render_merge_json(r: MergeResult) -> str { std.json.encode(r) }

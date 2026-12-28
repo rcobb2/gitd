@@ -1,0 +1,199 @@
+// Removing a worker, which happens only once the keeper verifiably holds its work.
+namespace gitd.worker
+
+// ---------------------------------------------------------------------------
+// Close and reap
+
+pub fn build_output(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let directory = i + 1 < parts.len()
+        if directory {
+            for name in BUILD_DIRS {
+                if part == name { return true }
+            }
+        }
+        if part == ".DS_Store" || part.ends_with(".pyc") || part.ends_with(".o") || part.ends_with(".class") {
+            return true
+        }
+    }
+    false
+}
+
+fn precious_ignored(co: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let out = net(co, [
+        "ls-files", "--others", "--ignored", "--exclude-standard", "--directory",
+        "--no-empty-directory", "-z",
+    ])?
+    let found: Vec<str> = Vec.new()
+    for p in gitd.gitcmd.records(out.view_of()) {
+        if !build_output(p) { found.push(p.clone()) }
+    }
+    found
+}
+
+fn keeper_has(ctx: Ctx, rec: Record, saved: str) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, rec.repo)
+    let remote = ls_remote(ctx, rec.repo, store)?
+    if remote_oid(remote, saved_ref(rec)) != saved { return "the keeper does not have the snapshot" }
+    let branch = "refs/heads/${rec.branch}"
+    let local = rev(store, branch)?
+    let there = remote_oid(remote, branch)
+    if !local.is_empty() && local != there && !is_ancestor(store, local, there)? {
+        return "the keeper does not have the branch tip"
+    }
+    ""
+}
+
+fn kept(rec: Record, reason: str) -> CloseResult {
+    CloseResult {
+        worker: rec.id.clone(), removed: false, reason: reason.clone(), saved: rec.last_saved.clone(),
+        ignored: Vec.new(), local: Vec.new(), notes: Vec.new(),
+    }
+}
+
+// Lock order is always worker, then store.
+fn remove_worker(ctx: Ctx, rec: Record)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec)? }?
+}
+
+fn remove_locked(ctx: Ctx, rec: Record)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, rec.repo)
+    let co = checkout_path(ctx, rec)
+    if std.sys.Fs.exists(co)? {
+        let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
+        let _ = git(store, ["worktree", "remove", "--force", co.clone()])?
+    } else {
+        let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
+        let _ = git(store, ["worktree", "prune", "--expire=now"])?
+    }
+    let b = rec.branch.clone()
+    let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/heads/$b"])?
+    let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/remotes/origin/$b"])?
+    let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/gitd/saved/${rec.id}"])?
+    let _ = gitd.gitcmd.probe(store, ["config", "--remove-section", "branch.$b"])?
+    let own = "${own_prefix(rec)}*"
+    let mine: Vec<str> = [own.clone()]
+    if !owns_branch(rec) && rec.branch != rec.base { mine.push(rec.branch.clone()) }
+    for name in mine {
+        let _ = gitd.gitcmd.probe(store, [
+            "config", "--fixed-value", "--unset-all", "remote.origin.fetch",
+            "+refs/heads/$name:refs/remotes/origin/$name",
+        ])?
+    }
+    std.sys.Fs.remove(record_path(ctx, rec.repo, rec.id))?
+    drop_file(worker_lock(ctx, rec))
+}
+
+fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    if alive(rec) { return kept(rec, "its process ${rec.pid} is still running") }
+    let co = checkout_path(ctx, rec)
+    if !std.sys.Fs.exists(co)? {
+        let error = push_branch(ctx, rec)?
+        if !error.is_empty() { return kept(rec, error) }
+        remove_worker(ctx, rec)?
+        let gone = kept(rec, "")
+        gone.removed = true
+        gone.notes.push("the checkout was already missing; only its committed work was on record")
+        return gone
+    }
+    let note = rec.note.clone()
+    let done = save_locked(ctx, mut rec, note, opts.allow_secrets)?
+    if !done.result.branch_error.is_empty() { return kept(rec, done.result.branch_error) }
+    let missing = keeper_has(ctx, rec, done.result.saved)?
+    if !missing.is_empty() { return kept(rec, missing) }
+    let ignored = precious_ignored(co)?
+    if !ignored.is_empty() && !opts.discard_ignored {
+        let result = kept(rec, "ignored files would be deleted; move them or discard them explicitly")
+        result.ignored = move ignored
+        return result
+    }
+    let left = leftovers(ctx, rec, done.snap.head)?
+    if !left.is_empty() && !opts.discard_local {
+        let result = kept(rec, "stashes or side branches made here were never uploaded; push them, or discard them explicitly")
+        result.local = left.lines()
+        result.notes = done.result.warnings.clone()
+        return result
+    }
+    let now = snapshot(co)?
+    if now.head != done.snap.head || now.index_tree != done.snap.index_tree || now.work_tree != done.snap.work_tree {
+        return kept(rec, "the checkout changed while it was being saved")
+    }
+    let notes = done.result.warnings.clone()
+    drop_stashes(co, left)?
+    remove_worker(ctx, rec)?
+    delete_branches(store_of(ctx, rec.repo), left)?
+    let result = kept(rec, "")
+    result.removed = true
+    result.ignored = move ignored
+    result.local = left.lines()
+    result.notes = move notes
+    result
+}
+
+/// Saves, confirms the keeper has it, and only then removes the checkout and record. Anything
+/// that goes wrong keeps both and is reported in `reason`.
+pub fn close(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let found = find(ctx, worker)?
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        try { close_checked(ctx, mut rec, opts)? } catch {
+            std.sys.IoError { kind, path } => kept(rec, "I/O error: ${std.sys.io(kind, path)}"),
+            e => kept(rec, e.message()),
+        }
+    }?
+}
+
+/// `close` under the name an agent runner uses when its task ends.
+pub fn finish(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    close(ctx, worker, opts)?
+}
+
+pub fn ps(ctx: Ctx) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+    let out: Vec<Record> = Vec.new()
+    for repo in repos(ctx)? {
+        for rec in move records_of(ctx, repo)? {
+            let shown = move rec
+            shown.state = effective_state(shown)
+            out.push(move shown)
+        }
+    }
+    out
+}
+
+/// Closes every worker whose process died without closing.
+pub fn reap(ctx: Ctx) -> Vec<CloseResult>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let out: Vec<CloseResult> = Vec.new()
+    for rec in ps(ctx)? {
+        if rec.state != "orphan" { continue }
+        let result = try { close(ctx, rec.id, CloseOpts {})? } catch {
+            std.sys.IoError { kind, path } => kept(rec, "I/O error: ${std.sys.io(kind, path)}"),
+            e => kept(rec, e.message()),
+        }
+        // Its own runner may have finished it while we waited for the lock.
+        if !result.removed && !std.sys.Fs.exists(record_path(ctx, rec.repo, rec.id))? { continue }
+        out.push(result)
+    }
+    out
+}
