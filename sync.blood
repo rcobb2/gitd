@@ -62,7 +62,7 @@ priv fn sync_dir(repo: git.Repo) -> str { "${repo.common_dir}/gitd" }
 
 pub fn discover(cfg: gitd.config.Config) -> Vec<gitd.config.Peer> needs { std.sys.Process } {
     let out: Vec<gitd.config.Peer> = []
-    let machines = try { gitd.tailnet.status()? } catch { _ => [] }
+    let machines = tailnet_machines()
     let own = local_name(cfg, machines)
     for peer in cfg.peers {
         if peer.name != own && http_url(peer.url) && out.len() < MAX_PEERS { out.push(peer.clone()) }
@@ -74,6 +74,12 @@ pub fn discover(cfg: gitd.config.Config) -> Vec<gitd.config.Peer> needs { std.sy
         }
     }
     out
+}
+
+priv fn tailnet_machines() -> Vec<gitd.tailnet.Machine> needs { std.sys.Process } {
+    // Explicit peers work even on a host without a running Tailscale daemon.
+    let listed: Option<Vec<gitd.tailnet.Machine>> = try gitd.tailnet.status()
+    listed ?? []
 }
 
 priv fn http_url(url: str) -> bool {
@@ -92,7 +98,7 @@ priv fn local_name(cfg: gitd.config.Config, machines: Vec<gitd.tailnet.Machine>)
 /// A clean daemon start also fences an offline restore; the root alone cannot prove continuity.
 pub fn start(root: str, cfg: gitd.config.Config) -> gitd.syncstate.Node
     needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { gitd.Error, std.sys.IoError } {
-    let machines = if cfg.node.is_some() { [] } else { try { gitd.tailnet.status()? } catch { _ => [] } }
+    let machines = if cfg.node.is_some() { [] } else { tailnet_machines() }
     let name = local_name(cfg, machines)
     if name.is_empty() { fail refusal("set node = name for this keeper") }
     let raw = std.sys.Random.bytes(16) catch { _ => fail refusal("cannot generate keeper incarnation") }
@@ -112,7 +118,8 @@ pub fn wake(root: str, repo: str, push: bool) needs { std.sys.Fs, std.sys.Clock 
 }
 
 pub fn peer_status(root: str, peer: gitd.config.Peer) -> PeerStatus needs { std.sys.Fs } {
-    let bytes = try { bounded("$root/sync-status/${peer.name}", 8192)? } catch { _ => .None }
+    let read: Option<Option<str>> = try bounded("$root/sync-status/${peer.name}", 8192)
+    let bytes = read ?? .None
     if bytes is .Some(text) {
         let result = try std.json.decode<PeerStatus>(text)
         if result is .Ok(status) && status.url == peer.url { return status }
@@ -196,7 +203,7 @@ priv struct Edge { older: git.Oid, newer: git.Oid }
 
 // A bare git runner checks the exact directed pairs we need. The predicate itself stays pure.
 priv fn ancestry(repo: git.Repo, name: str, siblings: Vec<gitd.syncstate.Entry>) -> Vec<Edge>
-    needs { std.sys.Fs, Git } fails { gitd.Error, std.sys.IoError } {
+    needs { Git } fails { std.sys.IoError } {
     let edges: Vec<Edge> = []
     // Git peels tags before merge-base. Distinct annotations on the same commit must
     // still be concurrent values, otherwise neither keeper could see the other annotation.
@@ -219,7 +226,7 @@ priv fn ancestor(edges: Vec<Edge>, a: git.Oid, b: git.Oid) -> bool {
 }
 
 priv fn projection(repo: git.Repo, node: gitd.syncstate.Node, state: gitd.syncstate.State) -> Vec<Named>
-    needs { std.sys.Fs, Git } fails { gitd.Error, std.sys.IoError } {
+    needs { Git } fails { gitd.Error, std.sys.IoError } {
     let out: Vec<Named> = []
     for name in gitd.syncstate.changed_refs(gitd.syncstate.State.new(), state) {
         let siblings = state.siblings(name)
@@ -267,7 +274,7 @@ priv fn lookup(view: Vec<Named>, name: str) -> str {
 }
 
 priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncstate.State, actual: Vec<Named>, before: Vec<Named>)
-    needs { std.sys.Fs, Git } fails { gitd.Error, std.sys.IoError } {
+    needs { Git } fails { gitd.Error, std.sys.IoError } {
     for item in actual {
         if normal(item.name) && lookup(before, item.name) != item.oid {
             gitd.syncstate.record(mut state, node, item.name, .Some(oid(item.oid)?))?
@@ -292,7 +299,7 @@ priv fn capture(repo: git.Repo, node: gitd.syncstate.Node, mut state: gitd.syncs
                     gitd.syncstate.accept(mut state, node, name, primary, side.entry) { a, b => ancestor(edges, a, b) }?
                 } catch {
                     // Another deletion from the same push may already have resolved this view.
-                    gitd.Error.Conflict { .. } => (),
+                    gitd.Error.Conflict { .. } => continue,
                     _ => ?,
                 }
             }
@@ -352,7 +359,7 @@ priv fn save_state(repo: git.Repo, text: str)
     let args: Vec<str> = ["-c", "core.fsync=loose-object", "hash-object", "-w", "--", blob]
     let result = Git.exec(repo.common_dir, args, 5 * SECOND, 1024)?
     if result.code != 0 || result.truncated { fail gitd.gitcmd.failure(args, result) }
-    let id = oid(std.sys.decode_utf8_lossy(result.stdout.clone()).trim())?
+    let id = oid(std.sys.decode_utf8_lossy(result.stdout).trim())?
     let old = ref_id(repo, STATE_REF)?
     if old != id { apply_change(repo, STATE_REF, old, id, false)? }
 }
@@ -567,21 +574,25 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer) -> s
     }
     let error = ""
     for name in valid {
-        try { fetch_repo(root, node, peer, name)? } catch {
-            gitd.Error.Refused { msg } | gitd.Error.Protocol { msg } | gitd.Error.Conflict { msg } => { error = msg.clone() },
-            _ => { error = "cannot fetch or apply peer repository" },
+        let fetched: Option<str> = try {
+            try { fetch_repo(root, node, peer, name)?; "" } catch {
+                gitd.Error.Refused { msg } | gitd.Error.Protocol { msg } | gitd.Error.Conflict { msg } => msg.clone(),
+                _ => ?,
+            }
         }
+        let problem = fetched ?? "cannot fetch or apply peer repository"
+        if !problem.is_empty() { error = problem }
     }
     if error.is_empty() {
-        try { fetch_secrets(root, peer)? } catch {
-            _ => { error = "cannot import peer secret snapshot" },
-        }
+        let imported: Option<()> = try fetch_secrets(root, peer)
+        if imported.is_none() { error = "cannot import peer secret snapshot" }
     }
     error
 }
 
 priv fn signal_text(root: str, suffix: str) -> str needs { std.sys.Fs } {
-    (try { bounded("$root/sync-$suffix", 1024)? } catch { _ => .None }) ?? ""
+    let inbox: Option<Option<str>> = try bounded("$root/sync-$suffix", 1024)
+    (inbox ?? .None) ?? ""
 }
 
 priv fn sent_repo(text: str) -> Option<str> {
@@ -620,7 +631,8 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
             }
             push = p
             woke = w
-            status.error = try { round(root, node, peer)? } catch { _ => "peer is unavailable" }
+            let result: Option<str> = try round(root, node, peer)
+            status.error = result ?? "peer is unavailable"
             if status.error.is_empty() {
                 status.last_ok = unix_now()
                 status.failures = 0
@@ -638,7 +650,7 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
 }
 
 priv fn local_loop(root: str, node: gitd.syncstate.Node, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, Git } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Git } {
     let push = ""
     let woke = ""
     let next: u64 = 0
@@ -651,8 +663,8 @@ priv fn local_loop(root: str, node: gitd.syncstate.Node, stop: std.sync.Shared<s
             push = p
             woke = w
             next = now + PERIOD
-            let names = try { gitd.repo.list(root)? } catch { _ => [] }
-            for name in names {
+            let names: Option<Vec<str>> = try gitd.repo.list(root)
+            for name in names ?? [] {
                 if stopping(stop) { return }
                 try {
                     let repo = gitd.repo.open(root, name)?

@@ -33,10 +33,13 @@ pub fn command(root: str, words: Vec<str>) -> u8
             "status" | "peers" => {
                 let peers = gitd.sync.discover(cfg).map { p => gitd.sync.peer_status(root, p) }
                 let role = if cfg.role == .Keeper { "keeper" } else { "worker" }
-                let node = (try { std.sys.Fs.read_text("$root/node")? } catch { _ => "" }).trim()
+                let node = (try { std.sys.Fs.read_text("$root/node")? } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => "(keeper not started)",
+                    _ => ?,
+                }).trim()
                 if json {
                     let text = if args[0] == "peers" { std.json.encode(peers) } else { std.json.encode(Status { role, node, peers: peers.clone() }) }
-                    let _ = try std.sys.Stdio.write_out("$text\n")
+                    std.sys.Stdio.write_out("$text\n")?
                 } else {
                     if args[0] == "status" { std.sys.Stdio.eprintln("$role $node") }
                     for p in peers { std.sys.Stdio.eprintln("${p.name}\t${p.url}\tlast OK: ${p.last_ok}\t${p.error}") }
@@ -47,13 +50,19 @@ pub fn command(root: str, words: Vec<str>) -> u8
         0
     } catch {
         gitd.Error.Refused { msg } | gitd.Error.Protocol { msg } => { respond(json, false, msg); 1 },
-        _ => { respond(json, false, "sync command failed"); 1 },
+        _ => {
+            std.sys.Stdio.eprintln("gitd: sync command failed")
+            if json { respond(true, false, "sync command failed") }
+            1
+        },
     }
 }
 
 priv fn respond(json: bool, ok: bool, message: str) needs { std.sys.Stdio } {
     if json {
         let text = std.json.encode(Reply { ok, message: message.clone() })
-        let _ = try std.sys.Stdio.write_out("$text\n")
+        try { std.sys.Stdio.write_out("$text\n")? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("gitd: cannot write sync response"),
+        }
     } else { std.sys.Stdio.eprintln(message.trim()) }
 }

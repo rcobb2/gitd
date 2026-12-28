@@ -415,6 +415,8 @@ try:
     wait(lambda: a.status(c.name)["failures"] == 0, 25)
     section("malformed state, missing objects, hostile refs and endless response")
 
+    # Finish the previous partition's independent backoff before stalling a different lane.
+    wait(lambda: a.status(b.name)["failures"] == 0 and b.status(a.name)["failures"] == 0, 55)
     link.entered.clear()
     link.mode = "git-stall"
     a.now()
