@@ -129,16 +129,16 @@ fn wait_for(at: Attempt, mut child: std.sys.IoChild, watcher: std.sys.SignalWatc
             ended.cause = asked_to_stop(at, watcher)?
             if ended.cause.is_empty() && at.timeout > 0 && now - began > at.timeout * 1_000_000_000 { ended.cause = "timeout" }
             if !ended.cause.is_empty() {
-                signal_group(group, "TERM")
+                let _ = signal_group(group, "TERM")
                 told = now
             }
         } else if !killed && now - told > GRACE_NS {
-            signal_group(group, "KILL")
+            let _ = signal_group(group, "KILL")
             killed = true
         }
     }
     // What it left running goes too: the checkout is about to be closed.
-    if open { signal_group(group, "TERM") }
+    if open { let _ = signal_group(group, "TERM") }
     let until = std.sys.Clock.now() + DRAIN_NS
     while open && std.sys.Clock.now() < until { open = read_more(mut child, mut log, POLL_NS)? }
     ended

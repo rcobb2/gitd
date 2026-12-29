@@ -178,11 +178,12 @@ pub fn same(pid: u64, start: u64) -> bool needs { std.sys.Fs } {
     pid != 0 && start != 0 && gitd.worker.process_start(pid) == start
 }
 
-/// Signals a whole process group, which std refuses to. A group that is gone is fine.
-pub fn signal_group(pgid: u64, signal: str) needs { std.sys.Process } {
+/// Signals a whole process group, which std refuses to; "0" only asks. `false` when it is gone.
+pub fn signal_group(pgid: u64, signal: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
     for a in ["-c", r#"kill -s "$1" -- "-$2""#, "sh", signal.clone(), "$pgid"] { std.sys.arg(mut cmd, a) }
-    let _ = try std.sys.run_bytes(cmd, 0)
+    let ran: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 0)
+    ran is .Some(done) && gitd.gitcmd.exit_code(done.status) == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +245,7 @@ fn merge_list(dir: str, lines: Vec<str>, base: str, retry_failed: bool) -> Vec<T
         let t = old ?? Task { number: next, line: line.clone(), text: "" }
         if t.number == next { next += 1 }
         t.listed = true
-        if t.state == "failed" && t.close_tries > 0 {
+        if t.state == "failed" && t.close_tries > 0 && !retry_failed {
             t.state = "closing"
             t.close_tries = 0
         } else if t.state == "failed" && (retry_failed || t.text.is_empty() || t.unstarted > 0) {
@@ -253,6 +254,7 @@ fn merge_list(dir: str, lines: Vec<str>, base: str, retry_failed: bool) -> Vec<T
             t.failures = 0
             t.lost = 0
             t.unstarted = 0
+            t.close_tries = 0
         }
         if t.state != "done" && t.state != "running" {
             let text: Result<str, gitd.Error> = try text_for(line, base)

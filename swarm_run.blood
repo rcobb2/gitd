@@ -234,6 +234,12 @@ fn over(s: Swarm, t: Task) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
     true
 }
 
+/// Whether the group has members left. Another leader under its id means that it was gone.
+fn group_left(a: Agent) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let leader = gitd.worker.process_start(a.pid)
+    (leader == 0 || leader == a.start) && signal_group(a.pid, "0")
+}
+
 // An agent, or a check, whose exec was killed: nobody is left to read its exit status, so it is
 // ended, and what it did is saved and resumed. A shell that has yet to become the agent finds its
 // file taken and does not.
@@ -244,14 +250,17 @@ fn end_orphan(dir: str, t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Proc
         let noted: Option<Agent> = try std.json.decode<Agent>(text_of(path)?)
         let .Some(a) = noted else { continue }
         if a.boot != boot_id().trim() { continue }
+        // Its leader proves that the group is the agent's. From then on it stays so without the
+        // leader, as the id is not given out again while any member lives: a child that ignores
+        // TERM must not go on writing next to the following attempt.
+        if !same(a.pid, a.start) { continue }
         for signal in ["TERM", "KILL"] {
-            // Only while its leader is there is the group certainly the agent's.
-            if !same(a.pid, a.start) { break }
-            signal_group(a.pid, signal)
+            let _ = signal_group(a.pid, signal)
             for _ in 0..20 {
-                if !same(a.pid, a.start) { break }
+                if !group_left(a) { break }
                 std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
             }
+            if !group_left(a) { break }
         }
         if same(a.pid, a.start) { fail std.sys.io(.TimedOut, "ending the agent of task ${t.number}") }
     }
@@ -482,6 +491,8 @@ fn quick_failure(mut s: Swarm, mut t: Task, error: str) needs { std.sys.Clock, s
 
 /// These failures were not about the tasks, so they get their attempts back.
 fn pause(mut s: Swarm, mut current: Task, tasks: u64, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Before `give_back` forgets that it could not be started.
+    let first = if current.unstarted > 0 { std.num.max(s.plan.wait, START_WAIT) } else { s.plan.wait }
     for n in s.streak {
         if n == current.number { give_back(mut current) }
         for i in 0..s.tasks.len() {
@@ -497,7 +508,7 @@ fn pause(mut s: Swarm, mut current: Task, tasks: u64, error: str) needs { std.sy
     s.streak = [current.number]
     // Agents that were already running when it paused fail one after the other: one pause.
     if s.paused && std.sys.Clock.now() < s.probe_at { return }
-    let wait = backoff(if current.unstarted > 0 { std.num.max(s.plan.wait, START_WAIT) } else { s.plan.wait }, s.probes)
+    let wait = backoff(first, s.probes)
     s.paused = true
     s.paused_at = gitd.worker.now_secs()
     s.probes += 1
