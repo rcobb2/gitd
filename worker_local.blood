@@ -110,9 +110,8 @@ fn hidden_repos(co: str, rel: str, known: Vec<str>, mut found: Vec<str>)
     for e in std.sys.Fs.list("$co/$rel")? {
         if !(e.kind is .Dir) || e.name == ".git" { continue }
         let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
-        // Submodules are checked on their own; ignored and build directories are reported or
-        // discarded as a whole.
-        if known.contains(path) || known.contains("$path/") || build_output("$path/") { continue }
+        // Submodules are checked on their own; ignored directories are reported or discarded as a whole.
+        if known.contains(path) || known.contains("$path/") { continue }
         if std.sys.Fs.exists("$co/$path/.git")? {
             found.push(path)
         } else {
@@ -121,8 +120,38 @@ fn hidden_repos(co: str, rel: str, known: Vec<str>, mut found: Vec<str>)
     }
 }
 
-/// What this worker made that neither the snapshot nor any keeper branch contains.
-fn leftovers(ctx: Ctx, rec: Record, head: str, ignored: Vec<str>) -> Leftovers
+/// A `.git` that is only a test fixture holds no history, and git lists the files around it as any others.
+fn is_repository(dir: str) -> bool needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    gitd.gitcmd.exec(dir, ["rev-parse", "--git-dir"], ["GIT_DIR=$dir/.git"], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?.code == 0
+}
+
+/// Whether the repository in `dir` has a commit that none of its remotes had. Tools clone what they
+/// need into ignored directories; this tells such a clone from one that somebody worked in.
+fn has_own_commits(dir: str) -> bool needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    // Named, or git would take the repository around it when this one is only a test fixture.
+    let env: Vec<str> = ["GIT_DIR=$dir/.git", "GIT_WORK_TREE=$dir"]
+    let done = gitd.gitcmd.exec(dir, ["rev-list", "-n1", "--all", "--not", "--remotes", "--tags"], env, gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    done.code == 0 && !done.stdout.is_empty()
+}
+
+/// The repositories with commits of their own in the ignored directories `tools`.
+fn worked_in(co: str, tools: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let found: Vec<str> = Vec.new()
+    for path in tools {
+        if !path.ends_with("/") { continue }
+        let dir = path[0..path.len() - 1].clone()
+        if std.sys.Fs.exists("$co/$dir/.git")? { found.push(dir) } else { hidden_repos(co, dir, [], mut found)? }
+    }
+    let own: Vec<str> = Vec.new()
+    for path in found { if has_own_commits("$co/$path")? { own.push(path.clone()) } }
+    own
+}
+
+/// What this worker made that neither the snapshot nor any keeper branch contains. `tools` are the
+/// ignored directories that go without asking.
+fn leftovers(ctx: Ctx, rec: Record, head: str, ignored: Vec<str>, tools: Vec<str>) -> Leftovers
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
@@ -161,7 +190,7 @@ fn leftovers(ctx: Ctx, rec: Record, head: str, ignored: Vec<str>) -> Leftovers
     }
     let known = ignored.clone()
     for link in gitlinks(co, [])? { known.push(link.path.clone()) }
-    let repos: Vec<str> = Vec.new()
+    let repos = worked_in(co, tools)?
     hidden_repos(co, "", known, mut repos)?
     Leftovers { branches, stashes: own_stashes(log, rec.branch, h, others, theirs), repos, shared }
 }

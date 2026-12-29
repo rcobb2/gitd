@@ -108,8 +108,8 @@ guide that teaches an agent all of this (the same text as `skills/gitd/SKILL.md`
   List what may go in `~/.gitd/config`: `discard.project = trunk/Build/,*.pak`.
 - The checkout is first moved aside, then everything in it is compared with what the keeper has, and only then is it
   deleted. If something differs, `close` puts it back and saves again; after three tries it keeps the checkout and
-  names what differs. The one limit: what a program still running in the checkout writes after its file has been
-  compared, while the rest is looked through and deleted, is lost. End what runs there before closing. Mounts
+  names what differs. The one limit: what a program still running in the checkout writes in the last moment, while the
+  files are compared and deleted (well under a second for a small checkout, a second or two for 200,000 files), can be lost. End what runs there before closing. Mounts
   inside a checkout are noticed on Linux only.
 
 ## More machines

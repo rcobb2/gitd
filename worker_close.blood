@@ -245,9 +245,15 @@ fn compare_tree(ctx: Ctx, rec: Record, opts: CloseOpts, t: Tree, mut lost: Vec<s
     let differ = eol.clone()
     for a in ["diff-files", "-z", "--name-only", "--diff-filter=d", "--ignore-submodules=all"] { differ.push(a.clone()) }
     let changed = listed(t.dir, env, differ)?
-    let unignored: Set<str> = Set.new()
-    for path in listed(t.dir, env, ["ls-files", "-z", "--others", "--exclude-standard"])? { let _ = unignored.insert(path.clone()) }
+    // All first: a file that appears before the second listing is then in that one, as not ignored.
     let others = listed(t.dir, env, ["ls-files", "-z", "--others"])?
+    let every: Set<str> = Set.new()
+    for path in others { let _ = every.insert(path.clone()) }
+    let unignored: Set<str> = Set.new()
+    for path in listed(t.dir, env, ["ls-files", "-z", "--others", "--exclude-standard"])? {
+        let _ = unignored.insert(path.clone())
+        if every.insert(path.clone()) { others.push(path.clone()) }
+    }
     let tracked: Set<str> = Set.new()
     if !others.is_empty() {
         for path in listed(t.dir, env, ["ls-tree", "-r", "-z", "--name-only", t.staged.clone()])? { let _ = tracked.insert(path.clone()) }
@@ -265,6 +271,19 @@ fn compare_tree(ctx: Ctx, rec: Record, opts: CloseOpts, t: Tree, mut lost: Vec<s
         let disposable = !unignored.contains(path) && !tracked.contains(path)
             && (opts.discard_ignored || build_output(path) || discardable(full, patterns))
         if !disposable { lost.push(full) }
+    }
+    // The files of a repository in here may be saved, its history is not.
+    let links: Vec<str> = []
+    for link in gitlinks(t.dir, env)? { links.push(link.path.clone()) }
+    let repos: Vec<str> = Vec.new()
+    hidden_repos(t.dir, "", links, mut repos)?
+    for path in repos {
+        let full = "${t.under}$path/"
+        if lost.contains(full) || !is_repository("${t.dir}/$path")? { continue }
+        let ignored = every.contains("$path/") && !unignored.contains("$path/")
+        let go = if ignored { opts.discard_ignored || discardable(full, patterns) || (build_output(full) && !has_own_commits("${t.dir}/$path")?) }
+            else { opts.discard_local }
+        if !go && !(ignored && opts.discard_local) { lost.push("$full (the commits in it)") }
     }
     // A snapshot records only the commit of a submodule, so each is compared with that.
     for link in gitlinks(t.dir, env)? {
@@ -340,11 +359,15 @@ fn some_of(paths: Vec<str>) -> str {
 // Deletes a checkout with our own walker: `git worktree remove` follows junctions on Windows and
 // empties what they point to. `remove_tree` unlinks every link and never enters one. Empty on
 // success.
-fn delete_tree(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+fn delete_tree(ctx: Ctx, rec: Record, dir: str, opts: CloseOpts) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
     let done: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
     // Only when something is in the way: looking through the tree first would widen the time in
-    // which a late write is lost.
+    // which a late write is lost. It may be such a write that is in the way, so ask again.
     if done is .Err(_) {
+        let lost = not_on_keeper(ctx, rec, dir, opts)
+        if !lost.is_empty() { return "written while it was being deleted: ${some_of(lost)}" }
         make_removable(dir)
         done = try std.sys.Fs.remove_tree(dir)
     }
@@ -359,16 +382,18 @@ fn delete_leftover(ctx: Ctx, rec: Record, dir: str, opts: CloseOpts) -> CloseRes
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
+    let tip = rev(store_of(ctx, rec.repo), "refs/heads/${rec.branch}")?
     let lost = not_on_keeper(ctx, rec, dir, opts)
     if !lost.is_empty() {
         return kept(rec, "a removal stopped part way and $dir holds what the keeper does not: ${some_of(lost)}. It was left as it is: copy out what you want, delete that directory by hand, then close again")
     }
     step_out(ctx, dir)?
-    let why = delete_tree(dir)
+    let why = delete_tree(ctx, rec, dir, opts)
     if !why.is_empty() { return kept(rec, "the keeper has the work, but $dir could not be deleted: delete it by hand, then close again\n$why") }
-    remove_worker(ctx, rec)?
+    let late = remove_worker(ctx, rec, tip)?
     let result = kept(rec, "")
     result.removed = true
+    if !late.is_empty() { result.notes.push(late) }
     result.notes.push("finished a removal that had been interrupted")
     result.keeper = left_on_keeper(rec, "kept because the removal was interrupted")
     result
@@ -435,13 +460,14 @@ fn left_on_keeper(rec: Record, extra: str) -> str {
 }
 
 // Lock order is always worker, then store. The checkout must be gone already.
-fn remove_worker(ctx: Ctx, rec: Record)
+// Its branch goes only while it is at `tip`, which the keeper has; otherwise the answer says where it is.
+fn remove_worker(ctx: Ctx, rec: Record, tip: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec)? }?
+    std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec, tip)? }?
 }
 
-fn remove_locked(ctx: Ctx, rec: Record)
+fn remove_locked(ctx: Ctx, rec: Record, tip: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let store = store_of(ctx, rec.repo)
@@ -452,8 +478,14 @@ fn remove_locked(ctx: Ctx, rec: Record)
     // one to go cleans it up.
     let held = records_of(ctx, rec.repo)?.any({ r => r.id != rec.id && r.branch == b })
         || !git(store, ["for-each-ref", "--format=%(worktreepath)", "refs/heads/$b"])?.is_empty()
+    let late = ""
     if !held {
-        let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/heads/$b"])?
+        if !tip.is_empty() { let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/heads/$b", tip.clone()])? }
+        if !rev(store, "refs/heads/$b")?.is_empty() {
+            late = "a commit was made on $b while the checkout was being deleted, and the keeper does not have it: push it from $store"
+        }
+    }
+    if !held && late.is_empty() {
         let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/remotes/origin/$b"])?
         let _ = gitd.gitcmd.probe(store, ["config", "--remove-section", "branch.$b"])?
     }
@@ -469,6 +501,7 @@ fn remove_locked(ctx: Ctx, rec: Record)
     }
     std.sys.Fs.remove(record_path(ctx, rec.repo, rec.id))?
     drop_file(worker_lock(ctx, rec))
+    late
 }
 
 fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
@@ -496,11 +529,13 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
             let tip = rev(store, "refs/heads/${rec.branch}")?
             refuse_values(store, rec, watched(ctx, rec)?, [], EMPTY_TREE, [tip], rec.note)?
         }
+        let tip = rev(store, "refs/heads/${rec.branch}")?
         let error = push_branch(ctx, rec)?
         if !error.is_empty() { return kept(rec, error) }
-        remove_worker(ctx, rec)?
+        let late = remove_worker(ctx, rec, tip)?
         let gone = kept(rec, "")
         gone.removed = true
+        if !late.is_empty() { gone.notes.push(late) }
         gone.notes.push("the checkout was already missing; its last snapshot and commits are on the keeper")
         gone.keeper = left_on_keeper(rec, "kept because the checkout was already missing")
         return gone
@@ -541,7 +576,9 @@ fn close_once(ctx: Ctx, mut rec: Record, opts: CloseOpts, mut lost: Vec<str>) ->
     }
     let known = ignored.clone()
     for p in dropped { known.push(p.clone()) }
-    let left = leftovers(ctx, rec, done.snap.head, known)?
+    let tools: Vec<str> = Vec.new()
+    for p in dropped { if !discardable(p, patterns) { tools.push(p.clone()) } }
+    let left = leftovers(ctx, rec, done.snap.head, known, tools)?
     if !left.is_empty() && !opts.discard_local {
         let result = kept(rec, "stashes, side branches or nested repositories here were never uploaded; push them, or discard them explicitly")
         result.local = left.doomed()
@@ -566,6 +603,7 @@ fn close_once(ctx: Ctx, mut rec: Record, opts: CloseOpts, mut lost: Vec<str>) ->
         let why = match e { std.sys.IoError { kind, path } => "${std.sys.io(kind, path)}" }
         return .Some(kept(rec, "the keeper has the work, but the checkout could not be moved, so nothing was deleted: is a program still using it? Close again when it is not\n$why"))
     }
+    let tip = rev(store_of(ctx, rec.repo), "refs/heads/${rec.branch}")?
     lost = not_on_keeper(ctx, rec, aside, opts)
     if !lost.is_empty() {
         let back: Result<(), std.sys.IoError> = try std.sys.Fs.rename(aside, co)
@@ -577,11 +615,12 @@ fn close_once(ctx: Ctx, mut rec: Record, opts: CloseOpts, mut lost: Vec<str>) ->
         return .None
     }
     drop_stashes(aside, left)?
-    let why = delete_tree(aside)
+    let why = delete_tree(ctx, rec, aside, opts)
     if !why.is_empty() {
         return .Some(kept(rec, "the keeper has the work, but not all of the checkout could be deleted; the rest is in $aside: close again to finish\n$why"))
     }
-    remove_worker(ctx, rec)?
+    let late = remove_worker(ctx, rec, tip)?
+    if !late.is_empty() { notes.push(late) }
     delete_branches(store_of(ctx, rec.repo), left)?
     let result = kept(rec, "")
     result.removed = true

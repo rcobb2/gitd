@@ -1130,7 +1130,47 @@ def shared_branch_kept():
     wk(A, "close", c["id"])
     git("branch", "-q", "-D", "elsewhere", "feat", cwd=store); assert leftovers(A) == [], leftovers(A)
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save, shared_branch_kept, submodule_crlf]
+def repo_at(d, *, pushed=False):
+    """A repository of its own in `d`, whose only commit is on its remote or nowhere else."""
+    d.mkdir(parents=True, exist_ok=True); git("init", "-q", cwd=d); (d / "h").write_text("history"); git("add", "h", cwd=d); git("commit", "-qm", "h", cwd=d); (d / "h").unlink()
+    if pushed: git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=d)
+
+def nested_history():
+    """The commits of a repository inside the checkout are saved nowhere, whatever directory it is in."""
+    for d in ("dist/lib", "plain/lib"):
+        w = start(A)["worker"]; co = checkout(w); (co / d).mkdir(parents=True); (co / d / "x").write_text("x\n"); git("add", "-A", "-f", cwd=co); git("commit", "-qm", "t", cwd=co)
+        repo_at(co / d); r = js(wk(A, "close", w["id"], "--json", code=1)); assert not r["removed"] and d in r["local"][0], r
+        shutil.rmtree(co / d / ".git"); wk(A, "close", w["id"]); assert leftovers(A) == []
+    # Tools clone into ignored directories. Such a clone may go, unless somebody committed in it.
+    w = start(A)["worker"]; co = checkout(w); (co / ".gitignore").write_text(".venv/\nbuild/\n")
+    repo_at(co / ".venv/src/dep", pushed=True); repo_at(co / "build/_deps/lib", pushed=True); (co / "build/fixture/.git").mkdir(parents=True)
+    repo_at(co / ".venv/src/mine"); r = js(wk(A, "close", w["id"], "--json", code=1)); assert not r["removed"] and len(r["local"]) == 1 and ".venv/src/mine" in r["local"][0], r
+    shutil.rmtree(co / ".venv/src/mine"); wk(A, "close", w["id"]); assert not co.exists() and leftovers(A) == []
+    # Made in what an interrupted close left.
+    w = start(A)["worker"]; co = checkout(w); (co / "plain").mkdir(); (co / "plain/x").write_text("x\n"); aside = set_aside(w, co)
+    repo_at(aside / "plain"); refused_close(w, "plain/ (the commits in it)"); delete_and_close(w, aside)
+
+def written_while_deleting():
+    """A file that turns up during the deletion makes it fail; the second try must not take the file."""
+    w = start(A)["worker"]; co = checkout(w); aside = co.parent / f".{co.name}.removing"; (co / ".gitignore").write_text("node_modules/\n")
+    for i in range(300):
+        d = co / "node_modules" / f"p{i}"; d.mkdir(parents=True)
+        for j in range(100): (d / f"f{j}").write_bytes(b"")
+    wrote = []
+    def write():
+        while not aside.exists(): time.sleep(0.0005)
+        try:
+            while len(os.listdir(aside / "node_modules")) == 300: pass
+        except OSError: pass
+        try: (aside / "new.txt").write_text("precious"); wrote.append(1)
+        except OSError: pass
+    t = threading.Thread(target=write); t.start(); r = js(wk(A, "close", w["id"], "--json", code=None)); t.join()
+    assert not (r["removed"] and wrote), "the file is lost"
+    if r["removed"]: raise Skip("the deletion was over before the file was written")
+    assert "new.txt" in r["reason"] and (aside / "new.txt").read_text() == "precious", r
+    delete_and_close(w, aside)
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save, shared_branch_kept, submodule_crlf, nested_history, written_while_deleting]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 ONLY_ON_WINDOWS = {batch_agents, names_windows_cannot_hold}
