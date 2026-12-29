@@ -4,7 +4,11 @@ namespace gitd.worker
 // ---------------------------------------------------------------------------
 // Resume
 
-struct Source { id: str, branch: str, tip: str, saved_ref: str, saved: str }
+/// `named` is set when `branch` is the one asked for; `others` are all the branches under the id.
+struct Source {
+    id: str, branch: str, tip: str, saved_ref: str, saved: str,
+    named: bool = false, others: Vec<str> = [],
+}
 
 struct Trailers { head: str, head_ref: str, index: str, base: str, task: str, note: str, branch: str = "" }
 
@@ -16,7 +20,7 @@ fn source_id(from: str) -> str {
 }
 
 /// `from` is a worker id or an `agent/<machine>/<worker>/<topic>` branch.
-fn locate(remote: Remote, from: str) -> Source fails { gitd.Error } {
+fn locate(remote: Remote, repo: str, from: str) -> Source fails { gitd.Error } {
     let wanted = if from.starts_with("refs/heads/") { from[11..from.len()].clone() } else { from.clone() }
     let parts = wanted.split("/")
     let by_branch = parts.len() >= 3 && parts[0] == "agent"
@@ -39,17 +43,21 @@ fn locate(remote: Remote, from: str) -> Source fails { gitd.Error } {
             found.saved_ref = r.name.clone()
             found.saved = r.oid.clone()
         } else {
-            found.branch = r.name[11..r.name.len()].clone()
-            found.tip = r.oid.clone()
+            found.others.push(r.name[11..r.name.len()].clone())
         }
     }
     if machines.len() == 0 {
         if is_shared { return Source { id: wanted.clone(), branch: wanted.clone(), tip: shared, saved_ref: "", saved: "" } }
         fail gitd.Error.NotFound {
-            msg: "the keeper has no work for $id; a worker started with `open` that left nothing extra has only its branch: `gitd worker open <repo> <branch>`",
+            msg: "the keeper has no work for $id. A closed worker on a shared branch is resumed by branch: `gitd worker open $repo <branch>`",
         }
     }
     if machines.len() > 1 { fail gitd.Error.Conflict { msg: "$id exists on several machines: give the branch name" } }
+    if by_branch && parts.len() == 4 && parts[3] != "_saved" {
+        found.named = true
+        found.branch = wanted.clone()
+        found.tip = remote_oid(remote, "refs/heads/$wanted")
+    }
     found
 }
 
@@ -153,10 +161,38 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
 {
     let store = ensure_store(ctx, repo)?
     let remote = ls_remote(ctx, repo, store)?
-    let src = locate(remote, from)?
-    let parts = src.branch.split("/")
-    let topic = if parts.len() == 4 { parts[3].clone() } else { "work" }
+    let src = locate(remote, repo, from)?
     let id = new_id(ctx, repo, "", remote)?
+    let snapshot: Option<Trailers> = if src.saved.is_empty() { .None } else { .Some(read_snapshot(ctx, repo, id, src)?) }
+    let of_branch = if snapshot is .Some(s) { s.branch.clone() } else { "" }
+    let elsewhere = ""
+    if src.named {
+        // A branch asked for by name is what gets checked out: a snapshot taken on another is not.
+        let fits = snapshot is .Some(s) && s.branch == src.branch && s.head_ref == "refs/heads/${src.branch}"
+        if !fits && !src.tip.is_empty() {
+            if !src.saved.is_empty() {
+                elsewhere = "this is ${src.branch} as the keeper has it; the saved state of ${src.id} is elsewhere: resume it by that id"
+            }
+            src.saved = ""
+            src.saved_ref = ""
+        } else if of_branch != src.branch {
+            fail gitd.Error.NotFound { msg: "the keeper has no branch ${src.branch}" }
+        }
+    } else if src.branch.is_empty() {
+        let parts = of_branch.split("/")
+        if parts.len() == 4 && parts[0] == "agent" && parts[2] == src.id {
+            src.branch = of_branch.clone()
+            src.tip = remote_oid(remote, "refs/heads/$of_branch")
+        } else if src.others.len() == 1 {
+            src.branch = src.others[0].clone()
+            src.tip = remote_oid(remote, "refs/heads/${src.branch}")
+        } else if src.saved.is_empty() {
+            let names = std.text.join(src.others, ", ")
+            fail gitd.Error.Conflict { msg: "${src.id} has several branches on the keeper: $names. Resume one by its full name" }
+        }
+    }
+    let parts = src.branch.split("/")
+    let topic = if parts.len() == 4 && parts[0] == "agent" { parts[3].clone() } else { "work" }
     let shared = !src.branch.starts_with("agent/") && !src.branch.is_empty()
     let t = if src.saved.is_empty() {
         // The branch's last part is what is left of the task's name.
@@ -167,7 +203,8 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
             branch: if shared { src.branch.clone() } else { "" },
         }
     } else {
-        read_snapshot(ctx, repo, id, src)?
+        let .Some(s) = move snapshot else { fail gitd.Error.Corrupt { msg: "the snapshot could not be read" } }
+        s
     }
     let base_tip = remote_oid(remote, "refs/heads/${t.base}")
     // A worker on an opened branch is taken over on that same branch.
@@ -218,6 +255,7 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
     if shared && src.saved.is_empty() {
         p.notes.push("this is ${src.branch} as the keeper has it; uncommitted work a worker there saved is resumed by that worker's id")
     }
+    if !elsewhere.is_empty() { p.notes.push(elsewhere) }
     let Plan { notes, .. } = move p
     ResumeResult { worker: rec, source: src.id.clone(), note: t.note.clone(), notes }
 }

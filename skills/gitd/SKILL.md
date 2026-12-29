@@ -90,6 +90,8 @@ The worker's branch stays on the keeper, and `close` prints how to take it up ag
 state. `close` deletes it when the branch holds everything; one that remains after a close
 has something the branch lacks, so resume that id before discarding anything. Snapshots are
 not for checking out to work on, merging or publishing.
+After a clean close the work lives only in its branch; if someone force-pushes or deletes that
+branch, the keeper keeps the old tip for 30 days like any other.
 
 ## Trust
 

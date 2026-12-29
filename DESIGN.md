@@ -270,6 +270,8 @@ is localhost when `role = keeper`, else the first `peer` that answers for the re
 - Autosaves are a helper process (`gitd worker autosave`), not a thread; they upload the snapshot, never the branch.
 - A worker is the checkout holding the current directory, else `$GITD_WORKER`.
 - Results are `<commit>/<name>/<worker>.json` on `agent/<machine>/_results`; the machine comes from the branch.
+- After a clean close the snapshot is deleted and the work lives only in its branch; if someone force-pushes or
+  deletes that branch, the old tip is kept for 30 days like any other.
 
 ### secret
 Named values handed to commands as environment variables, never written in the clear. `age` encrypts and

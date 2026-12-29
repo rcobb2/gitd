@@ -549,7 +549,7 @@ def saved_refs_open():
     wk(A, "save", w["id"]); assert on_keeper(snap(w)), "no snapshot to delete"
     r = wk(A, "close", w["id"])
     assert on_keeper("refs/heads/team/shared") == head and not on_keeper(snap(w)) and "`gitd worker open proj team/shared`" in r.out, r.out
-    r = wk(A, "resume", "proj", w["id"], code=1); assert "gitd worker open" in r.err, r.err
+    r = wk(A, "resume", "proj", w["id"], code=1); assert "resumed by branch: `gitd worker open proj" in r.err, r.err
     r = js(wk(A, "resume", "proj", "team/shared", "--json"))["resumed"]; again = r["worker"]
     assert again["branch"] == "team/shared" and git("rev-parse", "HEAD", cwd=checkout(again)) == head and any("worker's id" in n for n in r["notes"]), r
     (checkout(again) / "loose").write_text("x"); r = wk(A, "close", again["id"]); assert on_keeper(snap(again)) and f"resume proj {again['id']}" in r.out, r.out
@@ -577,7 +577,21 @@ def saved_refs_interrupted():
     r = wk(A, "close", w["id"], env=shim("moved", delete, f"{real} -C {REPO} update-ref {saved(w)} {other}"))
     assert on_keeper(saved(w)) == other and "it could not be deleted" in r.out, r.out
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted]
+def saved_refs_side_branch():
+    w = start(A, "--task", "topic")["worker"]; co = checkout(w); base = git("rev-parse", "HEAD", cwd=co); head = commit_in(co, "mywork")
+    side = f"agent/alpha/{w['id']}/zz-experiment"
+    git("push", "-q", "origin", "HEAD", f"{base}:refs/heads/{side}", cwd=co)
+    r = wk(A, "close", w["id"]); assert on_keeper(saved(w)) and "has other branches" in r.out, r.out
+    def taken(source):
+        y = js(wk(B, "resume", "proj", source, "--json"))["resumed"]["worker"]; at = git("rev-parse", "HEAD", cwd=checkout(y, B))
+        wk(B, "close", y["id"]); return y["branch"].split("/")[-1], at
+    for source, want in ((w["id"], ("topic", head)), (w["branch"], ("topic", head)), (side, ("zz-experiment", base))):
+        assert taken(source) == want, source
+    git("update-ref", "-d", saved(w), cwd=REPO)
+    r = wk(B, "resume", "proj", w["id"], code=1); assert w["branch"] in r.err and side in r.err, r.err
+    assert taken(w["branch"]) == ("topic", head) and taken(side) == ("zz-experiment", base)
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
 passed, failed, skipped = 0, [], []
 try:
     setup()

@@ -177,6 +177,14 @@ fn snapshot_extra(ctx: Ctx, rec: Record, snap: Snapshot) -> str
     // Without a snapshot a resume takes the default branch for the base.
     if rec.base != remote.default_branch { return "its base branch ${rec.base}" }
     if remote_oid(remote, "refs/heads/${rec.branch}") != snap.head { return "the branch there is not at HEAD" }
+    // With several branches under the id, only the snapshot says which one is the worker's.
+    for r in remote.refs {
+        let p = r.name.split("/")
+        if p.len() >= 6 && p[2] == "agent" && p[4] == rec.id && r.name != saved_ref(rec)
+            && r.name != "refs/heads/${rec.branch}" {
+            return "this worker has other branches there"
+        }
+    }
     ""
 }
 
