@@ -1048,9 +1048,11 @@ def submodule_hidden_edit():
     refused_close(w, "sm/f"); assert (co / "sm" / "f").read_text() == "HIDDEN\n"
     git("update-index", "--no-assume-unchanged", "f", cwd=co / "sm"); git("checkout", "-q", "f", cwd=co / "sm")
     wk(A, "close", w["id"]); assert leftovers(A) == []
-    # CRLF written by the checkout is no edit.
+
+def submodule_crlf():
+    """CRLF written by a submodule's checkout is no edit, also once git has to read the file again."""
     w = start(A)["worker"]; co = checkout(w); with_submodule(co, "-c", "core.autocrlf=true")
-    assert b"\r\n" in (co / "sm" / "f").read_bytes()
+    f = co / "sm" / "f"; assert b"\r\n" in f.read_bytes(); os.utime(f, (f.stat().st_atime, f.stat().st_mtime - 10))
     wk(A, "close", w["id"]); assert not co.exists() and leftovers(A) == []
 
 def leftover_commit():
@@ -1103,7 +1105,32 @@ def closing_state_after_save():
     for x in (w, r): wk(A, "close", x["id"])
     assert leftovers(A) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save]
+def shared_branch_kept():
+    """Closing a worker leaves alone a branch that another worker or checkout is on."""
+    git("push", "-q", "origin", "HEAD:refs/heads/feat", cwd=TMP / "seed")
+    store = A / "work" / "proj" / "store.git"
+    def opened_on_feat():
+        w = js(wk(A, "open", "proj", "feat", "--json"))["worker"]; return w, checkout(w)
+    def usable(co, tip):
+        assert git("symbolic-ref", "HEAD", cwd=co) == "refs/heads/feat" and git("rev-parse", "HEAD", cwd=co) == tip
+        assert git("status", "--porcelain", cwd=co) == "" and git("config", "branch.feat.remote", cwd=co)
+        assert "feat:refs/remotes/origin/feat" in git("config", "--get-all", "remote.origin.fetch", cwd=co)
+    def commit(co, name): (co / name).write_text(name); git("add", name, cwd=co); git("commit", "-qm", name, cwd=co); return git("rev-parse", "HEAD", cwd=co)
+    # Another worker is on it.
+    a, ca = opened_on_feat(); git("switch", "-q", "-c", "elsewhere", cwd=ca)
+    b, cb = opened_on_feat(); tip = commit(cb, "one")
+    wk(A, "close", a["id"]); usable(cb, tip)
+    # The last one to close cleans up.
+    wk(A, "close", b["id"]); assert leftovers(A) == ["refs/heads/elsewhere"], leftovers(A)
+    git("branch", "-q", "-D", "elsewhere", cwd=store)
+    # Another worker's checkout was switched to it.
+    a, ca = opened_on_feat(); git("switch", "-q", "-c", "elsewhere", cwd=ca)
+    c = start(A)["worker"]; cc = checkout(c); git("switch", "-q", "feat", cwd=cc); tip = git("rev-parse", "HEAD", cwd=cc)
+    wk(A, "close", a["id"]); usable(cc, tip)
+    wk(A, "close", c["id"])
+    git("branch", "-q", "-D", "elsewhere", "feat", cwd=store); assert leftovers(A) == [], leftovers(A)
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save, shared_branch_kept, submodule_crlf]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 ONLY_ON_WINDOWS = {batch_agents, names_windows_cannot_hold}

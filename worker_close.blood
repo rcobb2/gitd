@@ -448,13 +448,19 @@ fn remove_locked(ctx: Ctx, rec: Record)
     let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", checkout_path(ctx, rec)])?
     let _ = git(store, ["worktree", "prune", "--expire=now"])?
     let b = rec.branch.clone()
-    let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/heads/$b"])?
-    let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/remotes/origin/$b"])?
+    // A branch that another worker is on, or that any checkout holds, stays as it is; the last
+    // one to go cleans it up.
+    let held = records_of(ctx, rec.repo)?.any({ r => r.id != rec.id && r.branch == b })
+        || !git(store, ["for-each-ref", "--format=%(worktreepath)", "refs/heads/$b"])?.is_empty()
+    if !held {
+        let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/heads/$b"])?
+        let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/remotes/origin/$b"])?
+        let _ = gitd.gitcmd.probe(store, ["config", "--remove-section", "branch.$b"])?
+    }
     let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/gitd/saved/${rec.id}"])?
-    let _ = gitd.gitcmd.probe(store, ["config", "--remove-section", "branch.$b"])?
     let own = "${own_prefix(rec)}*"
     let mine: Vec<str> = [own.clone()]
-    if !owns_branch(rec) && rec.branch != rec.base { mine.push(rec.branch.clone()) }
+    if !held && !owns_branch(rec) && rec.branch != rec.base { mine.push(rec.branch.clone()) }
     for name in mine {
         let _ = gitd.gitcmd.probe(store, [
             "config", "--fixed-value", "--unset-all", "remote.origin.fetch",

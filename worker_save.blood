@@ -169,7 +169,8 @@ fn check_nested(co: str, env: Vec<str>)
         }
         let committed = gitd.gitcmd.probe(co, ["rev-parse", "-q", "--verify", "HEAD:$path"])? ?? ""
         let clean = committed == link.oid && rev(sub, "HEAD")? == link.oid
-            && git(sub, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty()
+            // With `autocrlf=true` the submodule was checked out with CRLF, which is no edit.
+            && git(sub, ["-c", "core.autocrlf=input", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty()
             && git(sub, ["rev-list", "-n1", "--all", "--not", "--remotes"])?.is_empty()
         if !clean { fail refused("nested git repository $path holds work that cannot be saved") }
         check_nested(sub, [])?
