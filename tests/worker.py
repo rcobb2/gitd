@@ -293,7 +293,10 @@ while not os.path.exists(r"{stopf}"):
         return int(words[1]) if len(words) == 2 else 0
     until("the command", step)
     branch = probe.read_text().split()[0]; ref = f"refs/heads/{branch.rsplit('/', 1)[0]}/_saved"
-    def saved_step(): return int(show(ref, "counter")) if on_keeper(ref) else 0
+    def saved_step():
+        # An early save may come before the command has written anything.
+        r = run("git", "show", f"{ref}:counter", cwd=REPO, code=None)
+        return int(r.out) if r.returncode == 0 and r.out.strip() else 0
     until("an automatic save", saved_step, 60)
     time.sleep(1); press_ctrl_c(p); time.sleep(1); pressed = step()
     assert p.poll() is None, (p.returncode, p.stderr.read())
@@ -606,7 +609,7 @@ def discard_config():
     w, co = fresh(); assert "trunk/Build/" in held(co, reason="ignored files")["ignored"]
     config = (A / "config").read_text(); (A / "config").write_text(config + "discard.other = *.key\ndiscard.proj = trunk/Build/, *.pak\n")
     try:
-        r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and "MiB" in r["notes"][0] and "trunk/Build/" in r["notes"][0] and "assets.pak" in r["notes"][0], r
+        r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and (WINDOWS or "MiB" in r["notes"][0]) and "trunk/Build/" in r["notes"][0] and "assets.pak" in r["notes"][0], r
         w, co = fresh(); (co / "Build").mkdir(); (co / "Build" / "x").write_text("x"); (co / "a.key").write_text("k")
         assert sorted(held(co, reason="ignored files")["ignored"]) == ["Build/", "a.key"]; shutil.rmtree(co / "Build"); (co / "a.key").unlink()
         # Tracked and untracked files under a listed path are work like any other.
@@ -700,6 +703,8 @@ def saved_refs_kept():
         w = start(A, *args)["worker"]; co = checkout(w); change(co)
         r = wk(A, "close", w["id"])
         assert on_keeper(saved(w)) and f"and a snapshot ({why}" in r.out and f"resume proj {w['id']}" in r.out, (why, r.out)
+    # Kept on purpose by the case above; the cases that follow start from an empty store.
+    run("git", "branch", "-q", "-D", "side-kept", cwd=A / "work" / "proj" / "store.git", code=None)
 
 def saved_refs_open():
     def snap(w): return f"refs/heads/agent/alpha/{w['id']}/_saved"
@@ -715,25 +720,28 @@ def saved_refs_open():
 
 def saved_refs_interrupted():
     """gitd killed around the deletion leaves the snapshot, or a branch that needs none."""
-    real, delete = shutil.which("git"), '*"--force-with-lease=refs/heads/agent/"*"/_saved:"*'
-    def shim(name, pattern, body):
-        d = TMP / name; d.mkdir(); (d / "git").write_text(f'#!/bin/sh\ncase "$*" in {pattern}) {body};; esac\nexec {real} "$@"\n'); (d / "git").chmod(0o755)
+    delete = '*"--force-with-lease=refs/heads/agent/"*"/_saved:"*'
+    def shim(name, tool, pattern, body):
+        d = TMP / name; d.mkdir(); (d / tool).write_text(f'#!/bin/sh\ncase "$*" in {pattern}) {body};; esac\nexec {shutil.which(tool)} "$@"\n'); (d / tool).chmod(0o755)
         return {"PATH": f"{d}:{ENV['PATH']}"}
-    for name, pattern, body, kept, again in (
-            ("before-delete", delete, "kill -9 $PPID; exit 1", True, False),
-            ("after-delete", delete, f'{real} "$@"; kill -9 $PPID; exit 1', False, False),
-            ("before-removal", '*"worktree remove --force"*', "kill -9 $PPID; exit 1", False, True),
-            ("after-removal", '*"worktree remove --force"*', f'{real} "$@"; kill -9 $PPID; exit 1', True, True)):
+    git_ = shutil.which("git")
+    for name, tool, pattern, body, kept, again in (
+            ("before-delete", "git", delete, "kill -9 $PPID; exit 1", True, False),
+            ("after-delete", "git", delete, f'{git_} "$@"; kill -9 $PPID; exit 1', False, False),
+            # `find` runs on the checkout once it is moved aside, `worktree prune` once it is deleted.
+            ("before-removal", "find", '*"chmod"*', "kill -9 $PPID; exit 1", True, True),
+            ("after-removal", "git", '*"worktree prune"*', "kill -9 $PPID; exit 1", True, True)):
         w = start(A)["worker"]; head = commit_in(checkout(w), name)
-        wk(A, "close", w["id"], code=-9, env=shim(name, pattern, body))
+        wk(A, "close", w["id"], code=-9, env=shim(name, tool, pattern, body))
         assert on_keeper(w["branch"]) == head, name
         if again: assert on_keeper(saved(w)), name; wk(A, "close", w["id"])
         assert bool(on_keeper(saved(w))) == kept, name
         r = js(wk(A, "resume", "proj", w["id"], "--json"))["resumed"]["worker"]; assert git("rev-parse", "HEAD", cwd=checkout(r)) == head, name
         wk(A, "close", r["id"])
+    assert leftovers(A) == [], leftovers(A)
     # A snapshot that changed after it was checked is not deleted.
     w = start(A)["worker"]; commit_in(checkout(w), "moved"); other = on_keeper("refs/heads/main")
-    r = wk(A, "close", w["id"], env=shim("moved", delete, f"{real} -C {REPO} update-ref {saved(w)} {other}"))
+    r = wk(A, "close", w["id"], env=shim("moved", "git", delete, f"{git_} -C {REPO} update-ref {saved(w)} {other}"))
     assert on_keeper(saved(w)) == other and "it could not be deleted" in r.out, r.out
 
 def saved_refs_side_branch():

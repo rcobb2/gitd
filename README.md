@@ -167,19 +167,25 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Linux. Build natively with
 `blood build -o gitd` (on Windows this needs Clang 16 or newer besides the Visual Studio build tools). Set
 `node = NAME` in `<root>/config` unless `tailscale` is on `PATH`; `<root>` is `~/.gitd`, or `%USERPROFILE%\.gitd`.
-Tested with git 2.39.5 on a Mac and 2.49 on Windows.
+Tested with git 2.39.5 and 2.50.1 on Macs and 2.49 on Windows.
 
 - **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too.
-- **Refused:** `serve`, `sync`, `publish` and `setup`. On Windows also `secret`, and running a command with
+- **Refused:** `serve`, `sync`, `publish` and `setup`. On Windows also `secret`, `swarm`, and running a command with
   `--secret` or `--json`.
-- **Names differing only in case:** `start`, `open` and `resume` make no checkout of a commit that has both.
+- **Names:** `start`, `open` and `resume` make no checkout that would not come out as committed: two names that the
+  file system takes for one (case, two Unicode forms of a letter, `ß` and `SS`), a name Windows cannot hold such as
+  `aux.txt`, or a repository whose `.gitattributes` rewrites files on checkout.
 - **Line endings:** gitd saves files byte for byte, whatever `core.autocrlf` says. Work saved on a machine with
   `autocrlf=true` (the Windows default) and resumed on one without it, Linux say, shows the files that had CRLF as
   modified. Between machines that both have it, only real edits show.
-- **Windows:** a directory that a program is working in cannot be deleted, so leave a checkout before closing it;
-  if your shell is still inside, gitd says to delete what is left and close again. A `shallow.lock` left by a crashed git has to be removed by hand. A symbolic link or the
-  executable bit of a file not yet committed does not survive a `resume` there. Closing the console window
-  gives gitd only a few seconds, so what was done since the last automatic save stays in the checkout for `reap`.
+- **Windows junctions** are never followed: closing removes the junction and leaves what it points to, and files
+  behind one are not in any snapshot (`save` and `close` say so).
+- **Windows agents** installed by npm are `.cmd` files, which `cmd.exe` runs: an argument containing `& | < > ^ % !
+  "` or a line break is refused, so give such text to the agent in a file.
+- **Windows:** a checkout that a program is working in cannot be moved, so `close` keeps it whole; leave it and close
+  again. A lock file left by a crashed git has to be removed by hand. A symbolic link or the executable bit of a
+  file not yet committed does not survive a `resume` there. Closing the console window gives gitd only a few seconds,
+  so what was done since the last automatic save stays in the checkout for `reap`.
 
 ## Working on gitd
 
