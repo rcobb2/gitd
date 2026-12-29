@@ -1,6 +1,6 @@
 namespace gitd.cli_land
 
-priv const USAGE: str = "usage: gitd land <repo> <branch> [--onto <branch>] [--json]\n"
+priv const USAGE: str = "usage: gitd land <repo> <branch> [--onto <branch> [--create]] [--json]\n"
 
 priv fn refused(msg: str) -> gitd.Error { .Refused { msg: msg.clone() } }
 
@@ -62,7 +62,7 @@ priv fn merge(dir: str, base: git.Oid, source: git.Oid, branch: str, onto: str) 
     git.Oid.from_hex(std.bytes.of_str(hex).view_of())?
 }
 
-priv fn land(root: str, name: str, branch: str, onto: str) -> str
+priv fn land(root: str, name: str, branch: str, onto: str, create: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { gitd.Error, git.Error, std.sys.IoError } {
     if gitd.config.load(root)?.role != .Keeper { fail refused("run gitd land on the keeper") }
@@ -84,6 +84,10 @@ priv fn land(root: str, name: str, branch: str, onto: str) -> str
     if source.is_zero() { fail refused("branch $branch is missing on the keeper; push it first") }
     let base = tip(repo, target_ref)?
     let target = target_ref[11..target_ref.len()].clone()
+    // A new repository may land its first branch; elsewhere a missing target is a typing mistake.
+    if base.is_zero() && !onto.is_empty() && !create {
+        fail refused("there is no branch $target; add --create to make it")
+    }
     let next = merge(repo.common_dir, base, source, branch, target)?
     // Verify the candidate before taking the sync lock. Ref changes under the lock
     // still compare-and-swap against the exact tip used for the merge.
@@ -113,16 +117,19 @@ pub fn command(root: str, words: Vec<str>) -> u8
     }
     let positional: Vec<str> = []
     let json = false
-    for word in words { if word == "--json" { json = true } else { positional.push(word.clone()) } }
+    let create = false
+    for word in words {
+        match word { "--json" => json = true, "--create" => create = true, _ => positional.push(word.clone()) }
+    }
     let n = positional.len()
-    if n != 2 && (n != 4 || positional[2] != "--onto" || positional[3].is_empty()) {
+    if (n != 2 || create) && (n != 4 || positional[2] != "--onto" || positional[3].is_empty()) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     let onto = if n == 4 { positional[3].clone() } else { "" }
     try {
         let branch = positional[1].clone()
-        let target = land(root, positional[0], branch, onto)?
+        let target = land(root, positional[0], branch, onto, create)?
         let text = if json { "${std.json.encode(target)}\n" } else { "landed $branch onto $target\n" }
         std.sys.Stdio.write_out(text)?
         0

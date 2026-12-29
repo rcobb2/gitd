@@ -41,7 +41,8 @@ gitd worker resume project <worker>                       # pick it up again, he
 
 ## Finished work and `main`
 
-Nobody can delete a repo's default branch or force-push it, agents included. To take no direct pushes at all:
+A push can never delete a repo's default branch or rewrite its history, whoever sends it. The default is `main`,
+or the first branch you push; `gitd default project` shows it. To take no direct pushes at all:
 
 ```
 # ~/.gitd/config
@@ -51,11 +52,12 @@ protect.project = main,release/*      # or protect.* for every repo
 Finished branches then go in on purpose, as a fast-forward or a clean merge, never by force:
 
 ```sh
-gitd land project agent/laptop/tidy-dingo-ce822b/fix-the-parser      # --onto BRANCH for another target
+gitd land project agent/laptop/tidy-dingo-ce822b/fix-the-parser      # --onto BRANCH for another
 ```
 
 This prevents accidents, not malice: agents running as your own user can edit the config or the files. A real
-boundary needs a separate user or container for them. `unsafe-push.project = yes` lifts the rules on this machine.
+boundary needs a separate user or container for them. `unsafe-push.project = yes` lets this machine rewrite the
+default branch anyway (never delete it). A second keeper follows such a rewrite, so set it on neither or know why.
 
 ## For agents
 
@@ -115,6 +117,8 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 - Objects up to 128 MiB. Workers support submodules only partly and refuse sparse checkouts.
 - Checkouts, sync transport and publishing use your installed `git`. Serving clones, fetches and pushes is all Blood.
 - Do not run `git gc` or `git repack -d` by hand in a keeper's repo while gitd is running; it maintains them itself.
+- Pushes and fetches past 96 at once wait their turn. Clients that hang can hold those places for two minutes.
+- `gitd worker sweep` removes closed workers' leftovers; until you run it, shared stores only grow.
 - Maintenance never deletes unreachable objects, so disk space from deleted branches is not reclaimed.
 - The secret scanner matches patterns. It catches accidents, not someone trying to get past it.
 - Every approved machine is fully trusted with secrets.

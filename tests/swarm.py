@@ -42,7 +42,7 @@ class Trial:
                                f"tailnet_port = {tail}\nmaintenance = off\n")
         if protection:
             with self.config.open("a") as config:
-                config.write("protect.project = release/*\nprotect.* = locked\n")
+                config.write("protect.project = release/*,agent/*\nprotect.* = locked\n")
         self.gitd("init", "project")
         self.seed = directory / "seed"
         self.git("init", "-q", "-b", "main", self.seed)
@@ -133,7 +133,9 @@ class Trial:
         self.git("push", self.url, "HEAD:release/new", cwd=seed, error="gitd land")
         self.git("push", self.url, "HEAD:locked", cwd=seed, error="gitd land")
         self.git("push", "-q", self.url, "HEAD:topic", cwd=seed)
-        self.gitd("land", "project", "topic", "--onto", "release/new")
+        self.gitd("land", "project", "topic", "--onto", "release/new", error="there is no branch")
+        self.gitd("land", "project", "topic", "--onto", "release/new", "--create")
+        self.git("push", self.url, "HEAD:refs/heads/agent/a/b/c", cwd=seed)
         self.git("push", self.url, ":release/new", cwd=seed, error="gitd land")
         (seed / "common").write_text("first\n")
         self.git("commit", "-qam", "first", cwd=seed)

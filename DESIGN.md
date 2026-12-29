@@ -122,12 +122,18 @@ commutative, associative, and idempotent. No rule depends on age, connectivity, 
 ### Protected branches, land
 `receive.Policy.rejection` names why a ref may not change; `protect_default` guards the branch HEAD names against
 deletion and any update that does not descend from the old tip (`reach.descends_from`, in the quarantined store).
-`protect.<repo|*>` refuses every push to matching branches on both doors. `unsafe-push.<repo> = yes` lifts both, on
-the local door only. Sync, `publish` fetches and `land` do not go through `receive` and are not affected.
+`protect.<repo|*>` refuses every push to matching branches on both doors, `agent/*` excepted. `unsafe-push.<repo> =
+yes` lifts both on the local door, but never allows deletion. Sync, `publish` fetches and `land` do not go through
+`receive` and are not affected.
+
+HEAD decides which branch that is. A new repository says `main`; while that does not exist, a push, a sync round or a
+fetch from the followed remote calls `repo.adopt_head`: the other side's default, else main, master or the only
+branch. `agent/*` and `conflict/*` never count. HEAD is not replicated afterwards; `gitd default` sets it per keeper.
 
 `land` runs on the keeper: `merge-tree --write-tree` without a checkout, a connectivity check, then one
 compare-and-swap under the repo lane after checking that the source has not moved. It never forces.
 
+### upload, receive, serve
 Fetch, push and HTTP routing. `serve.App(Site { root, capability, door }, gates, stop)` is one `httpd.Handler`
 per listener. At startup `serve` removes the ref locks a killed server left (only those with a gitd witness).
 `tests/e2e.py` drives the built binary with stock git; every change must keep it passing. `tests/server.py`
@@ -137,8 +143,8 @@ covers the limits and upkeep below.
 `upload-pack` 2.56 does.
 
 #### Limits
-- Connections: 96 acceptors per listener. One tailnet machine holds at most 32, the local door 80; over that
-  the answer is 503 with `Retry-After`.
+- Connections: 96 acceptors per listener. One tailnet machine holds at most 32; over that the answer is 503 with
+  `Retry-After`. The local door has no share of its own: git does not retry a 503, so callers queue in the backlog.
 - Pack generation: clones take turns weighted by the repository's object count (room for 400k; each counts at
   least 100k), so four of an 80k repository run at once. Fetches of at most 2000 objects have 4 places of their
   own. A larger one found there starts over in the clone queue. The reply is written to a file in `gitd/tmp`

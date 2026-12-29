@@ -82,7 +82,8 @@ priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str, site: Site): git
             if !is_delete { return denied }
         }
         if !gitd.tailnet.may_update(caller, repo, name, is_delete, true) { return denied }
-        if name.starts_with("refs/heads/") && !(site.door == .Local && site.unsafe_push.contains(repo)) {
+        // Worker branches stay open, or a rule like `*` would stop workers from saving their work.
+        if name.starts_with("refs/heads/") && !name.starts_with("refs/heads/agent/") && !(site.door == .Local && site.unsafe_push.contains(repo)) {
             let branch = name[11..name.len()]
             for rule in site.protect {
                 if rule.repo != repo && rule.repo != "*" { continue }

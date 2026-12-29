@@ -3,6 +3,7 @@ namespace gitd
 priv const USAGE: str = """
 usage: gitd <command> [--root DIR]
 
+  default <repo> [branch]  show or set the branch a clone checks out
   init <repo>      create an empty repository
   repos [--json]   list repositories
   serve            run the server on this machine
@@ -53,6 +54,14 @@ pub fn main() -> u8 {
                     if a.words[1] == "help" { say(USAGE); return 0 }
                     gitd.repo.init(a.root, a.words[1])?
                     say("created ${a.words[1]}\n")
+                }
+                "default" => {
+                    let n = a.words.len()
+                    if n < 2 || n > 3 || a.words[n - 1].starts_with("-") { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    let repo = gitd.repo.open(a.root, a.words[1])?
+                    if n == 3 { gitd.repo.set_head(repo, "refs/heads/${a.words[2]}")? }
+                    let head = gitd.repo.head_of(repo)?
+                    say("${if head.starts_with("refs/heads/") { head[11..head.len()].clone() } else { "(detached)" }}\n")
                 }
                 "repos" => {
                     let json = a.words.len() == 2 && a.words[1] == "--json"
