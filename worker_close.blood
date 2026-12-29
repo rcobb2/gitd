@@ -95,9 +95,14 @@ fn precious_ignored(co: str, under: str, patterns: Vec<str>, mut dropped: Vec<st
         "--untracked-files=all", "--ignore-submodules=all",
     ])?
     let found: Vec<str> = Vec.new()
+    let ignored: Vec<str> = Vec.new()
     for entry in gitd.gitcmd.records(out.view_of()) {
-        if !entry.starts_with("!! ") { continue }
-        let path = entry[3..entry.len()].clone()
+        if entry.starts_with("!! ") { ignored.push(entry[3..entry.len()].clone()) }
+    }
+    let linked = junctions(co, ignored)
+    for path in ignored {
+        // Behind a junction: not part of this checkout, and closing leaves it alone.
+        if beneath(linked, path) { continue }
         if build_output(path) || discardable("$under$path", patterns) {
             dropped.push("$under$path")
             continue
@@ -178,13 +183,71 @@ fn step_out(ctx: Ctx, co: str) needs { std.sys.Fs, gitd.proc.Native } fails { st
     }
 }
 
-fn delete_leftover(ctx: Ctx, rec: Record) -> CloseResult
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
+// What deleting `dir`, left over from a removal, would lose: each file in it that is not what the
+// last snapshot holds. Build output and `discard.<repo>` paths aside.
+fn unsaved_in(ctx: Ctx, rec: Record, dir: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
 {
-    let co = checkout_path(ctx, rec)
-    step_out(ctx, co)?
-    make_removable(co)
-    std.sys.Fs.remove_tree(co)?
+    let parts = rec.last_state.split(" ")
+    if parts.len() < 4 { fail refused("there is no snapshot to compare $dir with: delete it by hand, then close again") }
+    let store = store_of(ctx, rec.repo)
+    let index = "$store/gitd-left-${hex(random(6)?.view_of())}"
+    defer drop_file(index)
+    let env: Vec<str> = ["GIT_DIR=$store", "GIT_WORK_TREE=$dir", "GIT_INDEX_FILE=$index"]
+    let _ = index_env(dir, env, ["read-tree", parts[3].clone()])?
+    // Fills in the stat cache, so that only files whose content differs are listed.
+    let _ = gitd.gitcmd.exec(dir, ["update-index", "-q", "--refresh"], env, gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    let listed = gitd.gitcmd.records(index_env(dir, env, ["diff-files", "-z", "--name-only", "--diff-filter=d"])?.view_of())
+    for path in gitd.gitcmd.records(index_env(dir, env, ["ls-files", "-z", "--others"])?.view_of()) { listed.push(path.clone()) }
+    let linked = junctions(dir, listed)
+    let patterns = discard_patterns(ctx, rec.repo)
+    let found: Vec<str> = Vec.new()
+    for path in listed {
+        if beneath(linked, path) || build_output(path) || discardable(path, patterns) { continue }
+        found.push(path.clone())
+    }
+    // A snapshot records only the commit of a nested repository, so its files cannot be compared.
+    for link in gitlinks(dir, env)? {
+        let sub = "$dir/${link.path}"
+        if std.sys.Fs.exists(sub)? && holds_files(sub)? { found.push("${link.path}/") }
+    }
+    found
+}
+
+fn index_env(dir: str, env: Vec<str>, args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    gitd.gitcmd.run(dir, args, env, gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+}
+
+// Deletes a checkout with our own walker: `git worktree remove` follows junctions on Windows and
+// empties what they point to. `remove_tree` unlinks every link and never enters one. Empty on
+// success.
+fn delete_tree(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    make_removable(dir)
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+    match done {
+        .Ok(_) => "",
+        .Err(e) => match e { std.sys.IoError { kind, path } => "${std.sys.io(kind, path)}" },
+    }
+}
+
+// Finishes a removal that stopped part way, if nothing would be lost by it.
+fn delete_leftover(ctx: Ctx, rec: Record, dir: str) -> CloseResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let unsaved = unsaved_in(ctx, rec, dir)?
+    if !unsaved.is_empty() {
+        let shown: Vec<str> = Vec.new()
+        for i in 0..(if unsaved.len() < 8 { unsaved.len() } else { 8 }) { shown.push(printable(unsaved[i])) }
+        let more = if unsaved.len() > shown.len() { " and ${unsaved.len() - shown.len()} more" } else { "" }
+        return kept(rec, "a removal stopped part way and $dir holds what the last snapshot does not: ${std.text.join(shown, ", ")}$more; move out what you want, delete that directory, then close again")
+    }
+    step_out(ctx, dir)?
+    let why = delete_tree(dir)
+    if !why.is_empty() { return kept(rec, "the keeper has the work, but $dir could not be deleted: delete it by hand, then close again\n$why") }
     remove_worker(ctx, rec)?
     let result = kept(rec, "")
     result.removed = true
@@ -253,28 +316,19 @@ fn left_on_keeper(rec: Record, extra: str) -> str {
     "on the keeper: ${rec.branch}; take it up with $how"
 }
 
-// Lock order is always worker, then store.
+// Lock order is always worker, then store. The checkout must be gone already.
 fn remove_worker(ctx: Ctx, rec: Record)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    let co = checkout_path(ctx, rec)
-    if std.sys.Fs.exists(co)? { make_removable(co) }
     std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec)? }?
 }
 
 fn remove_locked(ctx: Ctx, rec: Record)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let store = store_of(ctx, rec.repo)
-    let co = checkout_path(ctx, rec)
-    if std.sys.Fs.exists(co)? {
-        step_out(ctx, co)?
-        make_removable(co)
-        let _ = git(store, ["worktree", "remove", "--force", "--force", co.clone()])?
-    } else {
-        let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
-        let _ = git(store, ["worktree", "prune", "--expire=now"])?
-    }
+    let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", checkout_path(ctx, rec)])?
+    let _ = git(store, ["worktree", "prune", "--expire=now"])?
     let b = rec.branch.clone()
     let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/heads/$b"])?
     let _ = gitd.gitcmd.probe(store, ["update-ref", "-d", "refs/remotes/origin/$b"])?
@@ -299,7 +353,12 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
 {
     if alive(rec) { return kept(rec, "its process ${rec.pid} is still running") }
     let co = checkout_path(ctx, rec)
-    if rec.state == "closing" && cut_short(co, rec)? { return delete_leftover(ctx, rec)? }
+    let aside = removing_path(ctx, rec)
+    if std.sys.Fs.exists(aside)? {
+        if std.sys.Fs.exists(co)? { return kept(rec, "a removal left $aside, and $co is there too: move out what you want from one of them and delete it") }
+        return delete_leftover(ctx, rec, aside)?
+    }
+    if rec.state == "closing" && cut_short(co, rec)? { return delete_leftover(ctx, rec, co)? }
     rec.state = "saved"
     if !std.sys.Fs.exists(co)? {
         let pending = upload_pending(ctx, rec)?
@@ -365,20 +424,25 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     let notes = done.result.warnings.clone()
     for line in left.staying() { notes.push(line.clone()) }
     if !dropped.is_empty() { notes.push(build_note(co, dropped)) }
-    drop_stashes(co, left)?
     let extra = snapshot_extra(ctx, rec, done.snap)?
     // From here on the keeper is known to hold everything, so a removal cut short may be finished.
     rec.state = "closing"
     write_record(ctx, rec)?
-    let removed: Result<(), gitd.Error> = try {
-        try { remove_worker(ctx, rec)? } catch {
-            std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
-            e => fail e,
-        }
+    // Moved aside first: the checkout stays whole, or is visibly being removed.
+    step_out(ctx, co)?
+    let moved: Result<(), std.sys.IoError> = try std.sys.Fs.rename(co, aside)
+    if moved is .Err(e) {
+        rec.state = "saved"
+        write_record(ctx, rec)?
+        let why = match e { std.sys.IoError { kind, path } => "${std.sys.io(kind, path)}" }
+        return kept(rec, "the keeper has the work, but the checkout could not be moved, so nothing was deleted: is a program still using it? Close again when it is not\n$why")
     }
-    if removed is .Err(e) {
-        return kept(rec, "the keeper has the work, but the checkout could not be deleted: delete $co by hand, then close again\n${e.message()}")
+    drop_stashes(aside, left)?
+    let why = delete_tree(aside)
+    if !why.is_empty() {
+        return kept(rec, "the keeper has the work, but not all of the checkout could be deleted; the rest is in $aside: close again to finish\n$why")
     }
+    remove_worker(ctx, rec)?
     delete_branches(store_of(ctx, rec.repo), left)?
     let result = kept(rec, "")
     result.removed = true

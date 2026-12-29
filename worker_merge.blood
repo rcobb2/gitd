@@ -84,6 +84,9 @@ fn merge_in_checkout(co: str, tip: str, message: str) -> Merged
             "GIT_COMMITTER_EMAIL=gitd@localhost",
         ]
     }
+    let changed = gitd.gitcmd.run(co, ["diff", "--name-only", "-z", "--no-renames", "HEAD", tip.clone()], [], gitd.gitcmd.LOCAL_TIMEOUT_NS)?
+    let linked = junctions(co, gitd.gitcmd.records(changed.view_of()))
+    if !linked.is_empty() { return not_merged("$co/${linked[0]} is a junction and git would write through it: remove it first") }
     let args: Vec<str> = ["merge", "--quiet", "--no-edit", "-m", message.clone(), tip.clone()]
     let ran = gitd.gitcmd.exec(co, args, identity, gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
     if ran.code == 0 { return Merged { done: true, reason: "", conflicts: Vec.new() } }

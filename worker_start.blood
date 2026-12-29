@@ -114,7 +114,7 @@ struct NewCheckout { path: str, branch: str, oid: str, existing: bool = false }
 
 // Locked so that `git worktree prune`, run by an automatic gc, can never drop it.
 fn add_worktree(store: str, at: NewCheckout, flags: Vec<str>)
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
 {
     let NewCheckout { path, branch, oid, existing } = move at.clone()
     if !existing && oid.is_empty() { return add_unborn(store, path, branch)? }
@@ -134,7 +134,7 @@ fn add_worktree(store: str, at: NewCheckout, flags: Vec<str>)
 // A checkout of a branch with no commit yet. `worktree add --orphan` needs git 2.42, so: check
 // out a commit of the empty tree that nothing refers to, then move HEAD to the branch.
 fn add_unborn(store: str, path: str, branch: str)
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
 {
     let empty = git(store, [
         "-c", "user.name=gitd", "-c", "user.email=gitd@localhost", "commit-tree", "-m", "empty",
@@ -148,10 +148,12 @@ fn add_unborn(store: str, path: str, branch: str)
     let _ = git(path, ["symbolic-ref", "HEAD", "refs/heads/$branch"])?
 }
 
-fn discard_checkout(store: str, path: str, branch: str, keep_branch: bool) needs { std.sys.Env, std.sys.Process } {
+fn discard_checkout(store: str, path: str, branch: str, keep_branch: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     // Already failing: the first error is the one worth reporting.
     let _ = try gitd.gitcmd.probe(store, ["worktree", "unlock", path.clone()])
-    let _ = try gitd.gitcmd.probe(store, ["worktree", "remove", "--force", path.clone()])
+    // Not `git worktree remove`, which follows junctions on Windows.
+    let _ = try std.sys.Fs.remove_tree(path)
+    let _ = try gitd.gitcmd.probe(store, ["worktree", "prune", "--expire=now"])
     if keep_branch { return }
     let _ = try gitd.gitcmd.probe(store, ["branch", "--quiet", "-D", "--end-of-options", branch.clone()])
 }

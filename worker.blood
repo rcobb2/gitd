@@ -126,7 +126,7 @@ pub struct DeepenResult { worker: str, fetched: bool, commits: u64 }
 @derive(std.Json)
 pub struct SweepResult { repo: str, removed_refs: Vec<str> }
 
-struct Snapshot { head: str, head_ref: str, index_tree: str, work_tree: str, left: Vec<Left> = [] }
+struct Snapshot { head: str, head_ref: str, index_tree: str, work_tree: str, left: Vec<Left> = [], linked: Vec<str> = [] }
 
 struct RemoteRef { name: str, oid: str }
 struct Remote { default_branch: str, refs: Vec<RemoteRef> }
@@ -190,6 +190,10 @@ fn repo_dir(ctx: Ctx, repo: str) -> str { "${ctx.root}/work/$repo" }
 fn store_of(ctx: Ctx, repo: str) -> str { "${ctx.root}/work/$repo/store.git" }
 
 pub fn checkout_path(ctx: Ctx, rec: Record) -> str { "${ctx.root}/work/${rec.repo}/${rec.id}" }
+
+// Where a checkout is moved to be deleted, so that a removal that stops part way is never taken
+// for a checkout. Beside it, so that the rename stays on one file system.
+fn removing_path(ctx: Ctx, rec: Record) -> str { "${ctx.root}/work/${rec.repo}/.${rec.id}.removing" }
 
 fn record_path(ctx: Ctx, repo: str, id: str) -> str { "${ctx.root}/work/$repo/$id.json" }
 fn worker_lock(ctx: Ctx, rec: Record) -> str { "${ctx.root}/work/${rec.repo}/${rec.id}.lock" }

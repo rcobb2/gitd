@@ -735,7 +735,110 @@ def autocrlf_true():
         wk(B, "close", r["resumed"]["worker"]["id"])
     finally: config.unlink()
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config]
+def link_dir(kind, target, link):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "junction": import _winapi; _winapi.CreateJunction(str(target).replace("/", "\\"), str(link).replace("/", "\\"))
+    else: os.symlink(target, link, target_is_directory=True)
+
+def link_kinds():
+    if not WINDOWS: return ["symlink"]
+    try: os.symlink(TMP, TMP / "may-link", target_is_directory=True); os.rmdir(TMP / "may-link")
+    except OSError: print("     (no right to make directory symlinks here: junctions only)"); return ["junction"]
+    return ["junction", "symlink"]
+
+def links_out_of_the_checkout():
+    """Closing, reaping and closing after a run never delete or upload what a junction or symlink points to."""
+    outside = TMP / "outside"; kept = []
+    def links(co, tag):
+        (co / ".gitignore").write_text("node_modules/\ntarget/\n*.log\n")
+        for i, place in enumerate(["node_modules/dep", "plain/dir", "deep/a/b/c", "target/debug/x", "top"]):
+            for kind in link_kinds():
+                t = outside / f"{tag}-{kind}-{i}"; (t / "sub").mkdir(parents=True)
+                for f in (t / "keep.txt", t / "sub" / "more.log"): f.write_text("OUTSIDE-ONLY\n"); kept.append(f)
+                # A repository out there is not one that this checkout holds.
+                git("init", "-q", t / "repo"); (t / "repo" / "r").write_text("OUTSIDE-ONLY\n"); kept.append(t / "repo" / "r")
+                link_dir(kind, t, co / f"{place}-{kind}")
+        (co / "plain" / "mine.txt").write_text("mine\n"); (co / "plain" / "ro.txt").write_text("ro\n"); (co / "plain" / "ro.txt").chmod(0o444)
+    def intact(what):
+        gone = [str(f.relative_to(outside)) for f in kept if not (f.exists() and f.read_text() == "OUTSIDE-ONLY\n")]
+        assert not gone, (what, len(gone), gone[:6])
+        assert b"OUTSIDE-ONLY" not in run("git", "cat-file", "--batch-all-objects", "--batch", cwd=REPO).stdout, f"{what}: uploaded"
+    w = start(A, "--task", "links"); co = pathlib.Path(w["dir"]); links(co, "close")
+    wk(A, "save", w["worker"]["id"]); intact("save")
+    r = js(wk(A, "close", w["worker"]["id"], "--json", code=None)); intact("close")
+    assert r["removed"] and not co.exists(), r
+    assert show(saved(w["worker"]), "plain/mine.txt") == "mine"
+    if WINDOWS: assert any("junction" in n for n in r["notes"]), r
+    # A tracked directory replaced by a link: its files stay what they were.
+    w = start(A, "--task", "swap"); co = pathlib.Path(w["dir"]); (co / "tracked").mkdir(); (co / "tracked" / "t").write_text("t\n")
+    git("add", "-A", cwd=co); git("commit", "-qm", "tracked", cwd=co); shutil.rmtree(co / "tracked")
+    there = outside / "swapped"; there.mkdir(); (there / "t").write_text("OUTSIDE-ONLY\n"); kept.append(there / "t")
+    link_dir(link_kinds()[0], there, co / "tracked")
+    r = js(wk(A, "close", w["worker"]["id"], "--json", code=None)); intact("tracked directory replaced")
+    assert r["removed"], r
+    # Merging a child's work never writes through a link in the parent's checkout.
+    parent = start(A, "--task", "parent"); pco = pathlib.Path(parent["dir"]); parent = parent["worker"]["id"]
+    child = start(A, "--from", parent); cco = pathlib.Path(child["dir"]); child = child["worker"]["id"]
+    (cco / "vendor").mkdir(); (cco / "vendor" / "added.txt").write_text("child\n"); git("add", "-f", "vendor/added.txt", cwd=cco); git("commit", "-qm", "vendor", cwd=cco)
+    there = outside / "vendor"; there.mkdir(); (there / "lib.txt").write_text("OUTSIDE-ONLY\n"); kept.append(there / "lib.txt")
+    (pco / ".gitignore").write_text("vendor\n"); link_dir(link_kinds()[0], there, pco / "vendor")
+    r = js(wk(A, "finish", "--into-parent", "--json", cwd=cco, code=None)); intact("merge into parent")
+    assert not (there / "added.txt").exists(), ("merged through the link", r)
+    if WINDOWS: assert not r["merged"] and "junction" in r["reason"], r
+    for id in (child, parent): wk(A, "close", id, "--discard-ignored", code=None)
+    intact("closing the pair")
+
+def removal_fails_part_way():
+    """A removal that cannot finish never costs what was written since, whoever tries again."""
+    def blocked():
+        w = start(A, "--task", "stuck"); co = pathlib.Path(w["dir"]); (co / "u").write_text("u")
+        if WINDOWS:
+            # Python opens without sharing deletion, so neither this nor what holds it can go.
+            (co / "zz").mkdir(); (co / "zz" / "open").write_text("held"); held = open(co / "zz" / "open")
+            return w["worker"], co, held.close
+        # A directory that cannot be written to, and nothing to make it writable again.
+        (co / "ro").mkdir(); (co / "ro" / "f").write_text("f"); (co / "ro").chmod(0o555)
+        (BIN / "find").write_text("#!/bin/sh\nexit 0\n"); (BIN / "find").chmod(0o755)
+        def unblock():
+            (BIN / "find").unlink(missing_ok=True)
+            for d in co.parent.glob("*/ro"): d.chmod(0o755)
+        return w["worker"], co, unblock
+    def where(co, id):
+        found = [p for p in (co, co.parent / f".{id}.removing") if p.exists()]
+        assert len(found) == 1, found
+        return found[0]
+    # Nothing new: closing again finishes it.
+    w, co, unblock = blocked()
+    try: r = js(wk(A, "close", w["id"], "--json", code=1))
+    finally: unblock()
+    assert not r["removed"], r
+    wk(A, "close", w["id"]); assert not co.exists() and leftovers(A) == [] and show(saved(w), "u") == "u", leftovers(A)
+    # Something written since is never deleted.
+    w, co, unblock = blocked()
+    try:
+        r = js(wk(A, "close", w["id"], "--json", code=1))
+        left = where(co, w["id"])
+        if WINDOWS: assert left == co and (co / ".git").exists(), "the checkout was to be kept whole"
+        (left / "new.txt").write_text("written since")
+    finally: unblock()
+    left = where(co, w["id"])
+    for verb in (["reap"], ["close", w["id"]], ["close", w["id"]]):
+        wk(A, *verb, code=None)
+        assert (left / "new.txt").exists() or (on_keeper(saved(w)) and show(saved(w), "new.txt") == "written since"), verb
+    if left.exists():
+        r = js(wk(A, "close", w["id"], "--json", code=1)); assert str(left) in r["reason"].replace("\\", "/") and "new.txt" in r["reason"], r
+        shutil.rmtree(left); wk(A, "close", w["id"])
+    assert not co.exists() and leftovers(A) == [], leftovers(A)
+    # A removal by an older gitd that stopped after `.git` had gone.
+    w = start(A, "--task", "old"); co = pathlib.Path(w["dir"]); w = w["worker"]; (co / "u").write_text("u"); wk(A, "save", w["id"])
+    record = A / "work" / "proj" / f"{w['id']}.json"; data = json.loads(record.read_text()); data["state"] = "closing"; record.write_text(json.dumps(data))
+    (co / ".git").unlink(); (co / "new.txt").write_text("written since"); (co / "f0").write_text("changed since\n")
+    r = js(wk(A, "close", w["id"], "--json", code=1))
+    assert (co / "new.txt").read_text() == "written since" and "new.txt" in r["reason"] and "f0" in r["reason"], r
+    (co / "new.txt").unlink(); (co / "f0").write_text("0\n")
+    assert js(wk(A, "close", w["id"], "--json"))["removed"] and not co.exists()
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 NOT_ON_WINDOWS = {
