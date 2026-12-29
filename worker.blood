@@ -101,6 +101,8 @@ pub struct CloseResult {
     /// Stashes and side branches that exist only on this machine.
     local: Vec<str>,
     notes: Vec<str>,
+    /// One line on what a removed worker left on the keeper and how to take it up again.
+    keeper: str = "",
 }
 
 @derive(std.Json)
