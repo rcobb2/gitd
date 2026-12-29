@@ -1377,7 +1377,12 @@ priv fn local_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
                     let repo = gitd.repo.open(root, name)?
                     reconcile(repo, repo_lane(root, name), .None)?
                     if now >= expire { gitd.refs.expire_kept(repo, unix_now())? }
-                } catch { _ => { std.sys.Stdio.eprintln("gitd: cannot capture $name") } }
+                } catch {
+                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("gitd: cannot capture $name: $path: $kind") },
+                    gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.Corrupt { msg } =>
+                        { std.sys.Stdio.eprintln("gitd: cannot capture $name: $msg") },
+                    _ => { std.sys.Stdio.eprintln("gitd: cannot capture $name: unreadable refs or objects") },
+                }
             }
             if now >= expire { expire = now + 86_400 * SECOND }
         }
