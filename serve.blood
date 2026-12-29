@@ -10,6 +10,7 @@ pub enum Door { Local, Tailnet }
 // them all: one tailnet machine gets a share, and the local user (who has no one else to starve on
 // this door) most of them, keeping some free to say "busy". A keeper runs two such pools, and the
 // runtime has about 250 threads.
+priv const NOTICE_GAP: u64 = 500_000_000
 priv const ACCEPTORS: u64 = 96
 priv const LOCAL_CALLER_CAP: u64 = 80
 priv const MACHINE_CAP: u64 = 32
@@ -143,18 +144,21 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
     needs { gitd.In, gitd.Out, gitd.httpd.Response, std.sys.Fs, std.sys.Random, std.sys.Clock, gitd.upload.Turns }
     fails { gitd.Error, std.sys.IoError } {
     let .Some(who) = caller else { plain(403, "forbidden\n")?; return }
+    // The local port already grants everything a keeper may do. It only leaves gitd's own refs out of what
+    // ordinary clients see; another keeper that comes in over an SSH tunnel asks for them.
+    let peer = !who.local || only(req, gitd.sync.PEER_HEADER).is_some()
     if req.path == "/_gitd/repos" && req.method == "GET" {
-        repositories(site, who)?
+        repositories(site, who, peer)?
         return
     }
     if req.path == "/_gitd/notify" && req.method == "POST" {
-        notify(site, who, req, last_notice)?
+        notify(site, who, peer, req, last_notice)?
         return
     }
     let .Some(r) = route(req) else { plain(404, "not found\n")?; return }
     let secret = r.repo == gitd.sync.SECRET_ROUTE
     if secret {
-        if who.local || !(who.grants.find { g => g.access == .Keeper && g.repos.is_none() }).is_some() {
+        if !peer || !every_repo(who) {
             missing()?
             return
         }
@@ -164,7 +168,7 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
         else { try gitd.repo.open(site.root, r.repo) }
     let .Some(repo) = opened else { missing()?; return }
     gitd.httpd.Response.header("Cache-Control", "no-cache")?
-    let internal = gitd.tailnet.access_to(who, r.repo) == .Keeper && !who.local
+    let internal = gitd.tailnet.access_to(who, r.repo) == .Keeper && peer
     match r.endpoint {
         .Advertise { push } => {
             let kind = if push { "receive" } else { "upload" }
@@ -218,9 +222,14 @@ priv fn has_type(req: gitd.httpd.Request, kind: str) -> bool {
     (only(req, "content-type") ?? "") == "application/x-git-${kind}-pack-request"
 }
 
+/// A keeper for everything, so also for the encrypted secret store.
+priv fn every_repo(who: gitd.tailnet.Caller) -> bool {
+    who.local || who.grants.find { g => g.access == .Keeper && g.repos.is_none() }.is_some()
+}
+
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-priv fn repositories(site: Site, who: gitd.tailnet.Caller)
+priv fn repositories(site: Site, who: gitd.tailnet.Caller, peer: bool)
     needs { std.sys.Fs, gitd.Out, gitd.httpd.Response } fails { gitd.Error, std.sys.IoError } {
     if !who.local && who.access != .Keeper { missing()?; return }
     let repos = gitd.repo.list(site.root) catch {
@@ -229,7 +238,7 @@ priv fn repositories(site: Site, who: gitd.tailnet.Caller)
     }
     if repos.len() > gitd.sync.MAX_REPOS { plain(503, "repository list too large\n")?; return }
     gitd.httpd.Response.header("Content-Type", "text/plain; charset=utf-8")?
-    if !who.local && site.keeper && gitd.sync.running_name(site.root) is .Some(name) {
+    if peer && site.keeper && gitd.sync.running_name(site.root) is .Some(name) {
         gitd.httpd.Response.header("X-Gitd-Keeper", name)?
     }
     for name in repos {
@@ -237,9 +246,9 @@ priv fn repositories(site: Site, who: gitd.tailnet.Caller)
     }
 }
 
-priv fn notify(site: Site, who: gitd.tailnet.Caller, req: gitd.httpd.Request, last: std.sync.Atomic<u64>)
+priv fn notify(site: Site, who: gitd.tailnet.Caller, peer: bool, req: gitd.httpd.Request, last: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Clock, gitd.In, gitd.Out, gitd.httpd.Response } fails { std.sys.IoError } {
-    if !site.keeper || who.local || who.access != .Keeper { missing()?; return }
+    if !site.keeper || !peer || who.access != .Keeper { missing()?; return }
     if (only(req, "content-type") ?? "") != gitd.sync.NOTIFY_TYPE { plain(415, "wrong content type\n")?; return }
     let body = std.bytes.Bytes.new()
     while body.len() <= 302 {
@@ -247,16 +256,22 @@ priv fn notify(site: Site, who: gitd.tailnet.Caller, req: gitd.httpd.Request, la
     }
     let name = body.to_str() ?? ""
     if name == gitd.sync.SECRET_NOTICE {
-        if !(who.grants.find { g => g.access == .Keeper && g.repos.is_none() }).is_some() { missing()?; return }
+        if !every_repo(who) { missing()?; return }
     } else {
         if !gitd.repo.valid_name(name) { plain(400, "invalid repository name\n")?; return }
         if gitd.tailnet.access_to(who, name) != .Keeper { missing()?; return }
     }
-    let now = std.sys.Clock.now()
-    let last_at = std.sync.Atomic.load(last, .Acquire)
-    if (last_at == 0 || now >= last_at + 500_000_000) &&
-        std.sync.Atomic.compare_exchange(last, last_at, now, .AcqRel, .Acquire).1 {
-        gitd.sync.wake(site.root, name, false)?
+    // At most two rounds a second. A notice that comes too soon waits its turn: dropping it left the second of
+    // two quick pushes to the periodic round, 30 seconds later.
+    for _ in 0..8 {
+        let now = std.sys.Clock.now()
+        let last_at = std.sync.Atomic.load(last, .Acquire)
+        if last_at != 0 && now < last_at + NOTICE_GAP {
+            std.sys.Clock.sleep(std.time.Duration { ns: (last_at + NOTICE_GAP - now).to_i64() })
+        } else if std.sync.Atomic.compare_exchange(last, last_at, now, .AcqRel, .Acquire).1 {
+            gitd.sync.wake(site.root, name, false)?
+            break()
+        }
     }
     plain(200, "ok\n")?
 }

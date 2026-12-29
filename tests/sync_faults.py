@@ -764,6 +764,28 @@ def push_repairs_damage():
     converged("", ref)
 
 
+def linked_through_local_ports():
+    """Keepers joined by an SSH tunnel reach each other's local port, without Tailscale identity."""
+    a, b, base = pair("local")
+    class Plain:
+        def __init__(self, port): self.url = f"http://127.0.0.1:{port}"
+    for node, other in ((a, b), (b, a)):
+        node.configure({other.name: Plain(other.local)})
+    time.sleep(2)
+    for node, other in ((a, b), (b, a)):
+        tip = commit(base)
+        node.push(tip, "refs/heads/w")
+        converged(tip, "refs/heads/w", seconds=10)
+        git("push", "-q", other.url(), ":refs/heads/w", cwd=src)
+        wait(lambda: not node.ref("refs/heads/w"), 10)
+    # A server that is no keeper must not look like a healthy peer.
+    b.stop()
+    text = (b.root / "config").read_text()
+    (b.root / "config").write_text(text.replace("role = keeper", "role = worker"))
+    b.start()
+    wait(lambda: "does not answer as a keeper" in a.status(b.name)["error"], 45)
+
+
 def idle_keeper_is_cheap():
     """Rounds that find nothing new must not walk the whole history again (that took over 1000 ticks)."""
     a, b, base = pair("idle")
@@ -1084,7 +1106,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              revocations_pass_stalled_fetches,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
-             contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
+             contact_repairs_collision, ordinary_restore, torn_backup, linked_through_local_ports, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
              damaged_new_branch, damaged_moved_branch, damaged_history, damaged_empty_ref, damaged_tag,
              damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage,
              replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage, ages_out_fetch_temporaries,

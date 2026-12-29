@@ -112,6 +112,17 @@ def secret_store():
     for by in (W1, who("100.0.0.5", {"access": "keeper", "repos": ["*"]}), []): assert http_(info(route), by) == missing, by
     assert http_(info(route), [], host=(f"localhost:{LOCAL}",), at=LOCAL)[0] == 404
     assert http_(info(route, "receive"), KEEP2)[0] == 404; assert http_(f"/{route}/git-receive-pack", KEEP2 + [("Content-Type", "application/x-git-receive-pack-request")], "POST", b"0000")[0] == 404
+def a_keeper_on_the_local_port():
+    """Another keeper over an SSH tunnel says so with a header; ordinary local clients see nothing internal."""
+    here, link = (f"localhost:{LOCAL}",), [("X-Gitd-Peer", "1")]; local = f"http://localhost:{LOCAL}/a"
+    import re; route = re.search(r'SECRET_ROUTE: str = "([^"]+)"', (pathlib.Path(__file__).resolve().parent.parent / "sync.blood").read_text())[1]
+    assert "refs/gitd/state" in git("-c", "http.extraHeader=X-Gitd-Peer: 1", "ls-remote", local) and "refs/gitd" not in git("ls-remote", local)
+    n = [("Content-Type", "application/x-gitd-notify")]
+    assert http_("/_gitd/notify", link + n, "POST", b"a", host=here, at=LOCAL)[0] == 200
+    for host in (("evil.example",), (OWN,)): assert http_("/_gitd/repos", link, host=host, at=LOCAL)[0] in (400, 403), host
+    # On the tailnet port the header gives nothing.
+    assert "refs/gitd" not in git("ls-remote", URL, by=W1 + link); assert http_("/_gitd/repos", W1 + link)[0] == 404; assert http_("/_gitd/notify", W1 + link + n, "POST", b"a")[0] == 404
+    assert http_(info(route), W1 + link)[0] == 404; assert http_(info(route, "receive"), link, host=here, at=LOCAL)[0] == 404
 def keeper_may_do_the_rest():
     git("push", "-f", URL, "HEAD~1:refs/heads/main", "HEAD:refs/heads/agent/w1/z", "HEAD:refs/tags/v3", cwd=WORK, by=KEEP2); assert "refs/tags/v3" in refs()
     refused(KEEP2, "HEAD:refs/heads/conflict/keep2/main")
@@ -128,7 +139,7 @@ try:
     git("tag", "v1", cwd=WORK); git("push", "-q", url, "main", "v1", cwd=WORK)
     git("commit", "-q", "--allow-empty", "--amend", "-m", "again", cwd=WORK); git("push", "-qf", url, "main", cwd=WORK)
     for f in (host_must_be_ours, worker_branches, mixed_push_moves_only_the_allowed_branch, shared_machine_cannot_pose_as_ours, unknown_machine_reads_but_never_writes, broken_grants_give_nothing,
-              read_only, hidden_repos_look_missing, internal_refs, keeper_endpoints, secret_store, keeper_may_do_the_rest): check(f)
+              read_only, hidden_repos_look_missing, internal_refs, keeper_endpoints, secret_store, a_keeper_on_the_local_port, keeper_may_do_the_rest): check(f)
     assert server.poll() is None, "server died"; print(f"{passed} passed")
 finally:
     server.terminate(); server.wait(10); shutil.rmtree(TMP, ignore_errors=True) if not os.environ.get("KEEP") else print(TMP)

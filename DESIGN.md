@@ -109,7 +109,9 @@ commutative, associative, and idempotent. No rule depends on age, connectivity, 
 `config` parses `<root>/config`. Rules for whoever wires them to `httpd`:
 
 - Local port: `local_caller()`, and **reject any `Host` that is not localhost/127.0.0.1/[::1]**. Without this a web
-  page using DNS rebinding could act as the local user.
+  page using DNS rebinding could act as the local user. Local clients do not see `refs/gitd/`, the secret store or
+  `notify`, except with the header `X-Gitd-Peer`, which keepers send: that is how two keepers joined by an SSH
+  tunnel sync. It adds no authority, since the local port may already do everything.
 - Tailnet port: `caller_from_headers`. A repeated `X-Forwarded-For` or `Tailscale-App-Capabilities` header counts
   as absent. (serve replaces both, so a client cannot supply them; checked in Tailscale 1.104.7 `serve.go`.)
 - Pass repo names without `.git`. Peer URLs use MagicDNS names, because serve routes by `Host`.

@@ -8,6 +8,8 @@ pub const SECRET_NOTICE: str = ".secrets"
 pub const NOTIFY_TYPE: str = "application/x-gitd-notify"
 priv const MAX_PEERS: u64 = 32
 pub const MAX_REPOS: u64 = 4096
+/// Sent on every request to another keeper (lower case, as the server looks it up).
+pub const PEER_HEADER: str = "x-gitd-peer"
 priv const MAX_LIST: u64 = 2 * 1024 * 1024
 priv const MAX_JOURNAL: u64 = 96 * 1024 * 1024
 priv const SECOND: u64 = 1_000_000_000
@@ -925,7 +927,8 @@ priv fn peer_url(peer: gitd.config.Peer, suffix: str) -> str {
 priv fn control(peer: gitd.config.Peer, path: str, body: Option<str>, include_headers: bool = false) -> str
     needs { std.sys.Process } fails { gitd.Error, std.sys.IoError } {
     let cmd = std.sys.command("curl")
-    cmd.args = ["-q", "--silent", "--fail", "--max-time", "5", "--max-filesize", "2097152", "--proto", "=http,https"]
+    cmd.args = ["-q", "--silent", "--fail", "--max-time", "5", "--max-filesize", "2097152", "--proto", "=http,https",
+        "--header", "$PEER_HEADER: 1"]
     if include_headers {
         cmd.args.push("--include")
         cmd.args.push("--header")
@@ -949,6 +952,7 @@ priv fn network_options(args: Vec<str>, pack: bool) -> Vec<str> {
         "-c", "http.followRedirects=false", "-c", "protocol.allow=never",
         "-c", "protocol.http.allow=always", "-c", "protocol.https.allow=always",
         "-c", "fetch.fsckObjects=true", "-c", "core.fsync=objects,reference",
+        "-c", "http.extraHeader=$PEER_HEADER: 1",
     ]
     if pack {
         // Upload-pack spools the response before sending it; allow time to queue and build it.
@@ -1188,10 +1192,14 @@ priv fn repo_list_body(listed: str, own: str) -> Option<str> fails { gitd.Error 
     let boundary = listed.find("\r\n\r\n") catch { _ => fail refusal("invalid peer repository list") }
     let headers = listed[0..boundary].clone()
     let identity = "x-gitd-keeper:"
+    let named = false
     for header in headers.lines() {
-        if std.text.ascii_lower_str(header).starts_with(identity) &&
-            header[identity.len()..header.len()].trim() == own { return .None }
+        if !std.text.ascii_lower_str(header).starts_with(identity) { continue }
+        named = true
+        if header[identity.len()..header.len()].trim() == own { return .None }
     }
+    // Without its name it will not send its sync state either, and nothing it holds would ever be applied.
+    if !named { fail refusal("the peer does not answer as a keeper: is it running gitd serve with role = keeper?") }
     .Some(listed[boundary + 4..listed.len()].clone())
 }
 
@@ -1199,7 +1207,11 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slot
     stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
     let listed = control(peer, "_gitd/repos", .None, true)?
-    let .Some(body) = repo_list_body(listed, node.name())? else {
+    let answered = try { repo_list_body(listed, node.name())? } catch {
+        gitd.Error.Refused { msg } => { retries = []; return msg.clone() },
+        e => fail e,
+    }
+    let .Some(body) = answered else {
         retries = []
         return "duplicate keeper display name: ${node.name()}"
     }
