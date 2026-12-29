@@ -529,6 +529,12 @@ def stale_shallow_lock():
     busy.stdin.close(); busy.wait(10)
     assert "6 commits" in wk(C, "history", w["id"]).out and not lock.exists()
     wk(C, "close", w["id"])
+    # One of our own, left by a gitd that was killed, is known by its second name and goes at once.
+    ours = store / "gitd-shallow"; ours.write_text(""); os.link(ours, lock)
+    with_lock = start(C, "--task", "again", "--history", "2")["worker"]; assert not lock.exists() and not ours.exists()
+    # An agent killed inside git leaves its lock too: `run` goes on in the same checkout.
+    r = js(wk(C, "run", with_lock["id"], "--json", "--", "sh", "-c", "echo 2 > again; git add again; git commit -qm again"))
+    assert r["close"]["removed"] and show(with_lock["branch"], "again") == "2", r
 
 def add_fails():
     w = start(A, "--task", "big")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())

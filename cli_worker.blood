@@ -8,6 +8,7 @@ usage: gitd worker <command> [--json] [--root DIR]
       --branch NAME   create exactly this new branch instead of agent/<machine>/<id>/<topic>
   open <repo> <branch> [-- cmd args...]      work on an existing branch
   resume <repo> <worker|branch> [-- cmd ...] take over saved work, here or from another machine
+  run <worker> -- cmd args...                go on in a checkout that is still here
       with a command: [--secret NAME]... [--no-mask] [--autosave SECS (default 120, 0 = off)]
   save [worker] [--note T] [--allow-secrets]
   note [worker] [--set T]                    read or leave a handoff note
@@ -317,6 +318,18 @@ fn resume(root: str, words: Vec<str>) -> u8
     0
 }
 
+/// Runs a command in an existing checkout, then saves and closes it.
+fn run_here(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let .Some(w) = parse(words, Spec { values: ["--secret", "--autosave"], switches: ["--no-mask"] }) else { return usage() }
+    let .Some(how) = launch_options(w) else { return usage() }
+    if w.args.len() != 1 || w.run.is_empty() { return usage() }
+    let (ctx, rec) = reached(root, w)?
+    launch(ctx, gitd.worker.idle_worker(ctx, rec.id)?, w, how)?
+}
+
 fn close_flags() -> Vec<str> { ["--allow-secrets", "--discard-ignored", "--discard-local"] }
 
 fn close_options(w: Words) -> gitd.worker.CloseOpts {
@@ -468,6 +481,7 @@ fn dispatch(root: str, verb: str, rest: Vec<str>) -> u8
         "start" => create(root, rest, false)?,
         "open" => create(root, rest, true)?,
         "resume" => resume(root, rest)?,
+        "run" => run_here(root, rest)?,
         "save" => save(root, rest)?,
         "note" => note(root, rest)?,
         "close" => close(root, rest, false)?,

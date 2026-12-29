@@ -282,7 +282,10 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
 {
-    if alive(rec) { return kept(rec, "its process ${rec.pid} is still running") }
+    if alive(rec) {
+        let pid = if lives(rec.pid, rec.pid_start) { rec.pid } else { rec.agent }
+        return kept(rec, "its process $pid is still running")
+    }
     let co = checkout_path(ctx, rec)
     if rec.state == "closing" && cut_short(co, rec)? { return delete_leftover(ctx, rec)? }
     rec.state = "saved"
@@ -390,6 +393,18 @@ pub fn close(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
             e => kept(rec, e.message()),
         }
     }?
+}
+
+/// Drops the index lock of a git that was killed in the checkout, unless one is at work there.
+/// Whether there was one to drop.
+pub fn unlock_index(ctx: Ctx, worker: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let co = checkout_path(ctx, find(ctx, worker)?)
+    let lock = "${checkout_gitdir(co)?}/index.lock"
+    if !std.sys.Fs.exists(lock)? { return false }
+    drop_stale_lock(co, lock, false)?
+    !std.sys.Fs.exists(lock)?
 }
 
 /// `close` under the name an agent runner uses when its task ends.
