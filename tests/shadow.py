@@ -222,7 +222,12 @@ def load_fault_library():
         static int arm(const char *path) {
             const char *match = getenv("SHADOW_FAULT_MATCH");
             const char *mode = getenv("SHADOW_FAULT_MODE");
-            if (!match || !mode || !strstr(path, match)) return 0;
+            const char *at = match ? strstr(path, match) : NULL;
+            if (!at || !mode) return 0;
+            if (getenv("SHADOW_FAULT_TIME")) {
+                const char *suffix = at + strlen(match);
+                if (!*suffix || suffix[strspn(suffix, "0123456789-")]) return 0;
+            }
             if (!strcmp(mode, "full")) { errno = ENOSPC; return -1; }
             if (!strcmp(mode, "before")) kill(getpid(), SIGKILL);
             return 1;
@@ -314,11 +319,12 @@ def interrupted_updates():
         ("before transfer", "probe", "after"),
         ("after objects before an archive ref", "/refs/shadow/history/", "before"),
         ("after an archive ref before acknowledgment", "/refs/shadow/history/", "after"),
+        ("after publishing the checksum", "/gitd/shadow-checkpoints/.hashes/", "after"),
         ("before publishing the checkpoint", "/gitd/shadow-checkpoints/", "before"),
         ("after publishing the checkpoint", "/gitd/shadow-checkpoints/", "after"),
     ):
-        tip = commit(base)
         middle = commit(base)
+        tip = commit(middle)
         node.stop()
         detached = node.archive.with_suffix(".detached")
         node.archive.rename(detached)
@@ -336,7 +342,10 @@ def interrupted_updates():
             anchor = next(line.split()[1] for line in queued.splitlines() if line.startswith(middle + " "))
             stamp = anchor.split("/")[3]
             match = f"/{stamp}/heads/main"
-        crashed = update(node, extra=fault(match, mode), ok=None)
+        failure = fault(match, mode)
+        if "publishing" in phase:
+            failure["SHADOW_FAULT_TIME"] = "1"
+        crashed = update(node, extra=failure, ok=None)
         assert crashed.returncode == -signal.SIGKILL, (phase, crashed)
         cli(node, "shadow", "check")
         update(node)
@@ -359,6 +368,7 @@ def destination_changed():
 def historical_interval():
     node = provision("interval")
     a, b, c = commit(), commit(), commit()
+    node.push(a)
     node.push(a, "refs/heads/work")
     wait(lambda: any(row[1] == a for row in entries(node, "work")))
     detached = node.archive.with_suffix(".offline")
@@ -378,7 +388,9 @@ def historical_interval():
 def timeline_model():
     rng = random.Random(143)
     node = provision("timeline")
-    live = {}
+    main = commit()
+    node.push(main)
+    live = {"refs/heads/main": main}
     points = []
     refs = ["refs/heads/work", "refs/heads/side", "refs/heads/never"]
 
@@ -526,20 +538,22 @@ def corrupt_checkpoint_fallback():
             broken.unlink()
         else:
             broken.write_bytes(original)
-            # Unrelated previous tip and required objects remain readable.
-            packs = bare / "objects/pack"
-            for pack in packs.glob("*.pack"):
-                if latest in git("verify-pack", "-v", pack.with_suffix(".idx"), cwd=bare):
-                    pack.rename(pack.with_suffix(".hidden"))
-                    break
-            else:
-                raise AssertionError("latest object was not found in archive packs")
+            # The older tip's objects remain readable. Small Git transfers
+            # may unpack loose, or leave a pack depending on Git configuration.
+            missing = object_path(bare, latest)
+            if not missing.exists():
+                missing = next(pack for pack in (bare / "objects/pack").glob("*.pack")
+                               if latest in git("verify-pack", "-v", pack.with_suffix(".idx"), cwd=bare))
+            saved = missing.with_name(missing.name + ".hidden")
+            missing.rename(saved)
+            git("cat-file", "-e", latest, cwd=bare, ok=False)
+            git("cat-file", "-e", older, cwd=bare)
         lost = Keeper(f"fallback-{damage}")
         lost.root.rmdir()
         result = cli(lost, "shadow", "restore", "project", "--from", node.archive, ok=False)
         assert broken.name in result.stderr and "skipped" in result.stderr, result
         assert lost.ref() == older
-    pack.with_suffix(".hidden").rename(pack)
+    saved.rename(missing)
     original = broken.read_bytes()
     broken.unlink()
     cli(node, "shadow", "check", ok=False)
@@ -599,7 +613,8 @@ def symlinked_repos():
     checkpoint(node, {"refs/heads/main": base})
     hidden = node.archive.with_suffix(".offline")
     node.archive.rename(hidden)
-    pending, newest = commit(base), commit(base)
+    pending = commit(base)
+    newest = commit(pending)
     node.push(pending)
     node.push(newest)
     node.stop()
