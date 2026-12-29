@@ -5,6 +5,7 @@ const USAGE: str = """
 usage: gitd worker <command> [--json] [--root DIR]
 
   start <repo> [--task T] [--base B] [--name N] [--from WORKER] [--history N] [-- cmd args...]
+      --branch NAME   create exactly this new branch instead of agent/<machine>/<id>/<topic>
   open <repo> <branch> [-- cmd args...]      work on an existing branch
   resume <repo> <worker|branch> [-- cmd ...] take over saved work, here or from another machine
       with a command: [--secret NAME]... [--no-mask] [--autosave SECS (default 120, 0 = off)]
@@ -259,7 +260,7 @@ fn create(root: str, words: Vec<str>, opening: bool) -> u8
     let values: Vec<str> = if opening {
         ["--task", "--history", "--secret", "--autosave"]
     } else {
-        ["--task", "--history", "--secret", "--autosave", "--base", "--name", "--from"]
+        ["--task", "--history", "--secret", "--autosave", "--base", "--name", "--from", "--branch"]
     }
     let .Some(w) = parse(words, Spec { values, switches: ["--no-mask"] }) else { return usage() }
     let .Some(how) = launch_options(w) else { return usage() }
@@ -274,7 +275,7 @@ fn create(root: str, words: Vec<str>, opening: bool) -> u8
     let from = w.value("--from")
     let rec = gitd.worker.start(ctx, w.args[0], gitd.worker.StartOpts {
         task: w.value("--task"), base: w.value("--base"), name: w.value("--name"), from_worker: from,
-        open: if opening { w.args[1].clone() } else { "" }, history,
+        open: if opening { w.args[1].clone() } else { "" }, branch: w.value("--branch"), history,
     })?
     // Started from inside another worker's command: that command's values are in our environment.
     if std.sys.Env.var("GITD_WORKER") is .Some(parent) {

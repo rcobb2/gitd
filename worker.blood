@@ -38,6 +38,8 @@ pub struct StartOpts {
     name: str = "",
     /// An existing branch to work on, instead of a new one.
     open: str = "",
+    /// The exact name of the new branch, instead of one under `agent/`.
+    branch: str = "",
     /// Commits of the base branch to download; 0 means all.
     history: u64 = 1,
 }

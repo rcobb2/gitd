@@ -270,7 +270,13 @@ fn push(store: str, url: str, flags: Vec<str>, spec: str) -> Option<str>
     args.push(spec.clone())
     let done = gitd.gitcmd.exec(store, args, [], gitd.gitcmd.NETWORK_TIMEOUT_NS, 0)?
     if done.code == 0 { return .None }
-    .Some(gitd.gitcmd.failure(args, done).message())
+    let why = gitd.gitcmd.failure(args, done).message()
+    // `--porcelain` puts what the keeper answered for the ref on stdout.
+    for line in std.sys.decode_utf8_lossy(done.stdout).lines() {
+        let parts = line.split("\t")
+        if parts.len() == 3 && parts[0] == "!" { why.push("\n${parts[2]}") }
+    }
+    .Some(why)
 }
 
 /// Puts the worker branch on the keeper. It is overwritten only when the keeper still has what

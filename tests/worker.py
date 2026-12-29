@@ -327,6 +327,29 @@ def opened():
     assert "looks like a secret" in r.err and "branch side" in r.err and "discard" in r.err, r.err
     w = ps(A)[0]; wk(A, "close", w["id"], code=1); wk(A, "close", w["id"], "--discard-local"); assert leftovers(A) == []
 
+def named_branch():
+    """--branch makes exactly that new branch, and the worker behaves like one on a shared branch."""
+    w = start(A, "--branch", "team/fix-1", "--task", "named")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    assert w["branch"] == "team/fix-1" and git("symbolic-ref", "--short", "HEAD", cwd=co) == "team/fix-1"
+    for name, why in (("team/fix-1", "already has a branch"), ("main", "already has a branch"), ("team", "could not create"), ("agent/alpha/x/y", "invalid name"), ("a..b", "invalid name"), ("team/_saved", "invalid name")):
+        before = leftovers(A); r = wk(A, "start", "proj", "--branch", name, code=1); assert why in r.err, (name, r.err); assert leftovers(A) == before
+    config = (KEEPER / "config").read_text(); (KEEPER / "config").write_text(config + "protect.proj = release/*\n"); stop(); serve()
+    try:
+        r = wk(A, "start", "proj", "--branch", "release/9", code=1); assert "could not create" in r.err and "protected" in r.err, r.err
+        assert not git("for-each-ref", "refs/heads/release", cwd=REPO)
+    finally: (KEEPER / "config").write_text(config); stop(); serve()
+    (co / "one").write_text("1\n"); git("add", "one", cwd=co); git("commit", "-qm", "one", cwd=co); (co / "loose").write_text("l\n")
+    saved = js(wk(A, "save", w["id"], "--json")); assert saved["branch_pushed"] and show("refs/heads/team/fix-1", "one") == "1"
+    r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and w["id"] in r["keeper"], r
+    back = js(wk(B, "resume", "proj", w["id"], "--json")); co = pathlib.Path(back["dir"])
+    assert back["resumed"]["worker"]["branch"] == "team/fix-1" and (co / "loose").read_text() == "l\n"
+    git("add", "loose", cwd=co); git("commit", "-qm", "two", cwd=co); wk(B, "close", co.name)
+    assert show("refs/heads/team/fix-1", "loose") == "l" and leftovers(B) == []
+    wk(A, "start", "proj", "--branch", "team/run", "--", "sh", "-c", "echo r > r; git add r; git commit -qm r; test \"$GITD_BRANCH\" = team/run")
+    assert show("refs/heads/team/run", "r") == "r" and leftovers(A) == []
+    racing = [spawn(GITD, "--root", A, "worker", "start", "proj", "--branch", "team/race", "--", "sleep", "1") for _ in range(4)]
+    assert sorted(p.wait(60) for p in racing) == [0, 1, 1, 1] and leftovers(A) == []
+
 def held(co, root=A, **expect):
     r = js(wk(root, "close", co.name, "--json", code=1))
     assert not r["removed"] and co.exists(), r
@@ -591,7 +614,7 @@ def saved_refs_side_branch():
     r = wk(B, "resume", "proj", w["id"], code=1); assert w["branch"] in r.err and side in r.err, r.err
     assert taken(w["branch"]) == ("topic", head) and taken(side) == ("zz-experiment", base)
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, named_branch, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
 passed, failed, skipped = 0, [], []
 try:
     setup()
