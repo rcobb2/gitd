@@ -199,6 +199,19 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   Git even with this option, so sync stages that peer's retry in a different namespace. Publishing
   and worker fetches also use the connectivity retry; an unreadable destination in their own
   caches still needs repair. Git's repack is separate and can still fail until broken refs are fixed.
+- If a peer advertises a tip we hold incompletely, sync can fetch that specific object and its
+  history again with `--refetch`, even when an ordinary fetch mistakenly treated our tip as
+  complete. The keeper makes at most one repair fetch per repository and peer per hour.
+  If repair is still pending, it can skip those tips on retry and negotiate from a healthy tip,
+  while still taking in the peer's whole state and fetching its unrelated refs.
+- `Everything up-to-date` can mean the damaged ref already advertises the pushed ID; no objects
+  are sent. `missing necessary objects` can mean a push relied on history the keeper is missing.
+  When another keeper has a complete copy, let sync repair it and retry. To repair directly, fetch
+  the affected object without updating refs:
+  `git -C <bare-repo> -c fetch.hideRefs=refs/ fetch --refetch --no-tags --no-write-fetch-head <healthy-peer-url> <oid>`.
+  For an unreadable ref file itself, restore a valid ref file on the keeper before retrying.
+- `gitd sync status` includes the last failed repack and the damaged refs found when it failed,
+  including missing ancestors. A successful repack clears that report.
 - Under the repository lock, capture edits against the last applied view before merging. Anchor complete
   tips and save a durable journal before changing refs by compare-and-swap, keeping replaced tips under
   `refs/gitd/kept/`. Replay records racing edits against the pre-merge state. The durable state blob and

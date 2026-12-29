@@ -12,12 +12,16 @@ priv struct Held {
 priv struct Blocked { repo: str, r#ref: str, reason: str }
 
 @derive(std.Json)
+priv struct Maintenance { repo: str, reason: str, refs: Vec<str> }
+
+@derive(std.Json)
 priv struct Status {
     role: str
     node: str
     running: bool
     held: Vec<Held>
     blocked: Vec<Blocked>
+    maintenance: Vec<Maintenance>
     peers: Vec<gitd.sync.PeerStatus>
 }
 
@@ -55,10 +59,12 @@ pub fn command(root: str, words: Vec<str>) -> u8
                 let up = running(root)?
                 let held: Vec<Held> = []
                 let blocked: Vec<Blocked> = []
-                if args[0] == "status" { ref_status(root, mut held, mut blocked)? }
+                let maintenance: Vec<Maintenance> = []
+                if args[0] == "status" { ref_status(root, mut held, mut blocked, mut maintenance)? }
                 if json {
                     let text = if args[0] == "peers" { std.json.encode(peers) }
-                        else { std.json.encode(Status { role, node, running: up, held: move held, blocked: move blocked, peers: peers.clone() }) }
+                        else { std.json.encode(Status { role, node, running: up, held: move held, blocked: move blocked,
+                            maintenance: move maintenance, peers: peers.clone() }) }
                     std.sys.Stdio.write_out("$text\n")?
                 } else {
                     if args[0] == "status" {
@@ -69,6 +75,10 @@ pub fn command(root: str, words: Vec<str>) -> u8
                             std.sys.Stdio.eprintln("held back\t${h.repo}\t$name")
                         }
                         for b in blocked { std.sys.Stdio.eprintln("${b.reason}\t${b.repo}\t${b.r#ref}") }
+                        for m in maintenance {
+                            std.sys.Stdio.eprintln("maintenance failed\t${m.repo}\t${m.reason}")
+                            for name in m.refs { std.sys.Stdio.eprintln("damaged ref\t${m.repo}\t$name") }
+                        }
                     }
                     for p in peers {
                         let last = if p.last_ok == 0 { "never" } else { "${p.last_ok}" }
@@ -98,7 +108,7 @@ priv fn running(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
     false
 }
 
-priv fn ref_status(root: str, mut held: Vec<Held>, mut blocked: Vec<Blocked>)
+priv fn ref_status(root: str, mut held: Vec<Held>, mut blocked: Vec<Blocked>, mut maintenance: Vec<Maintenance>)
     needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
     if !std.sys.Fs.exists("$root/repos")? { return }
     let repos: Option<Vec<str>> = try gitd.repo.list(root)
@@ -107,6 +117,9 @@ priv fn ref_status(root: str, mut held: Vec<Held>, mut blocked: Vec<Blocked>)
         for name in gitd.sync.held_refs(root, repo)? { held.push(Held { repo: repo.clone(), r#ref: name.clone() }) }
         for item in gitd.sync.blocked_refs(root, repo)? {
             blocked.push(Blocked { repo: repo.clone(), r#ref: item.name.clone(), reason: item.reason.clone() })
+        }
+        if gitd.maintain.problem(root, repo)? is .Some(report) {
+            maintenance.push(Maintenance { repo: repo.clone(), reason: report.reason.clone(), refs: report.refs.clone() })
         }
     }
 }

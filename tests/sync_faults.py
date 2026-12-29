@@ -812,6 +812,124 @@ def push_refused_while_recovery_fails():
     a.push(commit(base), "refs/heads/two")
 
 
+def replay_damaged_deletion():
+    a, b, base = pair("lost-journal-objects")
+    ref = "refs/heads/w"
+    old = commit(base)
+    a.push(old, ref)
+    converged(old, ref)
+    captured(b, ref, old)
+    b.stop()
+    before = sync_state(b)
+    applied = commit(old)
+    a.push(applied, ref)
+    captured(a, ref, applied)
+    (b.bare() / "gitd/sync-journal").write_text(json.dumps({
+        "base": before + "\n", "state": sync_state(a) + "\n",
+        "view": [{"name": "refs/heads/main", "oid": base}, {"name": ref, "oid": applied}],
+        "changes": [{"name": ref, "old": old, "new": applied}], "finish": False,
+    }))
+    loose_ref(b, ref, applied + "\n")
+    a.push("", ref)
+    captured(a, ref, "-")
+    a.now()
+    wait(lambda: not a.ref(f"refs/gitd/tips/{applied}"))
+    b.start()
+    b.now()
+    wait(lambda: blocked_damage(b, ref))
+    captured(b, ref, "-")
+    restore_objects(b, applied)
+    converged("", ref)
+    captured(a, ref, "-")
+    assert not blocked_damage(b, ref)
+
+
+def refetch_missing_parent():
+    a, b, base = pair("refetch")
+    ref = "refs/heads/w"
+    old = commit(base)
+    a.push(old, ref)
+    converged(old, ref)
+    b.stop()
+    parent = commit(old)
+    tip = commit(parent)
+    assert git("hash-object", "-t", "commit", "-w", "--stdin", cwd=b.bare(),
+               inp=(git("cat-file", "commit", tip, cwd=src) + "\n").encode()) == tip
+    loose_ref(b, ref, tip + "\n")
+    a.push(tip, ref)
+    captured(a, ref, tip)
+    turn(False)
+    b.start()
+    same = subprocess.run(["git", "push", b.url(), f"{tip}:{ref}"], cwd=src, env=env,
+                          capture_output=True, timeout=30)
+    assert same.returncode == 0 and b"Everything up-to-date" in same.stderr, same.stderr
+    newer = commit(tip)
+    push = ["git", "push", "--force", b.url(), f"{newer}:{ref}"]
+    refused = subprocess.run(push, cwd=src, env=env, capture_output=True, timeout=30)
+    assert refused.returncode and b"missing necessary objects" in refused.stderr, refused.stderr
+    unrelated = commit(base)
+    a.push(unrelated, "refs/heads/unrelated")
+    turn(True)
+    b.now()
+    converged(unrelated, "refs/heads/unrelated")
+    wait(lambda: git("cat-file", "-t", parent, cwd=b.bare(), ok=None) == "commit")
+    wait(lambda: not blocked_damage(b, ref))
+    captured(b, ref, tip)
+    stamps = list((b.root / "sync-status").glob("*.refetch"))
+    assert len(stamps) == 1
+    before = stamps[0].stat().st_mtime_ns
+    subprocess.run(push, cwd=src, env=env, capture_output=True, timeout=30, check=True)
+    converged(newer, ref)
+    assert stamps[0].stat().st_mtime_ns == before
+    # A second damaged tip must not cause another refetch inside the hour,
+    # or block other updates while the first repair is on cooldown.
+    next_ref = "refs/heads/next-damage"
+    next_tip = commit(commit(old))
+    git("hash-object", "-t", "commit", "-w", "--stdin", cwd=b.bare(),
+        inp=(git("cat-file", "commit", next_tip, cwd=src) + "\n").encode())
+    loose_ref(b, next_ref, next_tip + "\n")
+    a.push(next_tip, next_ref)
+    captured(a, next_ref, next_tip)
+    after = commit(unrelated)
+    a.push(after, "refs/heads/unrelated")
+    captured(a, "refs/heads/unrelated", after)
+    b.now()
+    converged(after, "refs/heads/unrelated")
+    assert a.ref(next_ref) == next_tip and stamps[0].stat().st_mtime_ns == before
+
+
+def maintenance_reports_damage():
+    import zlib
+
+    a, b, base = pair("upkeep-damaged")
+    turn(False)
+    b.stop()
+    bare = b.bare()
+    body = git("cat-file", "commit", base, cwd=bare) + "\n"
+    missing = "3" * 40
+    damaged = body.replace("\nauthor", f"\nparent {missing}\nauthor", 1)
+    orphan = git("hash-object", "-t", "commit", "-w", "--stdin", cwd=bare, inp=damaged.encode())
+    loose_ref(b, "refs/heads/torn", missing + "\n")
+    loose_ref(b, "refs/heads/orphan", orphan + "\n")
+    for i in range(2001):
+        value = f"maintenance fixture {i}".encode()
+        raw = f"blob {len(value)}\0".encode() + value
+        oid = hashlib.sha1(raw).hexdigest()
+        path = bare / "objects" / oid[:2] / oid[2:]
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(zlib.compress(raw))
+    b.start()
+
+    def reported():
+        status = json.loads(b.cli("sync", "status", "--json"))
+        return any(item["repo"] == "project" and item["reason"] and
+                   set(item["refs"]) >= {"refs/heads/torn", "refs/heads/orphan"}
+                   for item in status.get("maintenance", []))
+
+    wait(reported, 35)
+    assert b.ref("refs/heads/torn") == missing and b.ref("refs/heads/orphan") == orphan
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
              broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
              one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name,
@@ -821,7 +939,8 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              running_state_only_restore, running_missing_state,
              contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
              damaged_new_branch, damaged_moved_branch, damaged_history, damaged_empty_ref, damaged_tag,
-             damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage]
+             damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage,
+             replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage]
 
 ran = 0
 for test in SECTIONS:

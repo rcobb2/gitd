@@ -19,6 +19,21 @@ priv const SCAN_PERIOD: u64 = 60 * SECOND
 priv const RETRY_PERIOD: u64 = 3600 * SECOND
 priv const RUN_TIMEOUT: u64 = 6 * 3600 * SECOND
 priv const STALE_TEMPORARY_NS: i64 = 86_400_000_000_000
+priv const PROBLEM_FILE: str = "maintenance-error"
+
+@derive(std.Json)
+pub struct Problem { pub reason: str, pub refs: Vec<str> }
+
+pub fn problem(root: str, name: str) -> Option<Problem> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let path = "$root/repos/$name.git/gitd/$PROBLEM_FILE"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * 1024 * 1024) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    let text = bytes.to_str() catch { _ => fail gitd.Error.Corrupt { msg: "invalid maintenance status" } }
+    let report = std.json.decode<Problem>(text) catch { _ => fail gitd.Error.Corrupt { msg: "invalid maintenance status" } }
+    .Some(report)
+}
 
 // Readers use only `.idx` and `.pack`, so nothing else is asked for. A cruft pack is an ordinary
 // pair to them. One thread and a small window keep the memory and the CPU modest.
@@ -59,7 +74,7 @@ priv fn drop_temporaries(packs: str) needs { std.sys.Fs, std.sys.Clock } fails {
 
 /// Looks after every repository under `root`, one at a time, until `stop` is set.
 pub fn run(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let next = std.sys.Clock.now() + FIRST_SCAN
     let resting: std.BTreeMap<str, u64> = std.BTreeMap.new()
     while !stopping(stop) {
@@ -78,7 +93,7 @@ priv fn stopping(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
 }
 
 priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>, mut resting: std.BTreeMap<str, u64>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
     // Two servers on one root must not repack side by side.
     let lock = std.sys.Fs.try_lock_path("$root/maintenance-lock")?
     let .Some(held) = move lock else { return }
@@ -94,9 +109,41 @@ priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64
         drop_temporaries(repo.packs_dir())?
         let out = gitd.gitcmd.exec_background(dir, repack(), env, RUN_TIMEOUT, 65536, stop)?
         if stopping(stop) { return }
-        if out.code != 0 { let _ = std.sys.Stdio.eprintln("gitd: maintenance of $dir failed: ${out.stderr.trim()}") }
-        if due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
+        let status = "$dir/gitd/$PROBLEM_FILE"
+        if out.code != 0 {
+            let reason = if out.stderr.trim().is_empty() { "git repack exited ${out.code}" } else { out.stderr.trim() }
+            let _ = std.sys.Stdio.eprintln("gitd: maintenance of $dir failed: $reason")
+            let found: Option<Vec<str>> = try damaged_refs(repo, stop)
+            if stopping(stop) { return }
+            std.sys.Fs.write_atomic(status, std.json.encode(Problem { reason: reason.clone(), refs: found ?? [] }))?
+        } else if std.sys.Fs.exists(status)? { std.sys.Fs.remove(status)? }
+        if out.code != 0 || due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
     }
+}
+
+// Failed repack reports just its first broken traversal. Check all direct refs
+// for the operator, sharing the history already proved complete in this scan.
+priv fn damaged_refs(repo: git.Repo, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let names: Vec<str> = []
+    let refs = gitd.refs.snapshot(repo, mut names)?
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
+    let good: Vec<git.Oid> = []
+    let broken: Vec<git.Oid> = []
+    for ref in refs {
+        if stopping(stop) { return names }
+        let .Direct { oid: id } = ref.target else { continue }
+        if good.contains(id) { continue }
+        if !broken.contains(id) {
+            let checked: Option<bool> = try gitd.reach.connected(repo, mut store, [id], good)
+            if checked == .Some(true) { good.push(id); continue }
+            broken.push(id)
+        }
+        names.push(ref.name.clone())
+    }
+    names.sort()
+    names
 }
 
 priv fn pushing(repo: git.Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
