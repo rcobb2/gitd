@@ -12,6 +12,7 @@ usage: gitd <command> [--root DIR]
   watch <repo>     print ref changes as they happen
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
+  shadow ...       inspect or restore an independent keeper backup
   publish ...      send finished branches to GitHub or another remote
 
 Run `gitd <command> help` for details.
@@ -75,6 +76,7 @@ pub fn main() -> u8 {
                     provide { std.tasks.PoolTasks } { gitd.serve.run(a.root, watched)? }
                 }
                 "sync" => return gitd.cli_sync.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "shadow" => return gitd.cli_shadow.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "worker" => return gitd.cli_worker.command(a.root, a.words.slice(1, a.words.len())),
                 "result" => return gitd.cli_result.command(a.root, a.words.slice(1, a.words.len())),

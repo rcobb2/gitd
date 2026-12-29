@@ -1,0 +1,45 @@
+namespace gitd.shadow
+
+pub const OWNER: str = "shadow-owner"
+pub const PENDING: str = "refs/gitd/shadow-pending/"
+pub const CAPTURE_ERROR: str = "shadow-capture-error"
+
+pub fn public_ref(name: str) -> bool {
+    name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
+}
+
+pub fn event() -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, seed) = std.sys.Fs.temp_seed("shadow")
+    "${std.num.max(0i64, std.sys.Clock.wall().ns)}-$pid-$seed"
+}
+
+// Repository names have at most three components. A primary owner file is
+// written only by explicit shadow enrollment (or total-root restore).
+priv fn primary(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = dir.clone()
+    for _ in 0..3 {
+        let up: Option<str> = try std.path.parent(at)
+        let .Some(parent) = up else { break }
+        at = parent
+        if (std.path.file_name(at) ?? "") == "repos" {
+            let above: Option<str> = try std.path.parent(at)
+            if above is .Some(root) && std.sys.Fs.exists("$root/$OWNER")? { return .Some(root.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn record(dir: str, name: str, old: git.Oid) needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<Option<str>> = try primary(dir)
+    if (found ?? .None) is .Some(root) {
+        let cfg: Option<gitd.config.Config> = try gitd.config.load(root)
+        if cfg is .Some(active) && (active.shadow.is_none() || active.role != .Keeper) { return }
+        let path = "$dir/$PENDING${event()}/${name[5..name.len()]}"
+        let saved: Option<()> = try {
+            put(path, "$old\n")?
+        }
+        if saved.is_none() {
+            let _ = try std.sys.Fs.write_durable("$root/$CAPTURE_ERROR", "a displaced tip could not be queued: $name\n", .Stable)
+        }
+    }
+}

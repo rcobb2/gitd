@@ -359,6 +359,11 @@ priv fn change_locked(repo: git.Repo, u: Update, keep_old: bool, now: i64) -> bo
     if current != expected {
         fail gitd.Error.Conflict { msg: "${u.name}: ref is not at the expected value" }
     }
+    // Record the value still visible under this lock, before it can disappear.
+    // The shadow disk is never accessed by a ref writer.
+    if current is .Some(old) && old != u.new && gitd.shadow.public_ref(u.name) {
+        gitd.shadow.record(repo.common_dir, u.name, old)
+    }
     if u.new.is_zero() {
         if current is .Some(old) {
             if keep_old { record_kept(repo, old, now)? }

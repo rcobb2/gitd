@@ -1,0 +1,135 @@
+namespace gitd.cli_shadow
+
+priv const USAGE: str = """
+usage: gitd shadow init
+       gitd shadow status
+       gitd shadow check [repo]
+       gitd shadow log <repo> [branch]
+       gitd shadow restore [repo [branch]] [--at TIME] [--from PATH]
+
+Stop the keeper before restoring. Use --from PATH to restore a lost root.
+TIME is a timestamp from shadow log, or Unix seconds.
+"""
+
+priv struct RestoreArgs { names: Vec<str>, until: i64, source: Option<str> }
+
+priv fn arguments(words: Vec<str>) -> RestoreArgs fails { gitd.Error } {
+    let opts = RestoreArgs { names: [], until: gitd.shadow.LATEST, source: .None }
+    let i: u64 = 1
+    while i < words.len() {
+        let arg = words[i].clone()
+        i += 1
+        if arg == "--at" || arg == "--from" {
+            if i >= words.len() { fail gitd.shadow.refusal(USAGE) }
+            if arg == "--at" { opts.until = gitd.shadow.before(words[i])? }
+            else { opts.source = .Some(words[i].clone()) }
+            i += 1
+        } else {
+            if arg.starts_with("-") || opts.names.len() == 2 { fail gitd.shadow.refusal(USAGE) }
+            opts.names.push(arg)
+        }
+    }
+    opts
+}
+
+priv fn same_device(root: str, archive: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(root)?.dev == std.sys.Fs.stat(archive)?.dev {
+        std.sys.Stdio.eprintln("warning: shadow and keeper are on the same filesystem; disk failure can lose both")
+    }
+}
+
+priv fn env() -> Vec<str> needs { std.sys.Env } {
+    gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
+}
+
+priv fn verify(root: str, archive: str, names: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { gitd.Error, git.Error, std.sys.IoError } {
+    for name in names {
+        let repo = gitd.repo.open(archive, name)?
+        if std.sys.Fs.exists("${repo.common_dir}/objects/info/alternates")? { fail gitd.shadow.refusal("$name: shadow uses alternates") }
+        let args: Vec<str> = ["fsck", "--full", "--no-reflogs", "--no-dangling"]
+        let out = gitd.gitcmd.exec_with_environment(repo.common_dir, args, env(), 7_200_000_000_000, 1048576)?
+        if out.code != 0 || out.truncated {
+            let msg = "$name: ${gitd.gitcmd.failure(args, out).message()}"
+            let _ = try std.sys.Fs.write_durable("$root/shadow-check-error", "$msg\n", .Stable)
+            fail gitd.shadow.refusal(msg)
+        }
+    }
+}
+
+pub fn command(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if words.is_empty() || words[0] == "help" { std.sys.Stdio.eprintln(USAGE); return 0 }
+    try {
+        let verb = words[0].clone()
+        if verb == "_update" && words.len() == 1 { gitd.shadow.update(root, env())?; return 0 }
+        if verb == "restore" {
+            let opts = arguments(words)?
+            let selected = if opts.source.is_some() { opts.source.clone() } else { gitd.shadow.configured(root)? }
+            let .Some(path) = selected else { fail gitd.shadow.refusal("use --from PATH for a lost root") }
+            let archive = std.sys.Fs.resolve(path)?
+            let name: Option<str> = if opts.names.is_empty() { .None } else { .Some(opts.names[0].clone()) }
+            let branch: Option<str> = if opts.names.len() < 2 { .None } else { .Some(opts.names[1].clone()) }
+            let result = gitd.shadow.restore(archive, root, name, branch, opts.until, env())?
+            std.sys.Stdio.write_out("restored $result\n")?
+            if !name.is_some() { std.sys.Stdio.eprintln("restore the private identity and signing keys separately to use secrets") }
+            return 0
+        }
+        let .Some(path) = gitd.shadow.configured(root)? else {
+            if verb == "status" { std.sys.Stdio.write_out("shadow is off\n")?; return 0 }
+            fail gitd.shadow.refusal("set shadow = /path in the keeper config")
+        }
+        if verb == "_init" && words.len() == 1 { gitd.shadow.enroll(root, path)?; return 0 }
+        if verb == "init" && words.len() == 1 {
+            let cmd = std.sys.command(std.sys.Process.self_path()?)
+            cmd.args = ["--root", std.sys.Fs.resolve(root)?, "shadow", "_init"]
+            cmd.cwd = path.clone()
+            cmd.timeout_ns = 30_000_000_000
+            let result = std.sys.run_bytes(cmd, 65536)?
+            if gitd.gitcmd.exit_code(result.status) != 0 {
+                fail gitd.shadow.refusal(std.sys.decode_utf8_lossy(result.stderr).trim())
+            }
+            same_device(root, path)?
+            std.sys.Stdio.write_out("shadow initialized at $path\n")?
+            return 0
+        }
+        let _ = gitd.shadow.open(root, path)?
+        match verb {
+            "status" if words.len() == 1 => {
+                same_device(root, path)?
+                let status = gitd.shadow.text("$root/shadow-status", 65536)? ?? "pending: no completed shadow update\n"
+                std.sys.Stdio.write_out(status)?
+                let failed = status.starts_with("ERROR:")
+                for file in [gitd.shadow.CAPTURE_ERROR, "shadow-check-error"] {
+                    if gitd.shadow.text("$root/$file", 65536)? is .Some(msg) {
+                        std.sys.Stdio.eprintln("shadow ERROR: ${msg.trim()}")
+                        failed = true
+                    }
+                }
+                if failed { 1 } else { 0 }
+            },
+            "check" if words.len() <= 2 => {
+                let names: Vec<str> = if words.len() == 2 { [words[1].clone()] } else { gitd.repo.list(path)? }
+                verify(root, path, names)?
+                if words.len() == 1 && std.sys.Fs.exists("$root/shadow-check-error")? { std.sys.Fs.remove("$root/shadow-check-error")? }
+                std.sys.Stdio.write_out("shadow objects verified\n")?
+                0
+            },
+            "log" if words.len() == 2 || words.len() == 3 => {
+                let repo = gitd.repo.open(path, words[1])?
+                for r in gitd.shadow.log(repo)? {
+                    if words.len() == 2 || r.name == "refs/heads/${words[2]}" || r.name == "refs/tags/${words[2]}" || r.name == words[2] {
+                        std.sys.Stdio.write_out("${r.when}\t${r.oid}\t${r.name}\n")?
+                    }
+                }
+                0
+            },
+            _ => { std.sys.Stdio.eprintln(USAGE); 2 },
+        }
+    } catch {
+        gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.NotFound { msg } =>
+            { std.sys.Stdio.eprintln("gitd shadow ERROR: $msg"); 1 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("gitd shadow ERROR: $path: $kind"); 1 },
+        _ => { std.sys.Stdio.eprintln("gitd shadow ERROR: could not read repository data"); 1 },
+    }
+}

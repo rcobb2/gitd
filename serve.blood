@@ -375,8 +375,10 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
             }
         }
         let upkeep = fork { if cfg.maintenance { gitd.maintain.run(site.root, env, stop) } }
+        let shadow = fork { if cfg.shadow.is_some() { gitd.shadow.run(site.root, env, stop) } }
         let watched_result = try { while std.sys.Signals.wait(watched, .None)? is .None {} }
         gitd.httpd.request_stop(stop)
+        std.tasks.Task.join_ok(move shadow)
         std.tasks.Task.join_ok(move upkeep)
         std.tasks.Task.cancel(move scheduler)
         let l = std.tasks.Task.join(move local_pool)
