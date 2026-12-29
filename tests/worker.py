@@ -22,6 +22,8 @@ KEEPER, A, B = TMP / "keeper", TMP / "alpha", TMP / "beta"
 REPO = KEEPER / "repos" / "proj.git"
 server = None; procs = []
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+# A job started with `&` ignores Ctrl-C, and so would everything started from here.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 def run(*a, cwd=TMP, code=0, inp=None, env=None):
     r = subprocess.run([str(x) for x in a], cwd=cwd, env={**ENV, **(env or {})}, input=inp, capture_output=True, timeout=180)

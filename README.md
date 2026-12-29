@@ -58,9 +58,10 @@ gitd swarm stop project-tasks     # or Ctrl-C: let running agents finish; again,
 ```
 
 Run the same command again to go on, after a stop, a crash or adding lines to the list; with `--retry-failed` it takes
-up failed tasks again too. If only the supervisor dies, the agents carry on and the next run picks them up. Whatever an
-agent leaves running is ended with it, except a child that started a session of its own (`setsid`). Nothing is merged: review the branches, then `gitd land` them.
-`gitd swarm help` lists the other options. The agent needs flags that let it work without asking anyone.
+up failed tasks again too. If only the supervisor dies, the agents carry on and the next run picks them up. Whatever
+an agent leaves running is ended with it, except a child that started a session of its own (`setsid`). Nothing is
+merged: review the branches, then `gitd land` them. `gitd swarm help` lists the other options. The agent needs flags
+that let it work without asking anyone.
 
 ## Finished work and `main`
 
