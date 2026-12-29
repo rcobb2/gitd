@@ -133,7 +133,7 @@ def mirror(src):
         t3 = time.time(); git("clone", "-q", "--depth=1", "--branch", b, f"{URL}/{n}", n + ".one"); print(f"     {os.path.basename(src)}: push {t1-t:.1f}s, clone {t2-t1:.1f}s ({size} MB), depth-1 {time.time()-t3:.1f}s")
     return go
 
-server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
+server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\nunsafe-push.a = yes\n") else None
 try:
     for _ in range(100):
         try: socket.create_connection(("127.0.0.1", PORT), 1).close(); break
