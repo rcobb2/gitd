@@ -252,8 +252,71 @@ def subagents():
     wk(A, "start", "proj", "--task", "lead", "--", "sh", "-c", script)
     assert show(probe.read_text(), "sub.txt") == "s" and leftovers(A) == [] and ps(A) == []
 
+# Windows delivers Ctrl-C to everything attached to a console, so what is to get it runs in a
+# console of its own, and the key is sent from a process that joins that console.
+CONSOLE = """import ctypes, subprocess, sys
+k = ctypes.windll.kernel32
+k.SetConsoleCtrlHandler(None, False)  # an inherited "ignore" would be passed on
+stay = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(lambda event: 1); k.SetConsoleCtrlHandler(stay, True)
+child = subprocess.Popen(sys.argv[1:])
+while True:
+    try: sys.exit(child.wait())
+    except KeyboardInterrupt: pass
+"""
+def spawn_terminal(*a):
+    if not WINDOWS: return spawn(*a)
+    (TMP / "console.py").write_text(CONSOLE)
+    hidden = subprocess.STARTUPINFO(); hidden.dwFlags |= subprocess.STARTF_USESHOWWINDOW; hidden.wShowWindow = 0
+    p = subprocess.Popen([sys.executable, str(TMP / "console.py"), *map(str, a)], env=ENV, cwd=TMP, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=hidden)
+    procs.append(p); return p
+def press_ctrl_c(p, check=True):
+    if not WINDOWS: return os.killpg(p.pid, signal.SIGINT)
+    send = ("import ctypes, sys, time; k = ctypes.windll.kernel32; k.FreeConsole(); assert k.AttachConsole(int(sys.argv[1])); "
+            "k.SetConsoleCtrlHandler(None, True); assert k.GenerateConsoleCtrlEvent(0, 0); time.sleep(0.5)")
+    subprocess.run([sys.executable, "-c", send, str(p.pid)], check=check, capture_output=not check, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+
+def ctrl_c_autosave():
+    """A command that takes Ctrl-C in its stride, as agents do, goes on being saved."""
+    probe, stopf = TMP / "intr", TMP / "intr.stop"
+    (TMP / "agent.py").write_text(f"""import os, pathlib, signal, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+i = 0
+while not os.path.exists(r"{stopf}"):
+    i += 1; pathlib.Path("counter").write_text(str(i)); pathlib.Path(r"{probe}").write_text(os.environ["GITD_BRANCH"] + " " + str(i)); time.sleep(0.1)
+""")
+    p = spawn_terminal(GITD, "--root", A, "worker", "start", "proj", "--task", "intr", "--autosave", "1", "--", sys.executable, TMP / "agent.py")
+    def step():
+        words = probe.read_text().split() if probe.exists() else []
+        return int(words[1]) if len(words) == 2 else 0
+    until("the command", step)
+    branch = probe.read_text().split()[0]; ref = f"refs/heads/{branch.rsplit('/', 1)[0]}/_saved"
+    def saved_step(): return int(show(ref, "counter")) if on_keeper(ref) else 0
+    until("an automatic save", saved_step, 60)
+    time.sleep(1); press_ctrl_c(p); time.sleep(1); pressed = step()
+    assert p.poll() is None, (p.returncode, p.stderr.read())
+    until("an automatic save after Ctrl-C", lambda: saved_step() > pressed, 30)
+    stopf.write_text(""); out, err = p.communicate(timeout=90)
+    assert p.returncode == 0 and ps(A) == [] and leftovers(A) == [], (p.returncode, err.decode(errors="replace"))
+    probe.unlink(); stopf.unlink()
+
 def ctrl_c(extra=(), probe_name="pty"):
     probe = TMP / probe_name
+    if WINDOWS:
+        # A native program: Git's `sh`, without a terminal on stdin, takes no notice of Ctrl-C.
+        (TMP / "sleeper.py").write_text(f"""import os, pathlib, time
+pathlib.Path("half").write_bytes(b"half\\n"); pathlib.Path(r"{probe}").write_text(os.environ["GITD_BRANCH"])
+time.sleep(60); pathlib.Path("late").write_text("late")
+""")
+        p = spawn_terminal(GITD, "--root", A, "worker", "start", "proj", "--task", "interrupt", *extra, "--", sys.executable, TMP / "sleeper.py")
+        until("the command", lambda: probe.exists() and probe.read_text(), 60); time.sleep(0.5)
+        # Impatiently: again and again while the work is being saved.
+        end = time.time() + 45
+        while p.poll() is None and time.time() < end:
+            press_ctrl_c(p, check=False); time.sleep(0.1)
+        out, err = p.communicate(timeout=30)
+        assert p.returncode != 0, (p.returncode, err)
+        return interrupted(probe, err)
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--task", "interrupt", *extra, "--", "sh", "-c",
@@ -269,6 +332,9 @@ def ctrl_c(extra=(), probe_name="pty"):
         if got: done = status
     if done is None: os.kill(pid, signal.SIGKILL); raise AssertionError(f"Ctrl-C did not end it: {seen!r}")
     assert os.WIFEXITED(done) and os.WEXITSTATUS(done) == 130, (done, seen)
+    interrupted(probe, seen)
+
+def interrupted(probe, seen):
     branch = probe.read_text()
     assert leftovers(A) == [] and ps(A) == [], seen
     assert show(f"{branch.rsplit('/', 1)[0]}/_saved", "half") == "half"
@@ -838,11 +904,10 @@ def removal_fails_part_way():
     (co / "new.txt").unlink(); (co / "f0").write_text("0\n")
     assert js(wk(A, "close", w["id"], "--json"))["removed"] and not co.exists()
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 NOT_ON_WINDOWS = {
-    ctrl_c: "needs a pty; a console delivers Ctrl-C itself",
     secrets: "`secret` is refused on Windows", secret_ctrl_c: "`secret` is refused on Windows", secret_in_files: "`secret` is refused on Windows",
     killed_git: "shims `git` with a sh script and signals it", written_while_closing: "shims `git` with a sh script",
     saved_refs_interrupted: "shims `git` with a sh script", removal: "needs Unix permissions",

@@ -448,7 +448,7 @@ fn sweep(root: str, words: Vec<str>) -> u8
 
 // The two commands gitd runs itself while a worker's command is running.
 fn helper(root: str, verb: str, words: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let .Some(w) = parse(words, Spec { values: ["--every", "--runner", "--pid"] }) else { return 2 }
@@ -458,7 +458,22 @@ fn helper(root: str, verb: str, words: Vec<str>) -> u8
     } else {
         let here = local(root)?
         let rec = gitd.worker.find(here, w.args[0])?
-        gitd.worker.autosave_loop(with_keeper(root, rec.repo)?, rec.id, number(w, "--every"), number(w, "--runner"))?
+        // Windows delivers Ctrl-C to everything attached to the console, this helper with the
+        // command; held and never read, it does not end the saving.
+        let held: Option<std.sys.SignalWatcher> = if std.os.windows() { .Some(std.sys.Signals.open([.Int, .Quit])?) } else { .None }
+        let ran: Result<(), gitd.Error> = try {
+            try {
+                gitd.worker.autosave_loop(with_keeper(root, rec.repo)?, rec.id, number(w, "--every"), number(w, "--runner"))?
+            } catch {
+                std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: "${std.sys.io(kind, path)}" },
+                e => fail e,
+            }
+        }
+        match move held {
+            .Some(watcher) => std.sys.Signals.close(move watcher)?,
+            .None => {},
+        }
+        ran?
     }
     0
 }
