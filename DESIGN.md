@@ -253,6 +253,43 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   removal or URL changes cancel an in-flight repository fetch. Configured peers are checked
   once a second; discovered peers change on the next successful tailnet scan.
 
+### shadow (optional, keepers)
+
+`shadow = /path` selects a dedicated directory, preferably on another filesystem. `shadow init`
+explicitly binds an empty destination to the keeper's persistent random ID. The updater never
+initializes or creates the destination. It checks the marker before writing and runs in that
+directory in its own process, so an unmount cannot redirect writes to the underlying filesystem.
+`shadow status` reports the last update, checks the current binding, and warns about a shared
+filesystem. A failed check or lost capture is reported separately from an update that later succeeds.
+
+Ref changes through gitd put displaced branch and tag tips into local durable
+`refs/gitd/shadow-pending/` anchors before changing the ref. This uses the primary filesystem only.
+The low-priority updater, about every five seconds when idle, also observes current heads and tags.
+It copies objects with stock Git (no hardlinks, alternates, pruning, or updates on the source's
+public refs), appends `refs/shadow/history/<time>/<heads-or-tags>/<name>`, then acknowledges pending
+anchors on the primary. Each ref is published after its objects. A checkpoint is published last,
+and includes the matching sync state, applied view, complete tip anchors and default branch.
+An interrupted update can leave extra objects or history but does not acknowledge an uncopied tip.
+Direct writes by stock Git are seen at the next scan; transient refs written and removed entirely
+between scans are outside this guarantee. Total loss of the primary before copying loses pending
+work; a failed or missing shadow does not reject a push.
+
+The shadow also saves the config and snapshots of the encrypted/signed secret data, trusted and
+revoked keys, version bookkeeping and optional tool settings. It never copies the private identity
+or signing key. Keep those two files in a separate, protected backup; without them the restored
+keeper cannot decrypt its secrets or sign as its old identity.
+
+`shadow check` uses `git fsck --full` to verify the entire Git object store, including unreachable
+objects. It never repairs by deletion. Restore with the keeper stopped. A branch restore creates
+`restored/<time>/<branch>`; a missing repository or root is prepared beside its destination and
+renamed into place. A restored checkpoint carries its original sync state and view, so later
+observed deletions and edits on peers win as for an ordinary backup. Nothing on the shadow is
+removed by restore. There is no retention policy: unique Git objects, history refs and checkpoint
+metadata accumulate, including old ciphertext. To reclaim space, first stop shadow updates, make
+a separate copy, then deliberately remove unwanted old history and checkpoint refs/manifests
+with stock Git and run its garbage collector on the shadow repositories. Keep at least the latest
+complete checkpoint for each repository and keep the metadata snapshots you still need.
+
 ### publish (keepers)
 Sends chosen branches/tags to an external remote with the installed git, never forcing, only on an explicit command.
 Never sends `agent/*`, `conflict/*` or `refs/gitd/*`. Fetches the remote's branches back: fast-forward updates the
