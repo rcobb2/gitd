@@ -41,6 +41,22 @@ case $what in
   full) head -c 16777000 /dev/zero | tr '\0' x; echo; head -c 300 /dev/zero | tr '\0' y; echo; echo THE-END; step 1 ;;
   loud) head -c 40000000 /dev/zero | tr '\0' x; echo; echo THE-END; step 1 ;;
   precious) step 1; echo keep > notes.keep ;;
+  deaf) step 1
+    if first; then
+      sh -c 'trap "" TERM; echo $$ > "$0"; while :; do echo x >> written; sleep 0.1; done' "$LEDGER/$name.child" > /dev/null 2>&1 &
+      wait
+    fi
+    kill -0 "$(cat "$LEDGER/$name.child")" 2>/dev/null && echo "$name child" >> "$LEDGER/double"
+    git add written; step 2 ;;
+  halfway) if first; then
+      echo base > both; git add both; git commit -qm "$name step 1"
+      git checkout -qb other; echo other > both; git commit -qam "$name step 2"
+      git checkout -q "$GITD_BRANCH"; echo mine > both; git commit -qam "$name step 3"
+      git merge other; true
+    else
+      [ -e "$(git rev-parse --git-dir)/MERGE_HEAD" ] || exit 99
+      echo resolved > both; git add both; git commit -qm merged; git branch -qD other
+    fi ;;
   parent) kill $PPID; sleep 30 ;;
   late) step 1; if first; then exec > /dev/null 2>&1; trap 'step 2; echo loose > loose; exit 0' TERM; while :; do sleep 0.1; done; fi
     git log --format=%s | grep -qx "$name step 2" && [ -e loose ] || exit 98 ;;
@@ -490,14 +506,16 @@ def not_starting(w):
     never = Swarm(w, "never", ["n work"], root=lost)
     n = never.start("--retries", "0")
     s = Swarm(w, "waiting", ["a work"])
+    many = Swarm(w, "manywaiting", [f"m{i} work" for i in range(4)])
     w.stop_serving()
     try:
-        p = s.start("--retries", "0")
+        p, m = s.start("--retries", "0"), many.start("--retries", "0")
         time.sleep(8)
     finally:
         w.serve()
     assert p.wait(60) == 0, s.out()
     assert s.states() == {"done": 1} and "could not start" in s.out(), s.out()
+    assert m.wait(120) == 0 and many.states() == {"done": 4} and "paused: " in many.out(), many.out()
     s.clean()
     assert n.wait(240) == 1, never.out()
     assert "giving up" in never.out() and "could not start" in never.cmd("status", "never").stdout, never.out()
@@ -598,6 +616,37 @@ def unfinished(w):
         s.steps(name, 3)
     s.steps("sub", 2)
     s.steps("lock", 2)
+    s.clean()
+
+
+def deaf_child(w):
+    """The agent ends on TERM, a child of it does not: it is gone too before the next attempt."""
+    s = Swarm(w, "deaf", ["o deaf", "t deaf"])
+    p = s.start("--timeout", "4")
+    for name in "ot":
+        until("the child", lambda: (s.ledger / f"{name}.child").exists())
+    # Task 1 loses its exec, task 2 runs out of time.
+    os.kill(s.attempts("claim")["0001.1"], signal.SIGKILL)
+    assert p.wait(90) == 0, s.out()
+    assert not any(alive(int((s.ledger / f"{n}.child").read_text())) for n in "ot"), "a child outlived its agent"
+    for name in "ot":
+        s.steps(name, 2)
+    s.clean()
+
+
+def half_merged(w):
+    """An agent that says it is done in the middle of a merge gets its checkout back when asked for."""
+    s = Swarm(w, "halfmerged", ["h halfway"])
+    s.run(code=1)
+    t = s.tasks()["h"]
+    where, text = w.root / "work" / "proj" / t["worker"], s.cmd("status", s.name).stdout
+    assert t["state"] == "failed" and str(where) in text and f"gitd worker run {t['worker']} -- " in text, text
+    assert "not on the keeper yet" in text, text
+    s.run(code=1)
+    assert len(s.starts()) == 1, "the agent was run again unasked"
+    s.run("--retry-failed")
+    assert [x[2] for x in s.starts()] == [t["worker"]] * 2, s.starts()
+    s.steps("h", 3)
     s.clean()
 
 
@@ -745,7 +794,7 @@ def output(w):
 
 
 CASES = [hundred, failures, checks, closing, pausing, adoption, late_shell, self_kill, lists, not_starting, retrying, last_words,
-         runner_killed, strays, unfinished, crashes, ctrl_c, stop_command, low_disk, full_disk, output]
+         runner_killed, strays, unfinished, deaf_child, half_merged, crashes, ctrl_c, stop_command, low_disk, full_disk, output]
 
 
 def main():
