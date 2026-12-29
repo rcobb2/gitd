@@ -63,6 +63,8 @@ pub struct Task {
     detail: str = "",
     /// Where the work is and how to take it up.
     keeper: str = "",
+    /// The check it passed.
+    checked: str = "",
 }
 
 /// `<swarm>/swarm.json`
@@ -83,7 +85,7 @@ pub struct Agent { pid: u64, start: u64, boot: str = "" }
 /// `attempts/<n>.<a>.outcome`, written when the agent and the check are over.
 @derive(std.Json)
 pub struct Outcome {
-    /// ok, exit, timeout, check, stopped, or cut when a signal ended it
+    /// ok, exit, timeout, check, uncommitted, stopped, or cut when a signal ended it
     ended: str,
     error: str = "",
     status: u64 = 0,
@@ -240,8 +242,20 @@ fn merge_list(dir: str, lines: Vec<str>, base: str, retry_failed: bool) -> Vec<T
     let next: u64 = 1
     for t in known { next = std.num.max(next, t.number + 1) }
     let out: Vec<Task> = []
+    let replaced: Vec<Task> = []
     for line in lines {
         let old: Option<Task> = for t in known { if t.line == line { break .Some(t.clone()) } } else { .None }
+        // A finished task whose file now says something else is a new task, as an edited line is.
+        if old is .Some(was) && was.state == "done" && line.starts_with("@") {
+            let now: Option<str> = try text_for(line, base)
+            if now is .Some(text) && text != was.text {
+                let before = was.clone()
+                before.line = "$line (as it was)"
+                before.listed = false
+                replaced.push(before)
+                old = .None
+            }
+        }
         let t = old ?? Task { number: next, line: line.clone(), text: "" }
         if t.number == next { next += 1 }
         t.listed = true
@@ -276,5 +290,6 @@ fn merge_list(dir: str, lines: Vec<str>, base: str, retry_failed: bool) -> Vec<T
         gone.listed = false
         out.push(gone)
     }
+    for t in replaced { out.push(t.clone()) }
     out
 }

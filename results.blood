@@ -50,8 +50,8 @@ fn append(dir: str, result: TestResult, tip: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let store = "$dir/store.git"
-    let index = "$dir/results.index"
-    let file = "$dir/results.tmp"
+    let index = "$dir/.results.index"
+    let file = "$dir/.results.tmp"
     if std.sys.Fs.exists(index)? { std.sys.Fs.remove(index)? }
     let _ = index_git(store, index, if tip.is_empty() { ["read-tree", "--empty"] } else { ["read-tree", tip.clone()] })?
     std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(result)).view_of())?

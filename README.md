@@ -37,7 +37,7 @@ blood build -o gitd
 On your own repo, on one machine:
 
 ```sh
-mkdir -p ~/.gitd && echo 'role = keeper' > ~/.gitd/config
+mkdir -p ~/.gitd && printf 'role = keeper\nnode = home\n' > ~/.gitd/config   # any name for this machine
 gitd serve &
 gitd publish import file://$HOME/src/project project     # copies branches and tags; the original is untouched
 
@@ -56,7 +56,7 @@ gitd swarm run project tasks.txt --agents 20 --check './test.sh quick' -- your-a
 ```
 
 Each agent works in its own checkout, and its work is saved as for any other worker. A task is done when the agent
-exits 0, the check passes and its branch is on the keeper. A failed one is tried again from its saved work
+exits 0 with everything committed, the check passes and its branch is on the keeper. A failed one is tried again from its saved work
 (`--retries`, default 1). If several fail within seconds, say because a login expired, the swarm pauses and says why.
 
 ```sh

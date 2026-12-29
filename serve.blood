@@ -326,6 +326,8 @@ pub fn run(root: str, watched: std.sys.SignalWatcher)
     recover(root)
     let local = listen(cfg.local_port)?
     defer std.sys.Net.close_quiet(move local)
+    // Refuse before saying that it serves: workers and other keepers know a keeper by its name.
+    if cfg.role == .Keeper { let _ = gitd.worker.machine_of(cfg)? }
     let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")
     let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local,
         keeper: cfg.role == .Keeper, protect: cfg.protect.clone(), unsafe_push: cfg.unsafe_push.clone() }

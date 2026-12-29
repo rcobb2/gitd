@@ -253,7 +253,7 @@ priv fn take_pack(repo: git.Repo, mut r: gitd.pkt.Reader) -> gitd.packin.Ingeste
     needs { std.sys.Fs, std.sys.Random, gitd.In } fails { gitd.Error, git.Error, std.sys.IoError } {
     if !has_room(repo, PUSH_PACK_LIMIT)? {
         discard_rest(mut r)?
-        fail gitd.Error.Refused { msg: "too many packs in this repository; run git gc in it on the server" }
+        fail gitd.Error.Refused { msg: "too many packs in this repository; push again after the keeper has repacked it" }
     }
     let dir = gitd.repo.quarantine_dir(repo)
     std.sys.Fs.make_dir_all(dir)?

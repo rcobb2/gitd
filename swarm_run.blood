@@ -384,6 +384,7 @@ fn settle(mut s: Swarm, mut t: Task, o: Outcome, closed: Closed)
     if o.ended == "ok" {
         works(mut s)
         t.error = ""
+        t.checked = s.plan.check.clone()
         if closed.removed { return done(mut t) }
         t.state = "closing"
         t.close_tries = 0
@@ -398,7 +399,7 @@ fn settle(mut s: Swarm, mut t: Task, o: Outcome, closed: Closed)
     }
     if o.ended == "cut" { return interrupted(mut s, mut t) }
     if o.ended == "check" { t.detail = "The end of its log:\n${log_tail(s.dir, t)}" }
-    failed(mut s, mut t, o.seconds < QUICK_SECS)
+    failed(mut s, mut t, o.ended != "uncommitted" && o.seconds < QUICK_SECS)
 }
 
 fn done(mut t: Task) needs { std.sys.Stdio } {
@@ -739,6 +740,9 @@ pub fn run(ctx: gitd.worker.Ctx, name: str, list: List, plan: Plan) -> u8
     for i in 0..s.tasks.len() { store(mut s, i)? }
     let adopted = count(s.tasks, "running")
     say("swarm $name: ${count(s.tasks, "queued")} to do, ${count(s.tasks, "done")} done, $adopted already running")
+    let other: u64 = 0
+    for t in s.tasks { if t.listed && t.state == "done" && t.checked != plan.check { other += 1 } }
+    if other > 0 { say("$other of the done tasks passed a different check or none; they are not checked again") }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     let kids: std.Vec<Kid> = std.Vec.new_linear<Kid>()
     supervise(mut s, watcher, mut kids)

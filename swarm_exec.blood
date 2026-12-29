@@ -185,8 +185,21 @@ fn commits_since(base: str) -> u64 needs { std.sys.Env, std.sys.Process } fails 
     std.num.parse_u64(gitd.gitcmd.probe(".", args)? ?? "") ?? 0
 }
 
-fn dirty() -> bool needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    gitd.gitcmd.probe(".", ["status", "--porcelain", "--untracked-files=normal"])? != .Some("")
+/// What the branch does not have yet, as `git status` words it. Empty when all of it is committed.
+fn uncommitted() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    gitd.gitcmd.probe(".", ["status", "--porcelain", "--untracked-files=normal"])? ?? "git status failed"
+}
+
+// Only the branch gets reviewed and landed, so work that is not on it is not done, however good the
+// checkout looks to a check.
+fn left_out(changes: str) -> Outcome {
+    let lines = changes.lines()
+    let shown = std.text.join(lines[0..std.num.min(lines.len(), 20)].to_vec(), "\n")
+    let more = if lines.len() > 20 { "\nand ${lines.len() - 20} more" } else { "" }
+    Outcome {
+        ended: "uncommitted", status: 1,
+        error: "the agent finished but left changes uncommitted. Commit what belongs to the task; delete or ignore the rest:\n$shown$more",
+    }
 }
 
 // A result is about a commit, so it is recorded only when the check saw exactly that commit.
@@ -212,16 +225,15 @@ fn check(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, at: Attempt, env: Vec<st
     fails { std.sys.IoError }
 {
     let head = gitd.worker.rev(".", "HEAD")?
-    let exact = !head.is_empty() && !dirty()?
     line("check: ${at.check}")
     let ended = run_one(at, "check", ["sh", "-c", at.check.clone()], env, watcher)?
     if ended.cause == "cut" { return cut_off(ended.status) }
     if ended.cause == "stopped" { return Outcome { ended: "stopped", error: "stopped during the check", status: ended.status } }
     let passed = ended.status == 0 && ended.cause.is_empty()
-    if exact {
+    if !head.is_empty() && gitd.worker.rev(".", "HEAD")? == head {
         record(ctx, rec, at, head, passed)
     } else {
-        line("the check's result was not recorded: the checkout has changes that are not committed")
+        line("the check's result was not recorded: the check made commits of its own")
     }
     if passed { return Outcome { ended: "ok" } }
     let how = if ended.cause == "timeout" { "timed out after ${at.timeout}s" } else { describe(ended.status) }
@@ -248,10 +260,11 @@ fn work(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, at: Attempt, argv: Vec<st
         Outcome { ended: "timeout", error: "timed out after ${at.timeout}s", status: ended.status }
     } else if ended.status != 0 {
         Outcome { ended: "exit", error: describe(ended.status), status: ended.status }
-    } else if at.check.is_empty() {
-        Outcome { ended: "ok" }
     } else {
-        check(ctx, rec, at, env, watcher)?
+        let changes = uncommitted()?
+        if !changes.is_empty() { left_out(changes) }
+        else if at.check.is_empty() { Outcome { ended: "ok" } }
+        else { check(ctx, rec, at, env, watcher)? }
     }
     out.commits = commits_since(if t.base.is_empty() { rec.base_oid } else { t.base })?
     out
