@@ -162,6 +162,7 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 - Pushes and fetches past 96 at once wait their turn. Clients that hang can hold those places for two minutes.
 - `gitd worker sweep` removes closed workers' leftovers; until you run it, shared stores only grow.
 - Maintenance never deletes unreachable objects, so disk space from deleted branches is not reclaimed.
+  As with stock Git, whoever may read a repo can fetch anything in it by commit ID, deleted branches included.
 - The secret scanner matches patterns. It catches accidents, not someone trying to get past it.
 - Every approved machine is fully trusted with secrets.
 - Back up a keeper with `gitd serve` stopped, or from a filesystem snapshot. A plain copy of a running one can
@@ -175,8 +176,8 @@ A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Li
 Tested with git 2.39.5 and 2.50.1 on Macs and 2.49 on Windows.
 
 - **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too.
-- **Refused:** `serve`, `sync`, `publish`, `setup` and `shadow`. On Windows also `secret`, `swarm`, and running a command with
-  `--secret` or `--json`.
+- **Refused:** `serve`, `sync`, `publish`, `setup`, `shadow` and `swarm`. On Windows also `secret`, and running a
+  command with `--secret` or `--json`.
 - **Names:** `start`, `open` and `resume` make no checkout that would not come out as committed: two names that the
   file system takes for one (case, two Unicode forms of a letter, `ß` and `SS`), a name Windows cannot hold such as
   `aux.txt`, or a repository whose `.gitattributes` rewrites files on checkout.

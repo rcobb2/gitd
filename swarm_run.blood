@@ -398,7 +398,7 @@ fn settle(mut s: Swarm, mut t: Task, o: Outcome, closed: Closed)
         return
     }
     if o.ended == "cut" { return interrupted(mut s, mut t) }
-    if o.ended == "check" { t.detail = "The end of its log:\n${log_tail(s.dir, t)}" }
+    if o.ended == "check" || o.ended == "exit" || o.ended == "timeout" { t.detail = "The end of its log:\n${log_tail(s.dir, t)}" }
     failed(mut s, mut t, o.ended != "uncommitted" && o.seconds < QUICK_SECS)
 }
 

@@ -6,7 +6,8 @@ pub const SECRET_REF: str = "refs/gitd/secrets"
 pub const SECRET_ROUTE: str = "_gitd/.secrets"
 pub const SECRET_NOTICE: str = ".secrets"
 pub const NOTIFY_TYPE: str = "application/x-gitd-notify"
-priv const MAX_PEERS: u64 = 32
+// Two lanes each and three more: std runs at most 64 at once, and none of them ends.
+priv const MAX_PEERS: u64 = 30
 pub const MAX_REPOS: u64 = 4096
 /// Sent on every request to another keeper (lower case, as the server looks it up).
 pub const PEER_HEADER: str = "x-gitd-peer"
