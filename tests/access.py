@@ -124,10 +124,12 @@ def a_keeper_on_the_local_port():
     assert "refs/gitd" not in git("ls-remote", URL, by=W1 + link); assert http_("/_gitd/repos", W1 + link)[0] == 404; assert http_("/_gitd/notify", W1 + link + n, "POST", b"a")[0] == 404
     assert http_(info(route), W1 + link)[0] == 404; assert http_(info(route, "receive"), link, host=here, at=LOCAL)[0] == 404
 def keeper_may_do_the_rest():
-    git("push", "-f", URL, "HEAD~1:refs/heads/main", "HEAD:refs/heads/agent/w1/z", "HEAD:refs/tags/v3", cwd=WORK, by=KEEP2); assert "refs/tags/v3" in refs()
+    # unsafe-push is for this machine only: even another keeper cannot rewrite the default branch.
+    refused(KEEP2, "--force", "HEAD~1:refs/heads/main", word="default branch")
+    git("push", "-f", URL, "HEAD:refs/heads/agent/w1/z", "HEAD:refs/tags/v3", cwd=WORK, by=KEEP2); assert "refs/tags/v3" in refs()
     refused(KEEP2, "HEAD:refs/heads/conflict/keep2/main")
 
-(ROOT / "config").write_text(f"role = keeper\nlocal_port = {LOCAL}\ntailnet_port = {TAIL}\n")
+(ROOT / "config").write_text(f"role = keeper\nlocal_port = {LOCAL}\ntailnet_port = {TAIL}\nunsafe-push.a = yes\n")
 for r in ("a", "b", "team-x"): subprocess.run([GITD, "init", r], env=ENV, check=True, capture_output=True)
 server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None)
 try:

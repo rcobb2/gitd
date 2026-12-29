@@ -6,13 +6,13 @@ namespace gitd.serve
 @derive(Eq, Copy, Show)
 pub enum Door { Local, Tailnet }
 
-// Each connection holds an acceptor for as long as its transfer lasts. No single caller may hold
-// them all: one tailnet machine gets a share, and the local user (who has no one else to starve on
-// this door) most of them, keeping some free to say "busy". A keeper runs two such pools, and the
-// runtime has about 250 threads.
+// Each connection holds an acceptor for as long as its transfer lasts. One tailnet machine gets a share,
+// so that it cannot shut out the others. The local door has one user and no cap: a swarm of agents that needs
+// more than there are waits in the listen queue. A 503 would fail their pushes, as git does not retry.
+// A keeper runs two such pools, and the runtime has about 250 threads.
 priv const NOTICE_GAP: u64 = 500_000_000
 priv const ACCEPTORS: u64 = 96
-priv const LOCAL_CALLER_CAP: u64 = 80
+priv const LOCAL_CALLER_CAP: u64 = ACCEPTORS
 priv const MACHINE_CAP: u64 = 32
 priv const RETRY_AFTER_SECONDS: str = "5"
 
@@ -21,6 +21,8 @@ pub struct Site {
     pub capability: str
     pub door: Door
     pub keeper: bool
+    protect: Vec<gitd.config.Protection> = []
+    unsafe_push: Vec<str> = []
 }
 
 priv enum Endpoint { Advertise { push: bool }, Fetch, Push }
@@ -69,14 +71,30 @@ priv fn local_host(req: gitd.httpd.Request) -> bool {
     false
 }
 
-priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str): gitd.receive.Policy {
-    fn may_update(name: str, is_delete: bool) -> bool {
+priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str, site: Site): gitd.receive.Policy {
+    fn protect_default() -> bool { !(site.door == .Local && site.unsafe_push.contains(repo)) }
+
+    fn rejection(name: str, is_delete: bool) -> Option<str> {
         let low = std.text.ascii_lower_str(name)
-        if low == "refs/gitd" || low.starts_with("refs/gitd/") { return false }
+        let denied: Option<str> = .Some("not allowed for this machine")
+        if low == "refs/gitd" || low.starts_with("refs/gitd/") { return denied }
         if low.starts_with("refs/heads/conflict/") || low.starts_with("refs/tags/conflict/") {
-            if !is_delete { return false }
+            if !is_delete { return denied }
         }
-        gitd.tailnet.may_update(caller, repo, name, is_delete, true)
+        if !gitd.tailnet.may_update(caller, repo, name, is_delete, true) { return denied }
+        // Worker branches stay open, or a rule like `*` would stop workers from saving their work.
+        if name.starts_with("refs/heads/") && !name.starts_with("refs/heads/agent/") && !(site.door == .Local && site.unsafe_push.contains(repo)) {
+            let branch = name[11..name.len()]
+            for rule in site.protect {
+                if rule.repo != repo && rule.repo != "*" { continue }
+                for pattern in rule.branches {
+                    if branch == pattern || (pattern.ends_with("*") && branch.starts_with(pattern[0..pattern.len() - 1])) {
+                        return .Some("protected branch; push work to another branch and use gitd land")
+                    }
+                }
+            }
+        }
+        .None
     }
 }
 
@@ -188,7 +206,7 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
         .Push => {
             if !has_type(req, "receive") { plain(415, "wrong content type\n")?; return }
             gitd.httpd.Response.header("Content-Type", "application/x-git-receive-pack-result")?
-            let changed: Vec<str> = provide { CallerPolicy(who.clone(), r.repo.clone()) } {
+            let changed: Vec<str> = provide { CallerPolicy(who.clone(), r.repo.clone(), site) } {
                 let lane: Option<str> = if site.keeper { .Some(gitd.sync.repo_lane(site.root, r.repo)) } else { .None }
                 try { gitd.receive.serve(repo, unix_now(), lane, site.root)? } catch {
                     gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
@@ -309,7 +327,8 @@ pub fn run(root: str, watched: std.sys.SignalWatcher)
     let local = listen(cfg.local_port)?
     defer std.sys.Net.close_quiet(move local)
     let _ = try std.sys.Stdio.write_out("serving $root on http://localhost:${cfg.local_port}/\n")
-    let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local, keeper: cfg.role == .Keeper }
+    let site = Site { root: root.clone(), capability: cfg.capability.clone(), door: .Local,
+        keeper: cfg.role == .Keeper, protect: cfg.protect.clone(), unsafe_push: cfg.unsafe_push.clone() }
     if cfg.role == .Keeper { keeper(site, cfg, local, watched)? }
     else { plain_server(site, cfg, local, watched)? }
 }
@@ -360,7 +379,8 @@ priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: s
     let node = gitd.sync.start(site.root, cfg)?
     let stop = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move stop)
-    let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet, keeper: true }
+    let tail_site = Site { root: site.root.clone(), capability: site.capability.clone(), door: .Tailnet,
+        keeper: true, protect: site.protect.clone() }
     let env = git_environment()
     std.sys.Stdio.eprintln("tailscale serve --bg --http=9418 --accept-app-caps=${cfg.capability} ${cfg.tailnet_port}")
     let gates = std.sync.Shared.new(gitd.upload.gates())

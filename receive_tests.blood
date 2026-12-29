@@ -1,11 +1,13 @@
 namespace gitd.receive
 
 priv layer DenyAll: Policy {
-    fn may_update(name: str, is_delete: bool) -> bool { false }
+    fn rejection(name: str, is_delete: bool) -> Option<str> { .Some("not allowed for this machine") }
+    fn protect_default() -> bool { true }
 }
 
 priv layer AllowAll: Policy {
-    fn may_update(name: str, is_delete: bool) -> bool { true }
+    fn rejection(name: str, is_delete: bool) -> Option<str> { .None }
+    fn protect_default() -> bool { true }
 }
 
 priv fn zeros() -> str { "0000000000000000000000000000000000000000" }

@@ -67,11 +67,8 @@ fn stash_branch(subject: str) -> str {
     if parts.len() == 0 { "" } else { parts[0].clone() }
 }
 
-fn own_stashes(co: str, own: str, h: History, others: Vec<str>, theirs: Vec<str>) -> Vec<Stash>
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
-{
+fn own_stashes(log: str, own: str, h: History, others: Vec<str>, theirs: Vec<str>) -> Vec<Stash> {
     let out: Vec<Stash> = Vec.new()
-    let log = gitd.gitcmd.probe(co, ["log", "-g", "--format=%H%x09%P%x09%gs", "refs/stash", "--"])? ?? ""
     for line in log.lines() {
         let parts = line.split("\t")
         if parts.len() != 3 || parts[0].len() < 12 { continue }
@@ -87,6 +84,23 @@ fn own_stashes(co: str, own: str, h: History, others: Vec<str>, theirs: Vec<str>
         }
     }
     out
+}
+
+fn other_histories(ctx: Ctx, rec: Record, records: Vec<Record>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let theirs: Vec<str> = []
+    for r in records {
+        if r.id == rec.id { continue }
+        let other = checkout_path(ctx, r)
+        if !std.sys.Fs.exists("$other/.git")? { continue }
+        // Closing takes only the worker's own lock, so this one may be deleted as we look.
+        let seen: Result<History, std.sys.IoError> = try head_history(other, r)
+        match seen {
+            .Ok(found) => for b in found.visited { theirs.push(b.clone()) },
+            .Err(e) => if std.sys.Fs.exists(other)? { fail e.clone() },
+        }
+    }
+    theirs
 }
 
 // A `.git` inside a tracked directory: git saves the files and silently leaves the history.
@@ -115,43 +129,41 @@ fn leftovers(ctx: Ctx, rec: Record, head: str, ignored: Vec<str>) -> Leftovers
     let store = store_of(ctx, rec.repo)
     let h = head_history(co, rec)?
     let others: Vec<str> = Vec.new()
-    let theirs: Vec<str> = Vec.new()
-    for r in records_of(ctx, rec.repo)? {
-        if r.id == rec.id { continue }
-        others.push(r.branch.clone())
-        let other = checkout_path(ctx, r)
-        if !std.sys.Fs.exists("$other/.git")? { continue }
-        // Closing takes only the worker's own lock, so this one may be deleted as we look.
-        let seen: Result<History, std.sys.IoError> = try head_history(other, r)
-        match seen {
-            .Ok(found) => for b in found.visited { theirs.push(b.clone()) },
-            .Err(e) => if std.sys.Fs.exists(other)? { fail e.clone() },
-        }
-    }
-    let published: Vec<str> = Vec.new()
-    if !head.is_empty() { published.push(head.clone()) }
-    let local = rev(store, "refs/heads/${rec.branch}")?
-    if !local.is_empty() { published.push(local) }
-    for r in ls_remote(ctx, rec.repo, store)?.refs { published.push(r.oid.clone()) }
-    let branches: Vec<str> = Vec.new()
-    let shared: Vec<str> = Vec.new()
+    let records = records_of(ctx, rec.repo)?
+    for r in records { if r.id != rec.id { others.push(r.branch.clone()) } }
+    let candidates: Vec<(str, str)> = []
     let listing = git(store, ["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads"])?
     for line in listing.lines() {
         let parts = line.split("\t")
         if parts.len() != 2 || !parts[0].starts_with("refs/heads/") { continue }
         let name = parts[0][11..parts[0].len()].clone()
         if name == rec.branch || others.contains(name) { continue }
-        if !h.visited.contains(name) && !h.made.contains(parts[1]) { continue }
-        let args: Vec<str> = ["rev-list", "-n1", "--ignore-missing", parts[1].clone(), "--not"]
-        for p in published { args.push(p.clone()) }
-        if git(store, args)?.is_empty() { continue }
-        if theirs.contains(name) { shared.push(name) } else { branches.push(name) }
+        if h.visited.contains(name) || h.made.contains(parts[1]) { candidates.push((name, parts[1].clone())) }
+    }
+    let log = gitd.gitcmd.probe(co, ["log", "-g", "--format=%H%x09%P%x09%gs", "refs/stash", "--"])? ?? ""
+    // Other worktree reflogs can only affect ownership of a side branch or a stash.
+    // The usual close has neither; reading them for every worker makes closing quadratic.
+    let theirs = if candidates.is_empty() && log.is_empty() { [] } else { other_histories(ctx, rec, records)? }
+    let branches: Vec<str> = Vec.new()
+    let shared: Vec<str> = Vec.new()
+    if !candidates.is_empty() {
+        let published: Vec<str> = []
+        if !head.is_empty() { published.push(head.clone()) }
+        let local = rev(store, "refs/heads/${rec.branch}")?
+        if !local.is_empty() { published.push(local) }
+        for r in ls_remote(ctx, rec.repo, store)?.refs { published.push(r.oid.clone()) }
+        for (name, oid) in candidates {
+            let args: Vec<str> = ["rev-list", "-n1", "--ignore-missing", oid.clone(), "--not"]
+            for p in published { args.push(p.clone()) }
+            if git(store, args)?.is_empty() { continue }
+            if theirs.contains(name) { shared.push(name.clone()) } else { branches.push(name.clone()) }
+        }
     }
     let known = ignored.clone()
     for link in gitlinks(co, [])? { known.push(link.path.clone()) }
     let repos: Vec<str> = Vec.new()
     hidden_repos(co, "", known, mut repos)?
-    Leftovers { branches, stashes: own_stashes(co, rec.branch, h, others, theirs)?, repos, shared }
+    Leftovers { branches, stashes: own_stashes(log, rec.branch, h, others, theirs), repos, shared }
 }
 
 fn drop_stashes(co: str, left: Leftovers)

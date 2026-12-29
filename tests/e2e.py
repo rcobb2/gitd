@@ -46,6 +46,21 @@ def rewrite():
     assert "refs/gitd" not in git("ls-remote", f"{URL}/a"), "internal refs leaked"
     git("push", "-q", "origin", "HEAD:refs/heads/tmp", cwd=w); git("push", "-q", "origin", ":tmp", cwd=w); assert "tmp" not in git("ls-remote", f"{URL}/a")
     assert "default branch" in git("push", "origin", ":main", cwd=w, ok=False)
+def default_branch():
+    """The first branch of a new repo becomes its default, unless it is an agent's; then it is protected."""
+    def head(r): return git("symbolic-ref", "HEAD", cwd=bare(r)).strip()
+    w = TMP / "w1"
+    for r in ("d1", "d2", "d3"): run(GITD, "init", r)
+    git("push", "-q", f"{URL}/d1", "HEAD:refs/heads/dev/ui", cwd=w); assert head("d1") == "refs/heads/dev/ui"
+    git("push", "-q", f"{URL}/d1", "HEAD:refs/heads/main", cwd=w); assert head("d1") == "refs/heads/dev/ui", "a default that exists must not change"
+    assert "default branch" in git("push", f"{URL}/d1", ":dev/ui", cwd=w, ok=False)
+    assert "default branch" in git("push", "-f", f"{URL}/d1", "HEAD~1:dev/ui", cwd=w, ok=False)
+    git("push", "-q", f"{URL}/d2", "HEAD:refs/heads/agent/a/b/c", cwd=w); assert head("d2") == "refs/heads/main"
+    git("push", "-q", f"{URL}/d2", "HEAD:refs/heads/x", "HEAD:refs/heads/master", cwd=w); assert head("d2") == "refs/heads/master"
+    git("push", "-q", f"{URL}/d3", "HEAD:refs/heads/x", "HEAD:refs/heads/y", cwd=w); assert head("d3") == "refs/heads/main"
+    assert run(GITD, "default", "d3", "y").strip() == "y" == run(GITD, "default", "d3").strip()
+    assert "no such branch" in run(GITD, "default", "d3", "nope", ok=False); run(GITD, "default", "d3", "../x", ok=False); assert head("d3") == "refs/heads/y"
+    git("clone", "-q", f"{URL}/d3", "d3w"); assert git("branch", "--show-current", cwd=TMP / "d3w").strip() == "y"
 def shallow():
     w = TMP / "w1"; git("checkout", "-qb", "topic", cwd=w); [commit(w, "t", f"{i}\n") for i in range(3)]; git("push", "-q", "origin", "topic", cwd=w); git("checkout", "-q", "-", cwd=w)
     git("clone", "-q", "--depth=1", f"{URL}/a", "s1"); assert git("rev-list", "--count", "HEAD", cwd=TMP / "s1").strip() == "1"
@@ -133,12 +148,12 @@ def mirror(src):
         t3 = time.time(); git("clone", "-q", "--depth=1", "--branch", b, f"{URL}/{n}", n + ".one"); print(f"     {os.path.basename(src)}: push {t1-t:.1f}s, clone {t2-t1:.1f}s ({size} MB), depth-1 {time.time()-t3:.1f}s")
     return go
 
-server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
+server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\nunsafe-push.a = yes\n") else None
 try:
     for _ in range(100):
         try: socket.create_connection(("127.0.0.1", PORT), 1).close(); break
         except OSError: time.sleep(0.1)
-    for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push, delta_loop, maintenance): check(f.__name__, f)
+    for f in (basics, rewrite, default_branch, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push, delta_loop, maintenance): check(f.__name__, f)
     for m in MIRRORS: check("mirror " + os.path.basename(m), mirror(m))
     assert server.poll() is None, "server died"; print("     peak memory", [l for l in open(f"/proc/{server.pid}/status") if "VmHWM" in l][0].split()[1:])
     server.send_signal(signal.SIGTERM); assert server.wait(10) == 0; passed += 1

@@ -392,6 +392,13 @@ def import_from_remote():
     k.gitd("publish", "import", "ext::sh", code=1); k.gitd("publish", "import", "https://u:p@example.invalid/z", code=1)
     assert not (k.root / "repos/z.git").exists()
 
+def follow_learns_the_default_branch():
+    """`gitd init` and a `remote.` line, then the first fetch: HEAD is the remote's."""
+    k = Keeper(); src = k.other(); k.commit("a", "1\n", work=src); git("checkout", "-qb", "dev/ui", cwd=src); k.commit("t", "t\n", work=src)
+    git("push", "-q", "origin", "main", "dev/ui", cwd=src); git("symbolic-ref", "HEAD", "refs/heads/dev/ui", cwd=k.remote)
+    k.gitd("init", "f"); (k.root / "config").write_text((k.root / "config").read_text() + f"remote.f = {k.url}\nremote.f.branches = dev/ui\n")
+    k.gitd("publish", "fetch", "f"); assert git("symbolic-ref", "HEAD", cwd=k.root / "repos/f.git") == "refs/heads/dev/ui"
+
 def states(k):
     return {b["name"]: b["state"] for b in json.loads(k.gitd("publish", "status", "x", "--json").out)[0]["branches"]}
 def kept(k): return git("for-each-ref", "--format=%(objectname)", "refs/gitd/kept", cwd=k.bare)
@@ -546,7 +553,7 @@ def gitd_as_remote():
 TESTS = [gitd_as_remote, config_is_checked, first_publish_needs_yes, confirmation_at_a_terminal, policy_and_names, many_commits_need_yes, tags,
          secrets_are_refused, tokens_in_messages, large_files, fetch_and_diverge, squash_follow_keeper, squash_follow_remote,
          squash_follow_remote_keeps_unsent_work, rejected_by_the_remote, remote_without_atomic, two_keepers_race, no_prompts,
-         hanging_remote, import_from_remote, deleted_on_remote, deleted_on_remote_is_careful,
+         hanging_remote, import_from_remote, follow_learns_the_default_branch, deleted_on_remote, deleted_on_remote_is_careful,
          remote_moved_to_another_repo, deleted_on_remote_conflicts, deleted_on_remote_keeper_mode, deleted_on_remote_two_keepers]
 failed = []
 try:

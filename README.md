@@ -39,6 +39,48 @@ gitd worker close         # saves uncommitted work too, then removes the checkou
 gitd worker resume project <worker>                       # pick it up again, here or on another machine
 ```
 
+## Many agents at once
+
+Write one task per line and say how many agents may run at a time:
+
+```sh
+gitd swarm run project tasks.txt --agents 20 --check './test.sh quick' -- your-agent -p '{task}'
+```
+
+Each agent works in its own checkout, and its work is saved as for any other worker. A task is done when the agent
+exits 0, the check passes and its branch is on the keeper. A failed one is tried again from its saved work
+(`--retries`, default 1). If several fail within seconds, say because a login expired, the swarm pauses and says why.
+
+```sh
+gitd swarm status                 # every task: state, branch, log
+gitd swarm log project-tasks 7    # what the agent on task 7 printed
+gitd swarm stop project-tasks     # or Ctrl-C: let running agents finish; again, or --now: end them, keep their work
+```
+
+Run the same command again to go on, after a stop, a crash or adding lines to the list. If only the supervisor dies,
+the agents carry on and the next run picks them up. Nothing is merged: review the branches, then `gitd land` them.
+`gitd swarm help` lists the other options. The agent needs flags that let it work without asking anyone.
+
+## Finished work and `main`
+
+A push can never delete a repo's default branch or rewrite its history, whoever sends it. The default is `main`,
+or the first branch you push; `gitd default project` shows it. To take no direct pushes at all:
+
+```
+# ~/.gitd/config
+protect.project = main,release/*      # or protect.* for every repo
+```
+
+Finished branches then go in on purpose, as a fast-forward or a clean merge, never by force:
+
+```sh
+gitd land project agent/laptop/tidy-dingo-ce822b/fix-the-parser      # --onto BRANCH for another
+```
+
+This prevents accidents, not malice: agents running as your own user can edit the config or the files. A real
+boundary needs a separate user or container for them. `unsafe-push.project = yes` lets this machine rewrite the
+default branch anyway (never delete it). A second keeper follows such a rewrite, so set it on neither or know why.
+
 ## For agents
 
 ```sh
@@ -47,8 +89,12 @@ gitd worker start project --task 'fix the parser' -- your-agent --its-args
 
 The agent runs in its own checkout. Its work is saved at most every two minutes while files change, and again when
 it exits. If gitd itself is killed, `gitd worker reap` saves what is left in the checkout. An agent can branch
-off subagents, leave handoff notes, record test results on commits and watch for changes. `skills/gitd/SKILL.md`
-teaches an agent all of this.
+off subagents, leave handoff notes, record test results on commits and watch for changes. `gitd skill` prints a
+guide that teaches an agent all of this (the same text as `skills/gitd/SKILL.md`).
+
+- `--branch team/fix-parser` makes exactly that new branch, for teams with naming rules.
+- Closing deletes the checkout, so it refuses when ignored files other than common build output would go with it.
+  List what may go in `~/.gitd/config`: `discard.project = trunk/Build/,*.pak`.
 
 ## Across a tailnet
 
@@ -97,6 +143,8 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 - Objects up to 128 MiB. Workers support submodules only partly and refuse sparse checkouts.
 - Checkouts, sync transport and publishing use your installed `git`. Serving clones, fetches and pushes is all Blood.
 - Do not run `git gc` or `git repack -d` by hand in a keeper's repo while gitd is running; it maintains them itself.
+- Pushes and fetches past 96 at once wait their turn. Clients that hang can hold those places for two minutes.
+- `gitd worker sweep` removes closed workers' leftovers; until you run it, shared stores only grow.
 - Maintenance never deletes unreachable objects, so disk space from deleted branches is not reclaimed.
 - The secret scanner matches patterns. It catches accidents, not someone trying to get past it.
 - Every approved machine is fully trusted with secrets.

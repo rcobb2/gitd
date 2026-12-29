@@ -11,7 +11,8 @@ priv const PUSH_PACK_LIMIT: u64 = gitd.objread.MAX_PACKS - 64
 
 /// Who may change what. Asked once per ref, before any pack data is read.
 pub service Policy {
-    fn may_update(name: str, is_delete: bool) -> bool
+    fn rejection(name: str, is_delete: bool) -> Option<str>
+    fn protect_default() -> bool
 }
 
 /// `GET info/refs?service=git-receive-pack`.
@@ -127,7 +128,8 @@ pub fn serve(repo: git.Repo, now: i64, keeper_lane: Option<str> = .None, root: s
     let running = std.sys.Fs.lock_path("${repo.common_dir}/${gitd.maintain.PUSH_LOCK}", .Shared)?
     defer std.sys.Fs.Lock.release(move running)
     gitd.packin.sweep_stale(repo, std.sys.Clock.wall().ns)
-    let verdicts = check(repo, push.updates)?
+    let head = gitd.repo.head_of(repo)?
+    let verdicts = check(head, push.updates)
     let unpack = "ok"
     let keep: Option<str> = .None
     defer { if keep is .Some(path) { let _ = try std.sys.Fs.remove(path) } }
@@ -148,7 +150,7 @@ pub fn serve(repo: git.Repo, now: i64, keeper_lane: Option<str> = .None, root: s
             _ => unpack = "invalid pack",
         }
     }
-    connect(repo, staged, unpack == "ok", push.updates, mut verdicts, mut stage)?
+    connect(repo, staged, unpack == "ok", head, push.updates, mut verdicts, mut stage)?
     if staged.take() is .Some(pack) {
         if !accepted(push.updates, verdicts).is_empty() && pack.count != 0 {
             keep = gitd.packin.install_kept(repo, move pack)?
@@ -169,6 +171,8 @@ pub fn serve(repo: git.Repo, now: i64, keeper_lane: Option<str> = .None, root: s
             []
         } else { apply_updates(repo, push.updates, now, mut verdicts, root)? }
     } else { apply_updates(repo, push.updates, now, mut verdicts, root)? }
+    // The push has happened: failing to pick a default branch must not report it as failed.
+    if !changed.is_empty() { let _: Option<()> = try gitd.repo.adopt_head(repo, "") }
     if push.report { send_report(push, unpack, verdicts)? }
     changed
 }
@@ -193,8 +197,8 @@ priv fn needs_pack(updates: Vec<gitd.refs.Update>) -> bool {
 
 // Refuses every update whose history would not be complete, reading the staged pack in place.
 priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: bool,
-    updates: Vec<gitd.refs.Update>, mut verdicts: Vec<Option<str>>, mut stage: Option<str>)
-    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
+    head: str, updates: Vec<gitd.refs.Update>, mut verdicts: Vec<Option<str>>, mut stage: Option<str>)
+    needs { std.sys.Fs, std.sys.Random, Policy } fails { gitd.Error, git.Error, std.sys.IoError } {
     if !unpacked {
         for i in 0..updates.len() { if verdicts[i].is_none() { verdicts[i] = .Some("unpacker error") } }
         return
@@ -208,6 +212,15 @@ priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: 
     if staged is .Some(pack) {
         store.add_staged(pack.idx_path, pack.pack_path)?
     }
+    for i in 0..updates.len() {
+        let u = updates[i]
+        if verdicts[i].is_none() && u.name == head && Policy.protect_default() && !u.old.is_zero() &&
+            !gitd.reach.descends_from(mut store, u.old, u.new)? {
+            verdicts[i] = .Some("non-fast-forward update to the default branch; push work to another branch and use gitd land")
+        }
+    }
+    let targets = accepted(updates, verdicts)
+    if targets.is_empty() { return }
     // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
     if complete(repo, mut store, targets, tips)? { return }
     for i in 0..updates.len() {
@@ -219,17 +232,15 @@ priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: 
 }
 
 // `.Some(reason)` for each refused update.
-priv fn check(repo: git.Repo, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>>
-    needs { std.sys.Fs, Policy } fails { git.Error, std.sys.IoError } {
-    let head = match git.refs.read_head(repo)?.target { .Symbolic { target } => target.clone(), _ => "" }
+priv fn check(head: str, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>> needs { Policy } {
     let seen: std.Set<str> = Set.new()
     let out: Vec<Option<str>> = []
     for u in updates {
         let is_delete = u.new.is_zero()
         let why: Option<str> = if !gitd.refs.valid_ref_name(u.name) { .Some("invalid ref name") }
             else if !seen.insert(u.name.clone()) { .Some("ref listed twice") }
-            else if !Policy.may_update(u.name, is_delete) { .Some("not allowed for this machine") }
-            else if is_delete && u.name == head { .Some("refusing to delete the default branch") }
+            else if Policy.rejection(u.name, is_delete) is .Some(reason) { .Some(reason) }
+            else if is_delete && u.name == head { .Some("cannot delete the default branch; use another branch for your work") }
             else { .None }
         out.push(why)
     }

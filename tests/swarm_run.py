@@ -1,0 +1,570 @@
+"""`gitd swarm` with pretend agents, against a real `gitd serve`.
+
+usage: python3 -I tests/swarm_run.py GITD_BINARY [--rounds 25] [--seed N] [CASE ...]
+The secrets case needs age and age-keygen on PATH, the real full disk needs unprivileged `unshare`.
+"""
+import argparse, collections, json, os, pathlib, pty, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+
+# What an agent does is written in its task: "<name> <behaviour>". It keeps a ledger outside the
+# checkout, so that the test sees every start even when everything around it was killed.
+AGENT = r'''#!/bin/sh
+set -u
+name=${GITD_TASK%% *}; what=${GITD_TASK#* }
+[ "$1" = "$GITD_TASK" ] || { echo "argument is not the task"; exit 90; }
+[ -z "$(cat)" ] || exit 91
+if [ -e "$LEDGER/broken" ]; then echo "not logged in"; exit 1; fi
+if ! mkdir "$LEDGER/live/$name" 2>/dev/null; then
+  kill -0 "$(cat "$LEDGER/live/$name/pid")" 2>/dev/null && echo "$name" >> "$LEDGER/double"
+fi
+echo $$ > "$LEDGER/live/$name/pid"
+echo "$name $GITD_ATTEMPT $GITD_WORKER" >> "$LEDGER/starts"
+commits() { git log --format=%s | grep -c "^$name step" ; }
+step() { git log --format=%s | grep -qx "$name step $1" && return
+  echo "$1" > "$name.$1"; sleep "${2:-0.05}"; git add "$name.$1" && git commit -qm "$name step $1" || exit 92; }
+first() { [ "$GITD_ATTEMPT" = 1 ]; }
+case $what in
+  work) step 1; step 2; git push -q ;;
+  steady) step 1 1; step 2 1.5; git push -q ;;
+  slow) step 1 0.3; step 2 0.3; step 3 0.3 ;;
+  long) step 1; echo loose > loose; sleep 4; step 2 ;;
+  nothing) : ;;
+  once) step 1; if first; then echo loose > loose; exit 3; fi
+    [ "$(cat loose)" = loose ] && [ "$GITD_LAST_ERROR" = "exit status 3" ] || exit 93; git add loose; step 2 ;;
+  always) step 1; exit 4 ;;
+  killed) step 1; if first; then kill -9 $$; fi; echo "$GITD_LAST_ERROR" | grep -q "signal 9" || exit 94; step 2 ;;
+  hang) step 1; echo loose > loose; if first; then sleep 1000 & echo $! > "$LEDGER/$name.child"; wait; fi
+    [ -e loose ] || exit 95; step 2 ;;
+  stubborn) step 1; if first; then trap '' TERM; while :; do sleep 1; done; fi; step 2 ;;
+  unchecked) step 1; first || { echo "$GITD_LAST_ERROR" | grep -q "no ok file" || exit 96; echo ok > ok; git add ok; step 2; } ;;
+  secret) echo "the value is $TOKEN"; step 1 ;;
+  loud) head -c 40000000 /dev/zero | tr '\0' x; echo; echo THE-END; step 1 ;;
+  precious) step 1; echo keep > notes.keep ;;
+  fill) head -c 6000000 /dev/urandom > blob; step 1; step 2 ;;
+  *) echo "unknown behaviour $what"; exit 97 ;;
+esac
+rm -r "$LEDGER/live/$name"
+'''
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def alive(pid):
+    try:
+        return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
+    except OSError:
+        return False
+
+
+class World:
+    def __init__(self, binary, tmp, seed):
+        self.binary, self.tmp, self.random = binary, tmp, random.Random(seed)
+        self.keeper, self.root = tmp / "keeper", tmp / "alpha"
+        self.bare = self.keeper / "repos" / "proj.git"
+        self.port, tail = free_port(), free_port()
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "TMPDIR": str(tmp), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+                    **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
+        for root, text in ((self.keeper, f"role = keeper\nlocal_port = {self.port}\ntailnet_port = {tail}\nnode = keep\nmaintenance = off\n"),
+                           (self.root, f"node = alpha\npeer = k=http://localhost:{self.port}\n")):
+            root.mkdir()
+            (root / "config").write_text(text)
+        self.agent = tmp / "agent"
+        self.agent.write_text(AGENT)
+        self.agent.chmod(0o755)
+        self.gitd("--root", self.keeper, "init", "proj")
+        self.serve()
+        seed_dir = tmp / "seed"
+        self.git("init", "-q", "-b", "main", seed_dir)
+        (seed_dir / ".gitignore").write_text("*.o\n*.keep\n")
+        self.git("add", "-A", cwd=seed_dir)
+        self.git("commit", "-qm", "seed", cwd=seed_dir)
+        self.git("push", "-q", f"http://localhost:{self.port}/proj", "main", cwd=seed_dir)
+
+    def serve(self):
+        self.server = subprocess.Popen([self.binary, "--root", self.keeper, "serve"], env=self.env, stdout=subprocess.PIPE,
+                                       stderr=open(self.tmp / "serve.log", "ab"))
+        assert b"serving" in self.server.stdout.readline()
+
+    def stop_serving(self):
+        self.server.terminate()
+        self.server.wait(15)
+
+    def run(self, *args, code=0, cwd=None, env=None, timeout=300, inp=None):
+        r = subprocess.run([str(a) for a in args], cwd=cwd or self.tmp, env={**self.env, **(env or {})}, capture_output=True, text=True,
+                           errors="replace", timeout=timeout, input=inp)
+        assert code is None or r.returncode == code, f"{args} -> {r.returncode}, wanted {code}\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+        return r
+
+    def git(self, *args, **k):
+        return self.run("git", *args, **k).stdout.strip()
+
+    def gitd(self, *args, **k):
+        return self.run(self.binary, *args, **k)
+
+
+class Swarm:
+    """One list of tasks with a ledger of what its agents did."""
+    def __init__(self, world, name, tasks, root=None):
+        self.w, self.name, self.root = world, name, root or world.root
+        self.ledger = world.tmp / f"{name}.ledger"
+        (self.ledger / "live").mkdir(parents=True)
+        self.list = world.tmp / f"{name}.txt"
+        self.env = {"LEDGER": str(self.ledger)}
+        self.write(tasks)
+
+    def write(self, tasks):
+        self.list.write_text("# tasks\n\n" + "\n".join(tasks) + "\n")
+
+    def argv(self, *options, agents=4):
+        # The value first, so that a case can override it.
+        wait = () if "--wait" in options else ("--wait", "0")
+        return [str(x) for x in (self.w.binary, "--root", self.root, "swarm", "run", "proj", self.list, "--name", self.name,
+                                 "--agents", agents, "--min-free", "1M", *wait, *options, "--", self.w.agent, "{task}")]
+
+    def run(self, *options, agents=4, code=0, timeout=300):
+        return self.w.run(*self.argv(*options, agents=agents), code=code, env=self.env, timeout=timeout)
+
+    def start(self, *options, agents=4):
+        out = open(self.w.tmp / f"{self.name}.out", "ab")
+        return subprocess.Popen(self.argv(*options, agents=agents), env={**self.w.env, **self.env}, cwd=self.w.tmp, stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=out, start_new_session=True)
+
+    def out(self):
+        return (self.w.tmp / f"{self.name}.out").read_text()
+
+    def cmd(self, *args, **k):
+        return self.w.gitd("--root", self.root, "swarm", *args, **k)
+
+    def status(self):
+        return json.loads(self.cmd("status", self.name, "--json").stdout)
+
+    def tasks(self):
+        return {t["title"].split()[0]: t for t in self.status()["tasks"]}
+
+    def states(self):
+        return dict(collections.Counter(t["state"] for t in self.status()["tasks"]))
+
+    def starts(self):
+        path = self.ledger / "starts"
+        return [line.split() for line in path.read_text().splitlines()] if path.exists() else []
+
+    def live(self):
+        pids = []
+        for p in self.ledger.glob("live/*/pid"):
+            try:
+                pids.append(int(p.read_text()))
+            except (OSError, ValueError):
+                pass
+        return [p for p in pids if alive(p)]
+
+    def steps(self, name, want, branch=None):
+        """Exactly these steps are on the keeper, once each: nothing lost, nothing done twice."""
+        branch = branch or self.tasks()[name]["branch"]
+        got = [s for s in self.w.git("log", "--format=%s", branch, cwd=self.w.bare).splitlines() if s.startswith(f"{name} step")]
+        assert sorted(got) == [f"{name} step {i + 1}" for i in range(want)], (name, branch, got)
+
+    def clean(self):
+        assert not (self.ledger / "double").exists(), "two agents on one task: " + (self.ledger / "double").read_text()
+        left = [r["id"] for r in json.loads(self.w.gitd("--root", self.root, "worker", "ps", "--json").stdout)]
+        assert not left, f"checkouts left: {left}"
+        assert not self.live(), "agents left running"
+
+
+def until(what, fn, secs=60):
+    end = time.time() + secs
+    while time.time() < end:
+        if value := fn():
+            return value
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def hundred(w):
+    s = Swarm(w, "hundred", [f"t{i} {'steady' if i % 10 else 'nothing'}" for i in range(100)])
+    seen, over = [], threading.Event()
+
+    def watch():
+        while not over.is_set():
+            seen.append(len(s.live()))
+            time.sleep(0.02)
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    began = time.time()
+    try:
+        s.run(agents=20, timeout=600)
+    finally:
+        over.set()
+        watcher.join()
+    assert s.states() == {"done": 100}
+    assert 12 <= max(seen) <= 20, max(seen)
+    assert len(s.starts()) == 100 and len({n for n, _, _ in s.starts()}) == 100
+    tasks = s.tasks()
+    for i in range(100):
+        s.steps(f"t{i}", 2 if i % 10 else 0, tasks[f"t{i}"]["branch"])
+    text = s.cmd("status", s.name).stdout
+    assert text.count("no commits") == 10 and text.count("2 commits") == 90, text[:2000]
+    s.clean()
+    print(f"     100 tasks in {time.time() - began:.0f}s, at most {max(seen)} agents at work")
+    assert not s.run().stdout.count("start "), "a finished list started something"
+    lines = s.list.read_text().splitlines()[2:]
+    s.write(lines[1:] + ["extra work"])
+    s.run()
+    assert len(s.starts()) == 101 and s.starts()[-1][0] == "extra"
+
+
+def failures(w):
+    s = Swarm(w, "failures", ["a once", "b work", "c always", "d killed", "e hang", "f work", "g stubborn", "h work", "@more/j.md"])
+    (w.tmp / "more").mkdir()
+    (w.tmp / "more" / "j.md").write_text("j work\n")
+    r = s.run("--timeout", "3", agents=3, code=1)
+    t = s.tasks()
+    assert {n for n in t if t[n]["state"] == "failed"} == {"c"} and len(t) == 9, r.stdout
+    for name, steps in dict(a=2, b=2, c=1, d=2, e=2, f=2, g=2, h=2, j=2).items():
+        s.steps(name, steps)
+    assert t["c"]["attempt"] == 2 and t["c"]["error"] == "exit status 4" and t["e"]["attempt"] == 2
+    assert "timed out after 3s" in r.stdout and "killed by signal 9" in r.stdout
+    assert not alive(int((s.ledger / "e.child").read_text())), "a child outlived its agent"
+    assert f"take up with: gitd worker resume proj {t['c']['worker']}" in s.cmd("status", s.name).stdout
+    assert "attempt 1 of task" in s.cmd("log", s.name, t["a"]["task"], "--attempt", "1").stdout
+    s.clean()
+    before = len(s.starts())
+    s.run("--timeout", "3", code=1)
+    assert len(s.starts()) == before, "a failed task was started again unasked"
+    s.run("--timeout", "3", "--retries", "3", code=1)
+    assert len(s.starts()) == before + 2 and s.tasks()["c"]["attempt"] == 4
+    for bad in (["--agents", "0"], ["--timeout", "2d"], ["--agents", "x"]):
+        assert w.run(*s.argv(*bad), code=None).returncode in (1, 2), bad
+    r = w.run(*s.argv()[:-1], "-p={task}", code=1, env=s.env)
+    assert "argument of its own" in r.stderr
+
+
+def checks(w):
+    s = Swarm(w, "checks", ["good unchecked"])
+    s.run("--check", "[ -e ok ] || { echo no ok file; exit 5; }")
+    t = s.tasks()["good"]
+    assert t["state"] == "done" and t["attempt"] == 2
+    s.steps("good", 2)
+    out = s.cmd("log", s.name, "1", "--attempt", "1").stdout
+    assert "check: " in out and "no ok file" in out
+    found = []
+    for oid in w.git("rev-list", t["branch"], cwd=w.bare).splitlines():
+        found += json.loads(w.gitd("--root", w.root, "result", "list", oid, "--repo", "proj", "--json").stdout)
+    assert sorted(r["status"] for r in found) == ["fail", "pass"] and all(r["name"] == "check" for r in found), found
+    s.clean()
+
+
+def closing(w):
+    """The agent is done but its checkout has something only the owner may throw away."""
+    s = Swarm(w, "closing", ["p precious", "q work"])
+    r = s.run(code=1)
+    t = s.tasks()["p"]
+    assert t["state"] == "failed" and "ignored files" in t["error"] and t["attempt"] == 1, (t, r.stdout)
+    assert f"gitd worker close {t['worker']}" in s.cmd("status", s.name).stdout
+    (w.root / "work" / "proj" / t["worker"] / "notes.keep").unlink()
+    s.run()
+    assert s.tasks()["p"]["state"] == "done" and len(s.starts()) == 2, "the agent was run again only to close"
+    s.clean()
+
+
+def pausing(w):
+    s = Swarm(w, "pausing", [f"p{i} work" for i in range(30)])
+    broken = s.ledger / "broken"
+    broken.touch()
+    r = s.run(agents=5, code=3)
+    tried = r.stdout.count("start ") + r.stdout.count("resume ")
+    assert tried <= 16, f"{tried} agents burnt\n{r.stdout}"
+    assert "paused: " in r.stdout and "exit status 1" in r.stdout and "giving up" in r.stdout, r.stdout
+    assert s.states() == {"queued": 30}, s.states()
+    p = s.start("--wait", "2", agents=5)
+    until("the pause", lambda: "paused: " in s.out())
+    assert "paused" in s.cmd("status", s.name).stdout
+    broken.unlink()
+    assert p.wait(240) == 0, s.out()
+    assert "agents work again" in s.out() and s.states() == {"done": 30}
+    for i in range(30):
+        s.steps(f"p{i}", 2)
+    s.clean()
+    # A keeper that is away is the same kind of trouble.
+    s = Swarm(w, "away", [f"k{i} work" for i in range(6)])
+    w.stop_serving()
+    try:
+        p = s.start("--wait", "2")
+        until("the pause", lambda: "paused: " in s.out() and "could not start" in s.out())
+    finally:
+        w.serve()
+    assert p.wait(240) == 0, s.out()
+    assert s.states() == {"done": 6}
+
+
+def crashes(w, rounds):
+    """Kills the supervisor every round, and anything else at random, then goes on."""
+    count, agents = 24, 6
+    s = Swarm(w, "crashes", [f"c{i} slow" for i in range(count)])
+    dir, killed = w.root / "swarm" / s.name, collections.Counter()
+    options = ("--retries", "100")
+
+    def targets():
+        found = []
+        for kind in ("claim", "agent"):
+            for p in dir.glob(f"attempts/*.{kind}"):
+                try:
+                    pid = json.loads(p.read_text())["pid"]
+                except (OSError, ValueError):
+                    continue
+                if pid and alive(pid):
+                    found.append((kind, pid))
+        for p in dir.glob("tasks/*.json"):
+            t = json.loads(p.read_text())
+            if t["state"] == "running" and alive(t["runner"]):
+                found.append(("runner", t["runner"]))
+        return found
+
+    for round in range(rounds):
+        p = s.start(*options, agents=agents)
+        end = time.time() + w.random.uniform(0.02, 2.5)
+        while time.time() < end:
+            assert len(s.live()) <= agents, "too many agents"
+            if w.random.random() < 0.15 and (all := targets()):
+                kind = w.random.choice(sorted({k for k, _ in all}))
+                pid = w.random.choice([p for k, p in all if k == kind])
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed[kind] += 1
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
+        if p.poll() is None:
+            p.kill()
+            killed["supervisor"] += 1
+        p.wait()
+        assert not (s.ledger / "double").exists(), "two agents on one task"
+        s.cmd("status", s.name)
+        if s.states() == {"done": count}:
+            s = s if round + 1 == rounds else grow(s, count := count + 12)
+    s.run(*options, agents=agents, timeout=600)
+    assert s.states() == {"done": count}, s.states()
+    tasks = s.tasks()
+    for i in range(count):
+        s.steps(f"c{i}", 3, tasks[f"c{i}"]["branch"])
+    s.clean()
+    print(f"     {count} tasks, {len(s.starts())} starts, killed {dict(killed)}")
+
+
+def grow(s, count):
+    s.write([f"c{i} slow" for i in range(count)])
+    return s
+
+
+def adoption(w):
+    """What the supervisor started goes on without it, and is waited for, not started again."""
+    s = Swarm(w, "adoption", ["x long", "y long", "z work"])
+    p = s.start(agents=2)
+    until("two agents", lambda: len(s.live()) == 2)
+    r = w.run(*s.argv(), code=1, env=s.env)
+    assert "already running" in r.stderr
+    p.kill()
+    p.wait()
+    assert "Its supervisor is gone" in s.cmd("status", s.name).stdout
+    out = s.run(agents=2).stdout
+    assert "2 already running" in out and sorted(n for n, _, _ in s.starts()) == ["x", "y", "z"], (out, s.starts())
+    assert s.states() == {"done": 3}
+    s.clean()
+    # The agent's own keeper of time dies: the agent is ended, and its work resumed.
+    s = Swarm(w, "orphan", ["o hang"])
+    p = s.start()
+    claim = until("the claim", lambda: next(iter((w.root / "swarm" / "orphan" / "attempts").glob("*.claim")), None))
+    until("work", lambda: (s.ledger / "o.child").exists())
+    os.kill(json.loads(claim.read_text())["pid"], signal.SIGKILL)
+    assert p.wait(120) == 0, s.out()
+    assert "interrupted" in s.out() and not alive(int((s.ledger / "o.child").read_text()))
+    s.steps("o", 2)
+    s.clean()
+
+
+def on_terminal(s, *options, agents):
+    """Runs the swarm as a shell would: with a terminal whose Ctrl-C goes to its whole group."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.clear()
+        os.environ.update({**s.w.env, **s.env})
+        os.chdir(s.w.tmp)
+        argv = s.argv(*options, agents=agents)
+        os.execv(argv[0], argv)
+    seen = []
+
+    def read():
+        try:
+            while data := os.read(fd, 4096):
+                seen.append(data.decode(errors="replace"))
+        except OSError:
+            pass
+    threading.Thread(target=read, daemon=True).start()
+    return pid, fd, lambda: "".join(seen)
+
+
+def ctrl_c(w):
+    s = Swarm(w, "once", ["a long", "b long", "c work", "d work"])
+    pid, fd, seen = on_terminal(s, agents=2)
+    until("two agents", lambda: len(s.live()) == 2)
+    os.write(fd, b"\x03")
+    until("the notice", lambda: "stopping: starting nothing new" in seen())
+    assert len(s.live()) == 2, "Ctrl-C reached the agents"
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 130, seen()
+    assert s.states() == {"done": 2, "queued": 2} and len(s.starts()) == 2, seen()
+    s.clean()
+    s.run()
+    assert s.states() == {"done": 4}
+    s = Swarm(w, "twice", ["a hang", "b hang", "c work"])
+    pid, fd, seen = on_terminal(s, agents=2)
+    until("both children", lambda: (s.ledger / "a.child").exists() and (s.ledger / "b.child").exists())
+    began = time.time()
+    os.write(fd, b"\x03")
+    until("the notice", lambda: "stopping: starting nothing new" in seen())
+    os.write(fd, b"\x03")
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 130 and time.time() - began < 60, seen()
+    assert not any(alive(int((s.ledger / f"{n}.child").read_text())) for n in "ab")
+    assert s.states() == {"queued": 3}
+    s.clean()
+    s.run()
+    for name in "ab":
+        s.steps(name, 2)
+        assert s.tasks()[name]["attempt"] == 2
+
+
+def stop_command(w):
+    s = Swarm(w, "stop", ["a long", "b hang", "c work"])
+    p = s.start(agents=2)
+    until("two agents", lambda: len(s.live()) == 2)
+    s.cmd("stop", s.name)
+    until("the notice", lambda: "stopping: starting nothing new" in s.out())
+    until("a to finish", lambda: s.tasks()["a"]["state"] == "done")
+    s.cmd("stop", s.name, "--now")
+    assert p.wait(60) == 130 and s.states() == {"done": 1, "queued": 2}, s.out()
+    # Without a supervisor it still reaches the agents.
+    s = Swarm(w, "headless", ["h hang"])
+    p = s.start()
+    until("the child", lambda: (s.ledger / "h.child").exists())
+    p.kill()
+    p.wait()
+    s.cmd("stop", s.name, "--now")
+    until("the end", lambda: s.states() == {"interrupted": 1})
+    s.clean()
+    s.run()
+    s.steps("h", 2)
+
+
+def low_disk(w):
+    """`df` says the disk is nearly full, then that it is not."""
+    s = Swarm(w, "lowdisk", [f"d{i} work" for i in range(4)])
+    fake = w.tmp / "fake-df"
+    fake.mkdir()
+    (fake / "free").write_text("1000")
+    (fake / "df").write_text(f'#!/bin/sh\necho Filesystem blocks Used Available Capacity Mounted\necho "a disk 9 9 $(cat {fake}/free) 99% /"\n')
+    (fake / "df").chmod(0o755)
+    s.env["PATH"] = f"{fake}:{w.env['PATH']}"
+    p = s.start("--min-free", "2M")
+    until("the notice", lambda: "low disk space" in s.out())
+    time.sleep(1.5)
+    assert not s.starts() and "low disk space" in s.cmd("status", s.name).stdout
+    (fake / "free").write_text("9000000")
+    assert p.wait(120) == 0, s.out()
+    assert s.states() == {"done": 4}
+
+
+def full_disk(w):
+    """A disk that really fills up under the agents: nothing is lost once there is room again."""
+    if subprocess.run(["unshare", "-rm", "true"], capture_output=True).returncode:
+        return "no unprivileged unshare"
+    s = Swarm(w, "fulldisk", [f"f{i} fill" for i in range(6)], root=w.tmp / "small")
+    s.root.mkdir()
+    listing, script = w.tmp / "small.json", w.tmp / "small.sh"
+    gitd = f"{w.binary} --root {s.root}"
+    run = " ".join("'" + a.replace("'", "'\\''") + "'" for a in s.argv("--min-free", "0", "--retries", "2", agents=3))
+    script.write_text(f"""set -u
+mount -t tmpfs -o size=60m none {s.root} && cp {w.root}/config {s.root}/config
+head -c 38000000 /dev/zero > {s.root}/filler
+timeout 60 {run} > {w.tmp}/small.1 2>&1; echo "first $?" >> {w.tmp}/small.1
+rm {s.root}/filler; mount -o remount,size=300m none {s.root} || exit 99
+{run.replace("'2'", "'9'")} > {w.tmp}/small.2 2>&1; code=$?
+{gitd} swarm status fulldisk --json > {listing}; {gitd} worker ps --json > {w.tmp}/small.ps
+exit $code
+""")
+    r = w.run("unshare", "-rm", "sh", script, env=s.env, code=None, timeout=400)
+    first, second = (w.tmp / "small.1").read_text(), (w.tmp / "small.2").read_text()
+    assert r.returncode == 0, (first[-2500:], second[-2500:], r.stderr[-1500:])
+    assert "first 0" not in first, "the disk was never full"
+    tasks = {t["title"].split()[0]: t for t in json.loads(listing.read_text())["tasks"]}
+    assert all(t["state"] == "done" for t in tasks.values()), tasks
+    for name, t in tasks.items():
+        s.steps(name, 2, t["branch"])
+    assert not (s.ledger / "double").exists()
+
+
+def output(w):
+    s = Swarm(w, "loud", ["l loud"])
+    s.run()
+    log = s.cmd("log", s.name, "1").stdout
+    assert len(log) < 18_000_000 and "bytes left out here" in log and "THE-END" in log
+    if not (shutil.which("age") and shutil.which("age-keygen")):
+        return "no age"
+    value = "s3cr3t-" + os.urandom(12).hex()
+    w.gitd("--root", w.root, "secret", "init")
+    w.gitd("--root", w.root, "secret", "set", "TOKEN", "--repo", "proj", inp=value)
+    s = Swarm(w, "masked", ["m secret"])
+    s.run("--secret", "TOKEN")
+    assert "the value is ***" in s.cmd("log", s.name, "1").stdout
+    for p in (w.root / "swarm" / "masked").rglob("*"):
+        assert not p.is_file() or value not in p.read_text(errors="replace"), p
+    s.clean()
+
+
+CASES = [hundred, failures, checks, closing, pausing, adoption, crashes, ctrl_c, stop_command, low_disk, full_disk, output]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=lambda p: str(pathlib.Path(p).resolve()))
+    parser.add_argument("--rounds", type=int, default=25)
+    parser.add_argument("--seed", type=int, default=random.randrange(1 << 30))
+    parser.add_argument("cases", nargs="*")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="gitd-swarmrun-"))
+    failed, w = [], None
+    print(f"seed {args.seed}")
+    try:
+        w = World(args.binary, tmp, args.seed)
+        for case in CASES:
+            if args.cases and case.__name__ not in args.cases:
+                continue
+            began = time.time()
+            try:
+                partly = case(w, args.rounds) if case is crashes else case(w)
+                print(f"ok   {case.__name__} ({time.time() - began:.1f}s)" + (f", partly skipped: {partly}" if partly else ""), flush=True)
+            except Exception:
+                import traceback
+                failed.append(case.__name__)
+                print(f"FAIL {case.__name__}: {traceback.format_exc()[-3500:]}", flush=True)
+    finally:
+        # Agents live in sessions of their own, so they are found by the directory they work for.
+        for p in pathlib.Path("/proc").glob("[0-9]*/environ"):
+            try:
+                if f"LEDGER={tmp}".encode() in p.read_bytes():
+                    os.kill(int(p.parent.name), signal.SIGKILL)
+            except OSError:
+                pass
+        if w:
+            w.server.kill()
+        if failed:
+            print(f"left {tmp}")
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{'FAILED: ' + ' '.join(failed) if failed else 'all passed'}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

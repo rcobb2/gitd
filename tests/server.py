@@ -118,23 +118,22 @@ def pkt(data):
 
 
 def connection_caps():
-    """One caller cannot take every acceptor, and is told to come back."""
+    """More local clients than there are places wait their turn; git would not retry a refusal."""
     s = Server("caps")
     s.seed("a")
     held = []
-    for _ in range(80):
+    for _ in range(96):
         c = socket.create_connection(("127.0.0.1", s.port), 10)
         c.sendall(post_head("a/git-upload-pack", "upload", 100) + b"ff00")
         held.append(c)
     time.sleep(1)
-    web = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
-    web.request("GET", "/a/info/refs?service=git-upload-pack", headers={"Host": "localhost", "Git-Protocol": "version=2"})
-    reply = web.getresponse()
-    assert reply.status == 503 and reply.getheader("Retry-After"), (reply.status, reply.headers)
-    assert "503" in git("ls-remote", s.url("a"), ok=False)
+    waiting = subprocess.Popen(["git", "ls-remote", s.url("a")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(2)
+    assert waiting.poll() is None, waiting.communicate()
     for c in held:
         c.close()
-    wait(lambda: "refs/heads/main" in git("ls-remote", s.url("a"), ok=False), 20, "the places to be freed")
+    out, err = waiting.communicate(timeout=20)
+    assert waiting.returncode == 0 and "refs/heads/main" in out, err
     s.stop()
 
 

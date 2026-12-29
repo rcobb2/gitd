@@ -21,6 +21,36 @@ pub fn build_output(path: str) -> bool {
     false
 }
 
+/// Whether an ignored `path` is covered by a `discard.<repo>` pattern. As in `.gitignore`, `*`
+/// stays within one name, a pattern with a slash before its end starts at the top of the
+/// checkout, any other matches at every depth, and a trailing slash means a directory.
+pub fn discardable(path: str, patterns: Vec<str>) -> bool {
+    let dir = path.ends_with("/")
+    let names = (if dir { path[0..path.len() - 1].clone() } else { path.clone() }).split("/")
+    for pattern in patterns {
+        let only_dirs = pattern.ends_with("/")
+        let wanted = (if only_dirs { pattern[0..pattern.len() - 1].clone() } else { pattern.clone() }).split("/")
+        let starts: u64 = if wanted.len() > 1 { 1 } else { names.len() }
+        for from in 0..starts {
+            let end = from + wanted.len()
+            if end > names.len() || (only_dirs && end == names.len() && !dir) { continue }
+            let same = for i in 0..wanted.len() {
+                if !gitd.results.glob(wanted[i], names[from + i]) { break false }
+            } else { true }
+            if same { return true }
+        }
+    }
+    false
+}
+
+fn discard_patterns(ctx: Ctx, repo: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in ctx.discard {
+        if d.repo == repo { for p in d.paths { out.push(p.clone()) } }
+    }
+    out
+}
+
 fn empty_directory(dir: str) -> bool needs { std.sys.Fs } {
     try { !holds_files(dir)? } catch {
         std.sys.IoError { .. } => false,
@@ -56,7 +86,7 @@ fn build_note(co: str, dropped: Vec<str>) -> str needs { std.sys.Process } {
 // counts as build output goes into `dropped`.
 // `status` rather than `ls-files --directory --no-empty-directory`, which leaves out ignored
 // files inside untracked directories.
-fn precious_ignored(co: str, under: str, mut dropped: Vec<str>) -> Vec<str>
+fn precious_ignored(co: str, under: str, patterns: Vec<str>, mut dropped: Vec<str>) -> Vec<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let out = net(co, [
@@ -67,7 +97,7 @@ fn precious_ignored(co: str, under: str, mut dropped: Vec<str>) -> Vec<str>
     for entry in gitd.gitcmd.records(out.view_of()) {
         if !entry.starts_with("!! ") { continue }
         let path = entry[3..entry.len()].clone()
-        if build_output(path) {
+        if build_output(path) || discardable("$under$path", patterns) {
             dropped.push("$under$path")
             continue
         }
@@ -79,7 +109,7 @@ fn precious_ignored(co: str, under: str, mut dropped: Vec<str>) -> Vec<str>
     for link in gitlinks(co, [])? {
         let sub = "$co/${link.path}"
         if !std.sys.Fs.exists("$sub/.git")? { continue }
-        for p in precious_ignored(sub, "$under${link.path}/", mut dropped)? { found.push(p.clone()) }
+        for p in precious_ignored(sub, "$under${link.path}/", patterns, mut dropped)? { found.push(p.clone()) }
     }
     found
 }
@@ -214,6 +244,8 @@ fn left_on_keeper(rec: Record, extra: str) -> str {
 fn remove_worker(ctx: Ctx, rec: Record)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
+    let co = checkout_path(ctx, rec)
+    if std.sys.Fs.exists(co)? { make_removable(co) }
     std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec)? }?
 }
 
@@ -223,9 +255,7 @@ fn remove_locked(ctx: Ctx, rec: Record)
     let store = store_of(ctx, rec.repo)
     let co = checkout_path(ctx, rec)
     if std.sys.Fs.exists(co)? {
-        make_removable(co)
-        let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
-        let _ = git(store, ["worktree", "remove", "--force", co.clone()])?
+        let _ = git(store, ["worktree", "remove", "--force", "--force", co.clone()])?
     } else {
         let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
         let _ = git(store, ["worktree", "prune", "--expire=now"])?
@@ -285,13 +315,16 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     let missing = keeper_has(ctx, rec, done.result.saved)?
     if !missing.is_empty() { return kept(rec, missing) }
     let dropped: Vec<str> = Vec.new()
-    let ignored = precious_ignored(co, "", mut dropped)?
+    let patterns = discard_patterns(ctx, rec.repo)
+    let ignored = precious_ignored(co, "", patterns, mut dropped)?
     if !ignored.is_empty() && !opts.discard_ignored {
         let result = kept(rec, "ignored files would be deleted; move them or discard them explicitly")
         result.ignored = move ignored
         return result
     }
-    let left = leftovers(ctx, rec, done.snap.head, ignored)?
+    let known = ignored.clone()
+    for p in dropped { known.push(p.clone()) }
+    let left = leftovers(ctx, rec, done.snap.head, known)?
     if !left.is_empty() && !opts.discard_local {
         let result = kept(rec, "stashes, side branches or nested repositories here were never uploaded; push them, or discard them explicitly")
         result.local = left.doomed()
@@ -307,7 +340,7 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     // Something still running here may have written one since the first look.
     if !opts.discard_ignored {
         let again: Vec<str> = Vec.new()
-        let late = precious_ignored(co, "", mut again)?
+        let late = precious_ignored(co, "", patterns, mut again)?
         if !late.is_empty() {
             let result = kept(rec, "ignored files appeared while closing; move them or discard them explicitly")
             result.ignored = move late
