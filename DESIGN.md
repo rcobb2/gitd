@@ -268,6 +268,59 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   removal or URL changes cancel an in-flight repository fetch. Configured peers are checked
   once a second; discovered peers change on the next successful tailnet scan.
 
+### shadow (optional, keepers)
+
+`shadow = /path` selects a dedicated directory, preferably on another filesystem. `shadow init`
+explicitly binds an empty destination to the keeper's persistent random ID. The updater never
+initializes or creates the destination. It checks the marker before writing and runs in that
+directory in its own process, so an unmount cannot redirect writes to the underlying filesystem.
+`shadow status` reports last success and pass start, checks the current binding, and warns about a
+shared filesystem. The server signals the update's process group on shutdown without waiting on
+an unresponsive destination.
+
+Ref changes through gitd put displaced branch and tag tips into local durable
+`refs/gitd/shadow-pending/` GC anchors before changing the ref. Gitd's serving ref scans skip
+that subtree; stock Git can still protect it during GC. An outage grows the queue; status warns
+when it gets large. The updater also retires copied anchors if stock Git packed them. Creation
+and deletion boundaries are recorded when those ref changes succeed.
+The low-priority updater, about every five seconds when idle, also observes current heads and tags.
+It copies objects with stock Git (no hardlinks, alternates, pruning, or updates on the source's
+public refs), appends `refs/shadow/history/<kind>/<time>/<heads-or-tags>/<name>`, then acknowledges pending
+anchors on the primary. Each ref is staged outside `refs/` and published after its objects,
+so a killed writer leaves no incomplete file for stock Git to treat as a ref. A checkpoint is published last,
+and includes the matching sync state, applied view, complete tip anchors and default branch.
+Checkpoints are checksummed manifests that share a single pin per referenced object. Capture does
+not enumerate archived history each pass. History times advance even if the wall clock goes back.
+`--at` with an exact log token selects that row. A wall-clock query selects the tip live in the
+recorded interval, including an outage's final change before the next observation.
+An interrupted update can leave extra objects or history but does not acknowledge an uncopied tip.
+Direct writes by stock Git are seen at the next scan; transient refs written and removed entirely
+between scans are outside this guarantee. Total loss of the primary before copying loses pending
+work; a failed or missing shadow does not reject a push.
+
+The shadow also saves the config and snapshots of the encrypted/signed secret data, trusted and
+revoked keys, version bookkeeping and optional tool settings. It never copies the private identity
+or signing key. Keep those two files in a separate, protected backup; without them the restored
+keeper cannot decrypt its secrets or sign as its old identity.
+
+`shadow check` verifies inventory, history receipts, metadata and checkpoint checksums, pinned
+objects, and the Git object store, including unreachable objects. It distinguishes behind from
+damaged. Restore reports skipped records and falls back to an earlier valid checkpoint or metadata
+snapshot. The updater repairs missing manifests when it can reproduce the exact contents. To accept
+the loss of a missing manifest after a newer one exists, use `shadow acknowledge <repo> <checkpoint>`
+and run `shadow check`. A lost capture remains visible until `shadow acknowledge`.
+Restore with the keeper stopped. A branch or tag restore creates
+`restored/<time>/<branch>`; a missing repository or root is prepared beside its destination and
+renamed into place. Whole-root restore lists skipped repos and exits nonzero after saving the
+others. A restored checkpoint carries its original sync state and view, so later
+observed deletions and edits on peers win as for an ordinary backup. Nothing on the shadow is
+removed by restore. There is no retention policy: unique Git objects, history refs and checkpoint
+metadata accumulate, including old ciphertext. To reclaim space, first stop shadow updates, make
+a separate copy, then remove unwanted history refs with their receipts under `gitd/shadow-history`,
+and old checkpoint manifests with their checksums.
+Keep the shared object pins needed by every retained checkpoint before running stock Git's garbage
+collector. Keep the latest complete checkpoint and the metadata snapshots you still need.
+
 ### publish (keepers)
 Sends chosen branches/tags to an external remote with the installed git, never forcing, only on an explicit command.
 Never sends `agent/*`, `conflict/*` or `refs/gitd/*`. Fetches the remote's branches back: fast-forward updates the
@@ -304,41 +357,57 @@ Keeps N agents working through a list on one machine. It has no way of its own t
 
 ```
 <root>/swarm/<name>/
-    swarm.json                 repository, supervisor's process, why it is paused
+    swarm.json                 repository, list file, supervisor's process, why it is paused
     swarm.lock, stop, stop-now
     tasks/<n>.json             state of a task; written only by the supervisor
     attempts/<n>.<a>.claim     exec's process and worker; made once, by a hard link
-    attempts/<n>.<a>.agent     the agent's process, written by the process that becomes it
+    attempts/<n>.<a>.agent     the agent's process; made once, by the process that becomes it or by a supervisor
+                               giving up the attempt, and then no agent starts; `.check` is the same for the check
     attempts/<n>.<a>.outcome   how agent and check ended; written by exec
     attempts/<n>.<a>.result    what `worker --json` printed: whether it closed, and why not
     logs/<n>.<a>.log           first 16 MiB and last 256 KiB of output, masked by the runner
 ```
 
-A task is its line in the list; its number stays the same when the list changes.
+A task is its line in the list; its number stays the same when the list changes. Only `#` alone or before a space is a
+comment. A swarm belongs to one list file unless `--name` says otherwise.
 
 | State | Meaning |
 |---|---|
-| queued | to be started, or resumed from its last worker after `not_before` |
+| queued | to be started, or resumed after `not_before`: in its last checkout if that is still here, else from the keeper |
 | running | an attempt was started; whether it still runs is read from its processes |
 | closing | the agent is done, the checkout could not be closed; only closing is tried again, five times |
 | done | agent exited 0, check passed, worker closed |
-| failed | more failures than `--retries`; a later run allowing more takes it up again |
+| failed | more failures than `--retries`; `--retry-failed` takes it up again, in its checkout if that is still here. One that never ran needs no asking |
 
 **Crash rules.** `tasks/<n>.json` says `running` before anything is spawned. An agent runs only under its exec's
 claim, and an attempt may be written off only by whoever holds its claim, so a supervisor that finds none takes it
-and a late exec then does nothing. That is what makes a second agent on one task impossible.
+and a late exec then does nothing. The same goes for the shell that becomes the agent and its `.agent` file. That is
+what makes a second agent on one task impossible.
+
+The worker's record names the agent too, and no checkout is closed while the process it names lives. So whatever dies
+first, the order is always: the agent ends, its work is saved, the checkout goes.
 
 - Supervisor killed: attempts go on to the end by themselves, limits and closing included. The next run waits for
   those alive and reads the files of those that ended. `stop --now` works without a supervisor, as exec looks for the file.
 - Runner killed: the agent goes on; the supervisor closes the worker afterwards.
-- Exec killed: nobody can learn the agent's exit status, so the supervisor ends the agent, closes and resumes. What it
-  writes between that worker's last snapshot and its end is lost. With no supervisor either, it runs until the next `run`.
-- Attempts cut off like this, or by a reboot, cost no retry up to five times per task.
+- Exec killed: nobody can learn the agent's exit status, so the supervisor ends the agent, saves, closes and resumes.
+  With no supervisor either, the agent runs until the next `run`. A group is only signalled if its leader is there with
+  the start time and boot noted for it; then all of it is ended, also what ignores SIGTERM. Children of an agent that
+  was gone before cannot be told from strangers and are left alone.
+- Attempts cut off like this, by a signal to exec or by a reboot, cost no retry up to five times per task, with a
+  growing wait from the second on.
+- An unfinished merge or rebase, or work inside a submodule, fits in no snapshot. It is not on the keeper, but its
+  checkout stays and the next attempt goes on in it (`gitd worker run`).
+- Could not be started (keeper away, a lock): waited for, doubling from `--wait` or 2 s, at no cost to the task. After
+  seven tries in a row the task is given up.
 - Ctrl-C and SIGTERM: the first starts nothing new, the second also ends the agents. SIGHUP is ignored.
 
 **Pause.** Three different tasks in a row failing within 10 seconds, or not starting at all, are taken for a broken
 setup. They get their retries back, and one task at a time is tried after `--wait`, doubling. An agent that outlives
 10 seconds or succeeds ends the pause; after six tries the run ends with exit status 3.
+
+**Log.** The cut after 16 MiB waits for the end of the line, up to 1 MiB more, because the runner outside masks secrets
+and would not know half of one. Only in a single line longer than that could one be split.
 
 **Disk.** Before each start `df` is asked for the space at the root (`--min-free`). State that cannot be written is
 kept in memory and tried again. A run told to stop does not wait for that, and the next one sees it as a crash.

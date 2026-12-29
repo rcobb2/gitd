@@ -26,6 +26,18 @@ pub fn attach(ctx: Ctx, worker: str, pid: u64)
     }?
 }
 
+/// Records the process that does the work below the command. Until it has ended the checkout is
+/// not closed, even if the command itself is gone. Fails when the worker is closed already.
+pub fn attach_agent(ctx: Ctx, worker: str, pid: u64) needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
+    let found = find(ctx, worker)?
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        rec.agent = pid
+        rec.agent_start = process_start(pid)
+        write_record(ctx, rec)?
+    }?
+}
+
 fn forward(watcher: std.sys.SignalWatcher, pid: u64)
     needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
 {

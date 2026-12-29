@@ -168,22 +168,61 @@ pub fn exec_cancellable(
 pub fn exec_background(
     cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Finished needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let cmd = command(cwd, args, env, timeout_ns)
+    exec_low_priority(command(cwd, args, env, timeout_ns), timeout_ns, limit, stop)?
+}
+
+pub fn exec_low_priority(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    abandon: bool = false)
+    -> Finished needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = cmd.clone()
     let lowered: Vec<str> = ["-n", "19"]
     if std.sys.Fs.exists("/usr/bin/ionice")? {
         for a in ["ionice", "-c", "3"] { lowered.push(a.clone()) }
     }
-    lowered.push("git")
+    lowered.push(cmd.program.clone())
     for a in cmd.args { lowered.push(a.clone()) }
     cmd.program = "nice"
     cmd.args = lowered
-    supervise(cmd, timeout_ns, limit, stop, { => false })?
+    supervise(cmd, timeout_ns, limit, stop, { => false }, true, abandon)?
 }
 
-priv fn supervise(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>, cancelled: () -> bool)
+pub fn exec_in_group(cmd: std.sys.Command, timeout_ns: u64, limit: u64)
+    -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move stop)
+    supervise(cmd, timeout_ns, limit, stop, { => false }, false)?
+}
+
+pub fn fetch_in_group(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64)
+    -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    exec_in_group(command(cwd, args, env, timeout_ns), timeout_ns, limit)?
+}
+
+priv fn terminate(move child: std.sys.IoChild, abandon: bool) needs { std.sys.Process } {
+    if !abandon { child.abort(); return }
+    let pid = child.pid()
+    if pid != 0 {
+        let signal = std.sys.command("/bin/sh")
+        signal.cwd = "/"
+        signal.args = ["-c", "kill -KILL -\"$1\"", "shadow-stop", "$pid"]
+        signal.timeout_ns = 500_000_000
+        let _ = try std.sys.run_bytes(signal, 4096)
+    }
+    let outcome = child.detach()
+    match move outcome {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child: remaining, .. } = move e
+            std.sys.IoChild.abort(move remaining)
+        },
+    }
+}
+
+priv fn supervise(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    cancelled: () -> bool, own_group: bool = true, abandon: bool = false)
     -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(cmd, .{
-        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: own_group, reset_sigpipe: true,
     })?
     child.close_stdin()
     let captured = try read_until_exit(mut child, stop, limit, std.sys.Clock.now() + timeout_ns, cancelled)
@@ -193,11 +232,11 @@ priv fn supervise(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.s
             Finished { code: exit_code(status), stdout, stderr: std.sys.decode_utf8_lossy(stderr), truncated: false }
         }
         .Ok(.None) => {
-            child.abort()
+            terminate(move child, abandon)
             Finished { code: 137, stdout: [], stderr: "git output exceeded its limit", truncated: true }
         }
         .Err(e) => {
-            child.abort()
+            terminate(move child, abandon)
             fail e
         }
     }

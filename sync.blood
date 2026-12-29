@@ -539,9 +539,18 @@ priv fn settle(wanted: Vec<Named>, actual: Vec<Named>, before: Vec<Named>, block
     out
 }
 
+priv fn named(state: gitd.syncstate.State, id: git.Oid) -> bool {
+    for name in state.names() {
+        for e in state.siblings(name) { if e.oid == id { return true } }
+    }
+    false
+}
+
 // Advertise every complete live value, including versions hidden by a fast-forward,
 // under its object ID. Add anchors before publication; a later idle pass prunes them.
-priv fn anchor_tips(repo: git.Repo, mut store: gitd.objread.Store, complete: Vec<str>, prune: bool)
+// An anchor whose object is gone is evidence of damage only while the state still names that object. Any
+// other is a leftover, and one of those is enough to make every `git repack` fail.
+priv fn anchor_tips(repo: git.Repo, mut store: gitd.objread.Store, state: gitd.syncstate.State, complete: Vec<str>, prune: bool)
     needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
     let existing: Vec<str> = []
     for r in gitd.refs.merged(repo)? {
@@ -551,8 +560,8 @@ priv fn anchor_tips(repo: git.Repo, mut store: gitd.objread.Store, complete: Vec
         if id.to_hex() != target { continue }
         existing.push(target.clone())
         if prune && !included(complete, target) {
-            let header: Option<git.object.Header> = try store.read_header(id)
-            if header.is_some() { apply_change(repo, r.name, id, git.Oid.zero(.Sha1), true)? }
+            let present = try { let _ = store.read_header(id)?; true } catch { git.Error.ObjectNotFound => false, _ => continue }
+            if present || !named(state, id) { apply_change(repo, r.name, id, git.Oid.zero(.Sha1), present)? }
         }
     }
     existing.sort()
@@ -676,13 +685,13 @@ priv fn save_state(repo: git.Repo, text: str)
     if old != id { apply_change(repo, STATE_REF, old, id, false)? }
 }
 
-priv fn apply_change(repo: git.Repo, name: str, old: git.Oid, new: git.Oid, keep: bool)
+priv fn apply_change(repo: git.Repo, name: str, old: git.Oid, new: git.Oid, keep: bool, root: str = "")
     needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let done = gitd.refs.apply(repo, [gitd.refs.Update { name: name.clone(), old, new }], keep, unix_now())?
+    let done = gitd.refs.apply(repo, [gitd.refs.Update { name: name.clone(), old, new }], keep, unix_now(), root)?
     done[0].clone()?
 }
 
-priv fn recover(repo: git.Repo)
+priv fn recover(repo: git.Repo, root: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let path = "${sync_dir(repo)}/sync-journal"
     let .Some(text) = bounded(path, MAX_JOURNAL)? else { return }
@@ -734,7 +743,7 @@ priv fn recover(repo: git.Repo)
             }
             if current == new { continue }
             if current == old {
-                let applied: Option<()> = try apply_change(repo, change.name, old, new, true)
+                let applied: Option<()> = try apply_change(repo, change.name, old, new, true, root)
                 if applied.is_some() { continue }
                 let seen: Option<git.Oid> = try ref_id(repo, change.name)
                 let current = seen ?? old
@@ -788,7 +797,7 @@ priv fn recover(repo: git.Repo)
         }
         if recorded != merged {
             let complete = complete_objects(repo, mut store, recorded, trusted)?
-            anchor_tips(repo, mut store, complete, false)?
+            anchor_tips(repo, mut store, recorded, complete, false)?
             journal.state = gitd.syncstate.encode(recorded)
         }
         if !blocked.is_empty() { write_status_list("${sync_dir(repo)}/sync-blocked", std.json.encode(blocked))? }
@@ -850,8 +859,9 @@ priv fn reconcile(repo: git.Repo, lane: str, incoming: Option<gitd.syncstate.Sta
     std.sys.Fs.make_dir_all(dir)?
     let lock = std.sys.Fs.lock_path(lane)?
     defer std.sys.Fs.Lock.release(move lock)
+    let root = std.path.parent(std.path.parent(lane) ?? ".") ?? ""
     gitd.refs.recover_locks(repo)?
-    recover(repo)?
+    recover(repo, root)?
     let text = state_text(repo, STATE_REF)?
     let legacy = (text ?? "").starts_with(gitd.syncstate.LEGACY)
     let seed_refs = legacy || text.is_none()
@@ -909,13 +919,13 @@ priv fn reconcile(repo: git.Repo, lane: str, incoming: Option<gitd.syncstate.Sta
     }
     view.sort_by { a, b => std.text.cmp(a.name, b.name) }
     let save = legacy || !changes.is_empty() || state != old || text.is_none() || view != before
-    anchor_tips(repo, mut store, complete, !save)?
+    anchor_tips(repo, mut store, state, complete, !save)?
     anchor_held(repo, mut store, held, complete)?
     if save {
         let journal = Journal { base: gitd.syncstate.encode(base), state: gitd.syncstate.encode(state), view, changes, finish: false }
         save_journal("$dir/sync-journal", journal)?
         Writers.recorded(repo.common_dir, node, state)
-        recover(repo)?
+        recover(repo, root)?
     }
     if rejected is .Some(e) { fail e.clone() }
 }

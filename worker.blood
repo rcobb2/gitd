@@ -81,6 +81,9 @@ pub struct Record {
     secrets: Vec<str> = [],
     /// Why the last automatic save did not happen; empty when it did.
     autosave_error: str = "",
+    /// A process below `pid` that does the work and may outlive it.
+    agent: u64 = 0,
+    agent_start: u64 = 0,
 }
 
 @derive(std.Json)
@@ -314,8 +317,12 @@ fn may_be(pid: u64, started: u64) -> bool needs { std.sys.Fs, gitd.proc.Native }
     }
 }
 
+fn lives(pid: u64, start: u64) -> bool needs { std.sys.Fs, gitd.proc.Native } {
+    pid != 0 && start != 0 && may_be(pid, start)
+}
+
 fn alive(rec: Record) -> bool needs { std.sys.Fs, gitd.proc.Native } {
-    rec.pid != 0 && rec.pid_start != 0 && may_be(rec.pid, rec.pid_start)
+    lives(rec.pid, rec.pid_start) || lives(rec.agent, rec.agent_start)
 }
 
 fn effective_state(rec: Record) -> str needs { std.sys.Fs, gitd.proc.Native } {
@@ -389,13 +396,14 @@ fn remote_oid(remote: Remote, name: str) -> str {
     ""
 }
 
-// A git that died while holding shallow.lock leaves it, and every later fetch then fails. It is
-// removed only when it is over a minute old and no git process is working under this repo's
-// directory or naming it; where that cannot be told (no /proc, or no lsof on a Mac) it stays.
+// A git that died while holding a lock leaves it, and whatever needs it then fails. It is removed
+// only when no git process is working under `$1` or naming it, and with `$3` only when it is over a
+// minute old too; where that cannot be told (no /proc, or no lsof on a Mac) it stays.
 const DROP_STALE_LOCK: str = r#"
-dir=$(cd "$1" && pwd -P) || exit 0
-lock="$dir/store.git/shallow.lock"
-[ -n "$(find "$lock" -mmin +1 2>/dev/null)" ] || exit 0
+dir=$(cd "$1" && pwd -P) && lock="$2" || exit 0
+# Made by heal_shallow, whose callers hold the store lock as we do: its maker is dead.
+if [ "$lock" -ef "$dir/store.git/gitd-shallow" ]; then rm -f "$lock"; exit 0; fi
+[ -z "$3" ] || [ -n "$(find "$lock" -mmin +1 2>/dev/null)" ] || exit 0
 if [ -r /proc/self/comm ]; then
   for p in /proc/[0-9]*; do
     read -r name 2>/dev/null < "$p/comm" || continue
@@ -418,12 +426,12 @@ fi
 rm -f "$lock"
 "#
 
-fn drop_stale_lock(ctx: Ctx, repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn drop_stale_lock(dir: str, lock: str, only_old: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     // Git Bash has a /proc that lists only its own processes, not a native git.
     if std.os.windows() { return }
-    if !std.sys.Fs.exists("${store_of(ctx, repo)}/shallow.lock")? { return }
+    if !std.sys.Fs.exists(lock)? { return }
     let cmd = std.sys.command("sh")
-    for a in ["-c", DROP_STALE_LOCK, "sh", repo_dir(ctx, repo)] { std.sys.arg(mut cmd, a) }
+    for a in ["-c", DROP_STALE_LOCK, "sh", dir.clone(), lock.clone(), if only_old { "old" } else { "" }] { std.sys.arg(mut cmd, a) }
     // A lock that stays is reported by the git that runs into it.
     let _ = try std.sys.run_bytes(cmd, 0)
 }
@@ -439,8 +447,8 @@ fn fetch(ctx: Ctx, repo: str, flags: Vec<str>, specs: Vec<str>)
     args.push("--end-of-options")
     args.push(url_of(ctx, repo))
     for s in specs { args.push(s.clone()) }
-    drop_stale_lock(ctx, repo)?
     let dir = store_of(ctx, repo)
+    drop_stale_lock(repo_dir(ctx, repo), "$dir/shallow.lock", true)?
     let _ = net(dir, args) catch { e => {
         let scanned: Option<gitd.refs.FetchDamage> = try { gitd.refs.fetch_damage(git.open_bare(dir)?)? }
         let .Some(damage) = scanned else { fail e.clone() }
@@ -515,12 +523,14 @@ fn heal_shallow(store: str)
         }
     }
     if !dropped { return }
-    // git's own lock name, so a fetch run by an agent cannot interleave.
+    // git's own lock name, so a fetch run by an agent cannot interleave. It is a second name for a
+    // file of ours, which tells it from git's if we are killed before it is gone.
     let lock = "$store/shallow.lock"
-    let fd = std.sys.Fs.open(lock, std.sys.OpenHow.CreateNew)?
-    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(kept_marks).view_of())
-    std.sys.Fs.close(move fd)?
-    written?
+    let ours = "$store/gitd-shallow"
+    drop_file(ours)
+    std.sys.Fs.write(ours, std.bytes.of_str(kept_marks))?
+    defer drop_file(ours)
+    std.sys.Fs.link_os(std.path.OsPath.from_str(ours), std.path.OsPath.from_str(lock))?
     std.sys.Fs.rename(lock, path)?
     if kept_marks.is_empty() { std.sys.Fs.remove(path)? }
 }

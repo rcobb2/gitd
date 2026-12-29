@@ -9,7 +9,11 @@ const DRAIN_NS: u64 = 1_000_000_000
 const MAX_LOG: u64 = 16_777_216
 const KEEP_TAIL: u64 = 262_144
 
-// Notes the process that becomes the agent before it does, so that no agent is ever unknown.
+/// How far past `MAX_LOG` the end of a line is looked for, where the log is cut.
+const MAX_LINE: u64 = 1_048_576
+
+// Notes the process that becomes the agent before it does, so that no agent is ever unknown, and
+// none starts once the attempt was given up or its checkout closed.
 const LAUNCH: str = r#""$1" swarm mark "$2" "$$" || exit 126
 shift 2
 exec "$@"
@@ -20,36 +24,54 @@ pub struct Attempt { dir: str, number: u64, attempt: u64, timeout: u64, check: s
 // ---------------------------------------------------------------------------
 // Output
 
-/// Passes on the first `MAX_LOG` bytes and, at the end, the last of what it left out.
-struct Log { written: u64 = 0, dropped: u64 = 0, tail: std.bytes.Bytes }
+/// Passes on the first `MAX_LOG` bytes and, at the end, the last of what it left out. It cuts
+/// between lines: half a secret would not be recognised, and so not masked, further out.
+struct Log { written: u64 = 0, cut: bool = false, dropped: u64 = 0, tail: std.bytes.Bytes }
 
 fn put(bytes: [u8]) needs { std.sys.Stdio } {
     // The agent goes on when nobody can take its output any more.
     let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)
 }
 
+/// The index after the first newline at or after `from`, or 0.
+fn line_end(bytes: [u8], from: u64) -> u64 {
+    for i in from..bytes.len() { if bytes[i] == '\n' { return i + 1 } }
+    0
+}
+
+/// How many of `bytes` still go to the log.
+fn Log.room(mut l: Log, bytes: [u8]) -> u64 {
+    if l.cut { return 0 }
+    if l.written + bytes.len() < MAX_LOG { return bytes.len() }
+    let end = line_end(bytes, if l.written < MAX_LOG { MAX_LOG - l.written - 1 } else { 0 })
+    l.cut = end > 0 || l.written + bytes.len() > MAX_LOG + MAX_LINE
+    if end > 0 { end } else { std.num.min(bytes.len(), MAX_LOG + MAX_LINE - l.written) }
+}
+
 fn Log.add(mut l: Log, bytes: [u8]) needs { std.sys.Stdio } {
-    let room = std.num.min(MAX_LOG - l.written, bytes.len())
+    let room = l.room(bytes)
     if room > 0 { put(bytes[0..room]) }
     l.written += room
     if room == bytes.len() { return }
     l.dropped += bytes.len() - room
     l.tail.push_bytes(bytes[room..bytes.len()])
-    if l.tail.len() > KEEP_TAIL * 2 { l.trim() }
+    if l.tail.len() > KEEP_TAIL * 2 { l.trim(KEEP_TAIL) }
 }
 
-fn Log.trim(mut l: Log) {
-    if l.tail.len() <= KEEP_TAIL { return }
+fn Log.trim(mut l: Log, keep: u64) {
     let kept = std.bytes.Bytes.new()
-    kept.push_bytes(l.tail.view_of()[l.tail.len() - KEEP_TAIL..l.tail.len()])
+    kept.push_bytes(l.tail.view_of()[l.tail.len() - keep..l.tail.len()])
     l.tail = move kept
 }
 
 fn Log.finish(mut l: Log) needs { std.sys.Stdio } {
-    if l.dropped == 0 { return }
-    l.trim()
-    line("${l.dropped - l.tail.len()} bytes left out here")
-    put(l.tail.view_of())
+    if l.tail.len() > KEEP_TAIL { l.trim(KEEP_TAIL) }
+    if l.dropped > l.tail.len() {
+        let from = line_end(l.tail.view_of(), 0)
+        l.trim(if from == 0 { 0 } else { l.tail.len() - from })
+        line("${l.dropped - l.tail.len()} bytes left out here")
+    }
+    if l.tail.len() > 0 { put(l.tail.view_of()) }
 }
 
 fn line(text: str) needs { std.sys.Stdio } { put(std.bytes.of_str("\ngitd: $text\n").view_of()) }
@@ -57,14 +79,17 @@ fn line(text: str) needs { std.sys.Stdio } { put(std.bytes.of_str("\ngitd: $text
 // ---------------------------------------------------------------------------
 // Running one command
 
-struct Ended { status: u64, stopped: bool = false, timed_out: bool = false }
+/// `cause` is empty when it ended by itself, else stopped, cut or timeout.
+struct Ended { status: u64, cause: str = "" }
 
-fn asked_to_stop(at: Attempt, watcher: std.sys.SignalWatcher) -> bool
+/// "stopped" when the user stopped the swarm. "cut" when this process is told to end, which may be
+/// anyone's doing, the agent's own too, and so must not go on for ever.
+fn asked_to_stop(at: Attempt, watcher: std.sys.SignalWatcher) -> str
     needs { std.sys.Fs, std.sys.Signals } fails { std.sys.IoError }
 {
-    let asked = std.sys.Fs.exists(stop_path(at.dir, true))?
-    while std.sys.Signals.try_recv(watcher)?.is_some() { asked = true }
-    asked
+    let signalled = false
+    while std.sys.Signals.try_recv(watcher)?.is_some() { signalled = true }
+    if std.sys.Fs.exists(stop_path(at.dir, true))? { "stopped" } else if signalled { "cut" } else { "" }
 }
 
 fn read_more(mut child: std.sys.IoChild, mut log: Log, wait_ns: u64) -> bool
@@ -101,32 +126,35 @@ fn wait_for(at: Attempt, mut child: std.sys.IoChild, watcher: std.sys.SignalWatc
         }
         let now = std.sys.Clock.now()
         if told == 0 {
-            ended.stopped = asked_to_stop(at, watcher)?
-            ended.timed_out = !ended.stopped && at.timeout > 0 && now - began > at.timeout * 1_000_000_000
-            if ended.stopped || ended.timed_out {
-                signal_group(group, "TERM")
+            ended.cause = asked_to_stop(at, watcher)?
+            if ended.cause.is_empty() && at.timeout > 0 && now - began > at.timeout * 1_000_000_000 { ended.cause = "timeout" }
+            if !ended.cause.is_empty() {
+                let _ = signal_group(group, "TERM")
                 told = now
             }
         } else if !killed && now - told > GRACE_NS {
-            signal_group(group, "KILL")
+            let _ = signal_group(group, "KILL")
             killed = true
         }
     }
     // What it left running goes too: the checkout is about to be closed.
-    if open { signal_group(group, "TERM") }
+    if open { let _ = signal_group(group, "TERM") }
     let until = std.sys.Clock.now() + DRAIN_NS
     while open && std.sys.Clock.now() < until { open = read_more(mut child, mut log, POLL_NS)? }
     ended
 }
 
 /// Runs `argv` in the checkout with no stdin and in its own process group, all of which is gone
-/// when this returns.
-fn run_one(at: Attempt, argv: Vec<str>, env: Vec<str>, watcher: std.sys.SignalWatcher) -> Ended
+/// when this returns. `kind` names the file that says which process it is.
+fn run_one(at: Attempt, kind: str, argv: Vec<str>, env: Vec<str>, watcher: std.sys.SignalWatcher) -> Ended
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let cmd = std.sys.command("sh")
+    for a in ["-c", LAUNCH, "gitd-$kind", std.sys.Process.self_path()?, attempt_path(at.dir, at.number, at.attempt, kind)] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in argv { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(gitd.gitcmd.environment(env))
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
@@ -186,16 +214,17 @@ fn check(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, at: Attempt, env: Vec<st
     let head = gitd.worker.rev(".", "HEAD")?
     let exact = !head.is_empty() && !dirty()?
     line("check: ${at.check}")
-    let ended = run_one(at, ["sh", "-c", at.check.clone()], env, watcher)?
-    if ended.stopped { return Outcome { ended: "stopped", error: "stopped during the check", status: ended.status } }
-    let passed = ended.status == 0 && !ended.timed_out
+    let ended = run_one(at, "check", ["sh", "-c", at.check.clone()], env, watcher)?
+    if ended.cause == "cut" { return cut_off(ended.status) }
+    if ended.cause == "stopped" { return Outcome { ended: "stopped", error: "stopped during the check", status: ended.status } }
+    let passed = ended.status == 0 && ended.cause.is_empty()
     if exact {
         record(ctx, rec, at, head, passed)
     } else {
         line("the check's result was not recorded: the checkout has changes that are not committed")
     }
     if passed { return Outcome { ended: "ok" } }
-    let how = if ended.timed_out { "timed out after ${at.timeout}s" } else { describe(ended.status) }
+    let how = if ended.cause == "timeout" { "timed out after ${at.timeout}s" } else { describe(ended.status) }
     Outcome { ended: "check", error: "the check failed ($how): ${at.check}", status: ended.status }
 }
 
@@ -204,18 +233,18 @@ fn work(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, at: Attempt, argv: Vec<st
     fails { std.sys.IoError, gitd.Error }
 {
     let t = read_task(task_path(at.dir, at.number))?
-    if asked_to_stop(at, watcher)? { return Outcome { ended: "stopped", error: "stopped before the agent started" } }
+    let cause = asked_to_stop(at, watcher)?
+    if cause == "cut" { return cut_off(0) }
+    if cause == "stopped" { return Outcome { ended: "stopped", error: "stopped before the agent started" } }
     let last = if t.detail.is_empty() { t.error.clone() } else { "${t.error}\n\n${t.detail}" }
     let env: Vec<str> = ["GITD_TASK=${t.text}", "GITD_ATTEMPT=${at.attempt}", "GITD_LAST_ERROR=$last"]
-    let launch: Vec<str> = [
-        "sh", "-c", LAUNCH, "gitd-agent", std.sys.Process.self_path()?, attempt_path(at.dir, at.number, at.attempt, "agent"),
-    ]
-    for a in with_task(argv, t.text) { launch.push(a.clone()) }
     line("attempt ${at.attempt} of task ${at.number}")
-    let ended = run_one(at, launch, env, watcher)?
-    let out = if ended.stopped {
+    let ended = run_one(at, "agent", with_task(argv, t.text), env, watcher)?
+    let out = if ended.cause == "cut" {
+        cut_off(ended.status)
+    } else if ended.cause == "stopped" {
         Outcome { ended: "stopped", error: "stopped before it was finished", status: ended.status }
-    } else if ended.timed_out {
+    } else if ended.cause == "timeout" {
         Outcome { ended: "timeout", error: "timed out after ${at.timeout}s", status: ended.status }
     } else if ended.status != 0 {
         Outcome { ended: "exit", error: describe(ended.status), status: ended.status }
@@ -226,6 +255,10 @@ fn work(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, at: Attempt, argv: Vec<st
     }
     out.commits = commits_since(if t.base.is_empty() { rec.base_oid } else { t.base })?
     out
+}
+
+fn cut_off(status: u64) -> Outcome {
+    Outcome { ended: "cut", error: "the attempt was cut off: a signal ended gitd", status }
 }
 
 /// Runs the attempt in the current worker's checkout and returns the status to exit with.

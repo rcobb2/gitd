@@ -1,7 +1,19 @@
 namespace gitd.swarm
 
 test "a list is its lines, each once" {
-    assert parse_list("# plan\n\n  fix a \nfix b\r\n#x\nfix a\n@b.md") == ["fix a", "fix b", "@b.md"]
+    let list = parse_list("# plan\n\n  fix a \nfix b\r\n#412 x\n#\nfix a\n@b.md")
+    assert list.lines == ["fix a", "fix b", "#412 x", "@b.md"] && list.comments == 2 && list.duplicates == 1
+}
+
+test "a long log is cut between lines" {
+    let l = Log { tail: std.bytes.Bytes.new(), written: MAX_LOG - 4 }
+    assert l.room(std.bytes.of_str("ab").view_of()) == 2 && !l.cut
+    assert l.room(std.bytes.of_str("abcdef\ngh\n").view_of()) == 7 && l.cut
+    assert l.room(std.bytes.of_str("x\n").view_of()) == 0
+    let whole = Log { tail: std.bytes.Bytes.new(), written: MAX_LOG - 4 }
+    assert whole.room(std.bytes.of_str("abc\ndef").view_of()) == 4 && whole.cut
+    let endless = Log { tail: std.bytes.Bytes.new(), written: MAX_LOG + MAX_LINE - 2 }
+    assert endless.room(std.bytes.of_str("abcdef").view_of()) == 2 && endless.cut
 }
 
 test "df's answer survives a file system name with spaces" {

@@ -1,17 +1,25 @@
 # gitd
 
-A decentralized Git server for a small crew of machines and coding agents, written in
+**Agents die. Their work doesn't.**
+
+A Git server for running a swarm of coding agents on one machine, written in
 [Blood](https://github.com/anomalyco/blood). It speaks ordinary Git over HTTP, so stock `git` works against it.
 
-- **Workers** do the work. Each gets a small checkout of one branch instead of a clone with twenty worktrees.
-- **Keepers** hold every repo and sync with each other. There is no main server; any keeper can be offline.
-- **Your remote** (GitHub, for example) only receives the finished branches you choose to publish.
+- **A keeper** is the server: one process and a folder of plain bare repos.
+- **Workers** are agents, or you. Each gets a small checkout of one branch, and what it does is saved as it goes. When
+  one is killed, the next goes on from there.
+- **`gitd swarm`** keeps N agents busy with a list of tasks. **`gitd land`** merges what you like. `main` cannot be
+  rewritten or deleted by a push.
 
 ```
- workers  ──push──▶  keepers  ──publish──▶  GitHub
- (agents,            (sync with
-  machines)           each other)
+ agent ─┐
+ agent ─┼──push──▶  keeper  ──land──▶  main  ──publish──▶  GitHub
+ agent ─┘             │                                    (if you want)
+                      └──▶ shadow copy on another disk
 ```
+
+One machine is all it needs. You can add more: workers on other machines, or a second keeper that syncs with the first,
+where either can be offline.
 
 > **Status: young.** It has a large test suite but little real use: so far two machines and a few repos. Blood
 > itself is pre-alpha.
@@ -53,14 +61,16 @@ exits 0, the check passes and its branch is on the keeper. A failed one is tried
 (`--retries`, default 1). If several fail within seconds, say because a login expired, the swarm pauses and says why.
 
 ```sh
-gitd swarm status                 # every task: state, branch, log
+gitd swarm status                 # what runs or failed; --all: every task with its branch
 gitd swarm log project-tasks 7    # what the agent on task 7 printed
 gitd swarm stop project-tasks     # or Ctrl-C: let running agents finish; again, or --now: end them, keep their work
 ```
 
-Run the same command again to go on, after a stop, a crash or adding lines to the list. If only the supervisor dies,
-the agents carry on and the next run picks them up. Nothing is merged: review the branches, then `gitd land` them.
-`gitd swarm help` lists the other options. The agent needs flags that let it work without asking anyone.
+Run the same command again to go on, after a stop, a crash or adding lines to the list; with `--retry-failed` it takes
+up failed tasks again too. If only the supervisor dies, the agents carry on and the next run picks them up. Whatever
+an agent leaves running is ended with it, except a child that started a session of its own (`setsid`). Nothing is
+merged: review the branches, then `gitd land` them. `gitd swarm help` lists the other options. The agent needs flags
+that let it work without asking anyone.
 
 ## Finished work and `main`
 
@@ -97,9 +107,9 @@ guide that teaches an agent all of this (the same text as `skills/gitd/SKILL.md`
 - Closing deletes the checkout, so it refuses when ignored files other than common build output would go with it.
   List what may go in `~/.gitd/config`: `discard.project = trunk/Build/,*.pak`.
 
-## Across a tailnet
+## More machines
 
-Machines find each other and prove who they are through [Tailscale](https://tailscale.com); gitd has no accounts
+All of this is optional. Machines find each other and prove who they are through [Tailscale](https://tailscale.com); gitd has no accounts
 or passwords. Tag keepers `tag:gitd-keeper` and workers `tag:gitd`. `gitd setup` prints the policy to add and the
 one command each keeper runs. gitd never changes your Tailscale settings itself.
 
@@ -177,3 +187,22 @@ Tested with git 2.39.5 on a Mac and 2.49 on Windows.
 `./test.sh quick` runs the unit tests and the main end-to-end checks.
 
 MIT licensed.
+## Shadow backup
+
+Set `shadow = /path/to/backup` in a keeper's `config`. Use a dedicated empty directory on another
+disk or mounted share. Run `gitd --root <keeper-root> shadow init` while it is mounted, then
+restart `gitd serve`. `gitd shadow status` reports failures without stopping the keeper.
+`gitd shadow acknowledge` clears a reported capture loss after you've reviewed it.
+`gitd shadow check [repo]` checks the archives and reports when they are behind; `gitd shadow log
+<repo> [branch]` lists saved tips and time tokens. The bare repositories under `repos/` are readable with
+stock Git (`git show-ref` lists the `refs/shadow/` history). History grows without a retention limit.
+
+Stop the keeper before restoring. `gitd shadow restore <repo> <branch> [--at TIME]` creates a
+`restored/<time>/<branch>` branch or tag. `gitd shadow restore <repo>` recreates a missing repo; for a
+lost root use `gitd --root <missing-root> shadow restore --from <shadow-path>`. The destination
+root must not exist; name an unused path on the mounted disk. Exit 1 with `skipped` means the
+restore was partial. Edit `shadow =` in the restored config if the backup moved, then start `serve`.
+Changes not yet copied can be lost if the keeper's disk fails. The backup includes encrypted
+secret files but not `secret/identity` or `secret/signing`; keep encrypted offline copies of both
+private files. Restore them to the same paths with permissions `0600`. Without them the restored
+keeper cannot read its secrets or sign as that identity.

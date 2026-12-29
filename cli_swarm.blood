@@ -3,16 +3,17 @@ namespace gitd.cli_swarm
 
 const USAGE: str = """
 usage: gitd swarm run <repo> <tasks-file> --agents N [options] -- cmd args...
-       gitd swarm status [NAME] [--json]
+       gitd swarm status [NAME] [--all | --json]
        gitd swarm log NAME TASK [--attempt A]
        gitd swarm stop NAME [--now]
 
-Keeps N agents working through a list, one task per line (`#` starts a comment, `@file.md` takes
+Keeps N agents working through a list, one task per line (`# ` starts a comment, `@file.md` takes
 the text from a file next to the list). Each runs `cmd` in a worker of its own, with the task in
 $$GITD_TASK and in place of an argument `{task}`. Running the same list again goes on with it.
 
   --name NAME       default: from the repository and the file name
   --retries N       tries after a failure, which resume the saved work (default 1)
+  --retry-failed    take up again what failed in an earlier run
   --timeout 2h      for one attempt; 0 for none (default 2h)
   --check 'CMD'     run in the checkout; the task is done only if it passes
   --wait 30s        before the first retry, doubling after that
@@ -20,7 +21,7 @@ $$GITD_TASK and in place of an argument `{task}`. Running the same list again go
   --secret NAME     hand the agent a secret, masked in its log (repeatable)
 
 Ctrl-C lets running agents finish; a second one ends them and saves their work. `stop` does the
-same from elsewhere. Nothing is merged or published: `status` lists the branches to review.
+same from elsewhere. Nothing is merged or published: `status --all` lists the branches to review.
 """
 
 fn usage() -> u8 needs { std.sys.Stdio } {
@@ -81,6 +82,7 @@ fn run(root: str, words: Vec<str>) -> u8
 {
     let spec = gitd.cli_worker.Spec {
         values: ["--agents", "--name", "--retries", "--timeout", "--check", "--wait", "--min-free", "--secret"],
+        switches: ["--retry-failed"],
     }
     let .Some(w) = gitd.cli_worker.parse(words, spec) else { return usage() }
     if w.args.len() != 2 || w.run.is_empty() || w.has("--json") { return usage() }
@@ -98,11 +100,11 @@ fn run(root: str, words: Vec<str>) -> u8
     let repo = gitd.worker.repo_name(w.args[0])?
     let ctx = gitd.cli_worker.with_name(root, repo)?
     let file = gitd.cli_worker.absolute(w.args[1])?
-    let lines = gitd.swarm.parse_list(std.sys.decode_utf8_lossy(std.sys.Fs.read(file)?))
-    if lines.is_empty() { fail refused("no tasks in ${w.args[1]}") }
-    gitd.swarm.run(ctx, swarm_name(w.value("--name"), repo, file)?, lines, std.path.parent(file) ?? "/", gitd.swarm.Plan {
+    let list = gitd.swarm.parse_list(std.sys.decode_utf8_lossy(std.sys.Fs.read(file)?))
+    if list.lines.is_empty() { fail refused("no tasks in ${w.args[1]}") }
+    gitd.swarm.run(ctx, swarm_name(w.value("--name"), repo, file)?, list, gitd.swarm.Plan {
         repo, argv: w.run.clone(), agents, retries, timeout, check: w.value("--check"), wait, min_free,
-        secrets: w.secrets.clone(),
+        secrets: w.secrets.clone(), retry_failed: w.has("--retry-failed"), file, named: !w.value("--name").is_empty(),
     })?
 }
 
@@ -112,13 +114,13 @@ fn run(root: str, words: Vec<str>) -> u8
 @derive(std.Json)
 struct Row {
     task: u64, title: str, state: str, attempt: u64, worker: str, branch: str, commits: u64,
-    error: str, log: str, keeper: str, resume: str, kept: Vec<str>, listed: bool,
+    error: str, log: str, keeper: str, resume: str, dir: str, listed: bool,
 }
 
 @derive(std.Json)
 struct Report { name: str, repo: str, running: bool, note: str, tasks: Vec<Row> }
 
-fn row(dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
+fn row(root: str, dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
     let worker = t.worker.clone()
     let branch = t.branch.clone()
     let state = t.state.clone()
@@ -132,8 +134,11 @@ fn row(dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs {
         }
         if !alive && !supervised { state = "interrupted" }
     }
-    let resume = if state == "failed" && t.close_tries > 0 {
-        "gitd worker close $worker"
+    // Still here because closing it was refused: what stands in the way is not on the keeper.
+    let checkout = "$root/work/$repo/$worker"
+    let kept = state == "failed" && !worker.is_empty() && std.sys.Fs.exists("$checkout.json")?
+    let resume = if kept {
+        "gitd worker run $worker -- ..."
     } else if state == "failed" && !worker.is_empty() {
         "gitd worker resume $repo $worker"
     } else {
@@ -141,16 +146,18 @@ fn row(dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs {
     }
     Row {
         task: t.number, title: gitd.swarm.title(t), state, attempt: t.attempt, worker, branch, commits: t.commits,
-        error: t.error.clone(), log: if t.attempt == 0 { "" } else { gitd.swarm.log_path(dir, t.number, t.attempt) },
-        keeper: t.keeper.clone(), resume, kept: t.kept.clone(), listed: t.listed,
+        error: if t.start_error.is_empty() { t.error.clone() } else { t.start_error.clone() }, log: if t.attempt == 0 { "" } else { gitd.swarm.log_path(dir, t.number, t.attempt) },
+        keeper: t.keeper.clone(), resume, dir: if kept { checkout } else { "" }, listed: t.listed,
     }
 }
 
 fn report(dir: str) -> Report needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     let .Some(info) = gitd.swarm.read_info(dir)? else { fail gitd.Error.Corrupt { msg: "unreadable $dir/swarm.json" } }
     let running = gitd.swarm.same(info.pid, info.pid_start)
+    // `<root>/swarm/<name>`
+    let root = std.path.parent(std.path.parent(dir) ?? "") ?? "/"
     let rows: Vec<Row> = []
-    for t in gitd.swarm.read_tasks(dir)? { rows.push(row(dir, info.repo, t, running)?) }
+    for t in gitd.swarm.read_tasks(dir)? { rows.push(row(root, dir, info.repo, t, running)?) }
     Report { name: info.name.clone(), repo: info.repo.clone(), running, note: info.note.clone(), tasks: rows }
 }
 
@@ -165,13 +172,22 @@ fn summary(r: Report) -> str {
     out
 }
 
-fn render(r: Report) -> str {
+/// Without `all`, only what is running or needs a look: a list may be thousands long.
+fn render(r: Report, all: bool) -> str {
     let out = summary(r)
     if !r.note.is_empty() { out.push("${gitd.worker.printable(r.note)}\n") }
+    let quiet: u64 = 0
     for t in r.tasks {
+        if !all && (t.state == "done" || t.state == "queued") {
+            quiet += 1
+            continue
+        }
         let gone = if t.listed || t.state == "done" { "" } else { " (no longer in the list)" }
         out.push("\n${t.task}  ${t.state}$gone  ${t.title}\n")
-        if t.attempt == 0 { continue }
+        if t.attempt == 0 {
+            if !t.error.is_empty() { out.push("    last   ${gitd.worker.printable(t.error)}\n") }
+            continue
+        }
         let made = if t.state != "done" {
             ""
         } else if t.commits == 0 {
@@ -184,8 +200,12 @@ fn render(r: Report) -> str {
         if !t.error.is_empty() { out.push("    last   attempt ${t.attempt}: ${gitd.worker.printable(t.error)}\n") }
         if t.state == "done" && t.keeper.contains("snapshot") { out.push("    note   ${gitd.worker.printable(t.keeper)}\n") }
         if !t.resume.is_empty() { out.push("    take up with: ${t.resume}\n") }
-        for id in t.kept { out.push("    checkout of an earlier attempt left; see why with: gitd worker close $id\n") }
+        if !t.dir.is_empty() {
+            out.push("    what kept it from closing is not on the keeper yet, only in ${t.dir}\n")
+            out.push("    once that is put right: gitd worker close ${t.worker}\n")
+        }
     }
+    if quiet > 0 { out.push("\n$quiet done or queued tasks are not shown; --all lists them with their branches\n") }
     let held = for t in r.tasks { if t.state == "interrupted" || t.state == "running" { break true } } else { false }
     if held && !r.running { out.push("\nIts supervisor is gone; the same `gitd swarm run` command goes on from here.\n") }
     out
@@ -194,11 +214,11 @@ fn render(r: Report) -> str {
 fn status(root: str, words: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
-    let .Some(w) = gitd.cli_worker.parse(words, gitd.cli_worker.Spec {}) else { return usage() }
+    let .Some(w) = gitd.cli_worker.parse(words, gitd.cli_worker.Spec { switches: ["--all"] }) else { return usage() }
     if w.args.len() > 1 || !w.run.is_empty() { return usage() }
     if w.args.len() == 1 {
         let r = report(existing(root, w.args[0])?)?
-        std.sys.Stdio.write_out(if w.has("--json") { "${std.json.encode(r)}\n" } else { render(r) })?
+        std.sys.Stdio.write_out(if w.has("--json") { "${std.json.encode(r)}\n" } else { render(r, w.has("--all")) })?
         return 0
     }
     let top = "${gitd.cli_worker.absolute(root)?}/swarm"
@@ -211,7 +231,7 @@ fn status(root: str, words: Vec<str>) -> u8
     if w.has("--json") {
         std.sys.Stdio.write_out("${std.json.encode(all)}\n")?
     } else if all.len() == 1 {
-        std.sys.Stdio.write_out(render(all[0]))?
+        std.sys.Stdio.write_out(render(all[0], w.has("--all")))?
     } else {
         for r in all { std.sys.Stdio.write_out(summary(r))? }
         if all.is_empty() { std.sys.Stdio.write_out("no swarms\n")? }
@@ -276,11 +296,16 @@ fn exec(root: str, words: Vec<str>) -> u8
     }, w.run)?
 }
 
-fn mark(words: Vec<str>) -> u8 needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
+// Run by the shell that is about to become an agent or a check; it does not when this fails.
+fn mark(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
+{
     if words.len() != 2 { return 2 }
-    let pid = digits(words[1]) ?? 0
-    let agent = gitd.swarm.Agent { pid, start: gitd.worker.process_start(pid) }
-    gitd.swarm.write_json(words[0], std.json.encode(agent))?
+    let .Some(pid) = digits(words[1]) else { return 2 }
+    // First the file that settles who came first: one that lost has no business in the worker's
+    // record. Then the worker, which must be there still and does not close from here on.
+    if !gitd.swarm.mark(words[0], pid)? { return 1 }
+    gitd.worker.attach_agent(gitd.cli_worker.local(root)?, std.sys.Env.var("GITD_WORKER") ?? "", pid)?
     0
 }
 
@@ -296,7 +321,7 @@ pub fn command(root: str, words: Vec<str>) -> u8
             "log" => log(root, rest)?,
             "stop" => stop(root, rest)?,
             "exec" => exec(root, rest)?,
-            "mark" => mark(rest)?,
+            "mark" => mark(root, rest)?,
             "help" => {
                 std.sys.Stdio.eprintln(USAGE.trim())
                 0

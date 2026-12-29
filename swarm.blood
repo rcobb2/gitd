@@ -16,6 +16,8 @@ pub struct Plan {
     argv: Vec<str>,
     agents: u64,
     retries: u64 = 1,
+    /// Take up again what failed in an earlier run.
+    retry_failed: bool = false,
     /// Seconds one attempt may take; 0 for no limit. The check gets the same again.
     timeout: u64 = 7200,
     check: str = "",
@@ -24,6 +26,9 @@ pub struct Plan {
     /// Nothing new is started with fewer bytes free than this.
     min_free: u64 = 2_147_483_648,
     secrets: Vec<str> = [],
+    /// The file with the list, and whether the swarm's name was given or made from it.
+    file: str = "",
+    named: bool = false,
 }
 
 /// `<swarm>/tasks/<number>.json`, written only by the supervisor holding the lock.
@@ -40,6 +45,9 @@ pub struct Task {
     attempt: u64 = 0,
     failures: u64 = 0,
     lost: u64 = 0,
+    /// Times in a row that it could not even be started, and why the last time.
+    unstarted: u64 = 0,
+    start_error: str = "",
     close_tries: u64 = 0,
     not_before: i64 = 0,
     started: i64 = 0,
@@ -55,27 +63,27 @@ pub struct Task {
     detail: str = "",
     /// Where the work is and how to take it up.
     keeper: str = "",
-    /// Workers of earlier attempts whose checkouts could not be closed.
-    kept: Vec<str> = [],
 }
 
 /// `<swarm>/swarm.json`
 @derive(std.Json)
-pub struct Info { name: str, repo: str, pid: u64 = 0, pid_start: u64 = 0, agents: u64 = 0, note: str = "" }
+pub struct Info { name: str, repo: str, file: str = "", pid: u64 = 0, pid_start: u64 = 0, agents: u64 = 0, note: str = "" }
 
 /// `attempts/<n>.<a>.claim`: made once, by whoever may decide about the attempt. An agent is only
 /// started under its own claim, and an attempt whose claim the supervisor took never starts one.
 @derive(std.Json)
 pub struct Claim { pid: u64, start: u64, worker: str, branch: str, base: str, at: i64 }
 
-/// `attempts/<n>.<a>.agent`: the agent, which leads its process group.
+/// `attempts/<n>.<a>.agent` and `.check`: the process, which leads its group. Made once too: by
+/// that process before it becomes the agent, or with pid 0 by a supervisor giving up the attempt,
+/// after which it never does.
 @derive(std.Json)
-pub struct Agent { pid: u64, start: u64 }
+pub struct Agent { pid: u64, start: u64, boot: str = "" }
 
 /// `attempts/<n>.<a>.outcome`, written when the agent and the check are over.
 @derive(std.Json)
 pub struct Outcome {
-    /// ok, exit, timeout, check or stopped
+    /// ok, exit, timeout, check, stopped, or cut when a signal ended it
     ended: str,
     error: str = "",
     status: u64 = 0,
@@ -138,13 +146,10 @@ pub fn read_claim(dir: str, number: u64, attempt: u64) -> Option<Claim> needs { 
     try std.json.decode<Claim>(text)
 }
 
-/// Makes the claim, whole or not at all. `false` when there is one already.
-pub fn claim(dir: str, number: u64, attempt: u64, c: Claim) -> bool
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
-{
-    let path = attempt_path(dir, number, attempt, "claim")
+/// Makes the file, whole or not at all. `false` when there is one already.
+pub fn write_once(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let draft = "$path.${std.sys.Process.pid()}"
-    write_json(draft, std.json.encode(c))?
+    write_json(draft, text)?
     let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(draft), std.path.OsPath.from_str(path))
     std.sys.Fs.remove(draft)?
     match linked {
@@ -153,39 +158,64 @@ pub fn claim(dir: str, number: u64, attempt: u64, c: Claim) -> bool
     }
 }
 
+pub fn claim(dir: str, number: u64, attempt: u64, c: Claim) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    write_once(attempt_path(dir, number, attempt, "claim"), std.json.encode(c))?
+}
+
+/// Which boot a start time belongs to; empty on systems whose start times are dates.
+fn boot_id() -> str needs { std.sys.Fs } { text_of("/proc/sys/kernel/random/boot_id") ?? "" }
+
+/// Notes `pid` as the agent or check at `path`. `false` when the attempt was given up.
+pub fn mark(path: str, pid: u64) -> bool needs { std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError } {
+    let start = if pid == 0 { 0 } else { gitd.worker.process_start(pid) }
+    write_once(path, std.json.encode(Agent { pid, start, boot: boot_id().trim() }))?
+}
+
 /// Whether the process noted as `pid` still runs.
 pub fn same(pid: u64, start: u64) -> bool needs { std.sys.Fs, gitd.proc.Native } {
     pid != 0 && start != 0 && gitd.worker.process_start(pid) == start
 }
 
-/// Signals a whole process group, which std refuses to. A group that is gone is fine.
-pub fn signal_group(pgid: u64, signal: str) needs { std.sys.Process } {
+/// Signals a whole process group, which std refuses to; "0" only asks. `false` when it is gone.
+pub fn signal_group(pgid: u64, signal: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
     for a in ["-c", r#"kill -s "$1" -- "-$2""#, "sh", signal.clone(), "$pgid"] { std.sys.arg(mut cmd, a) }
-    let _ = try std.sys.run_bytes(cmd, 0)
+    let ran: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 0)
+    ran is .Some(done) && gitd.gitcmd.exit_code(done.status) == 0
 }
 
 // ---------------------------------------------------------------------------
 // The list
 
 /// The tasks of a list, in order and each once.
-pub fn parse_list(text: str) -> Vec<str> {
-    let out: Vec<str> = []
+pub struct List { lines: Vec<str> = [], comments: u64 = 0, duplicates: u64 = 0 }
+
+/// Only `#` alone or before a space starts a comment: `#412 is slow` is a task.
+pub fn parse_list(text: str) -> List {
+    let out = List {}
     let seen: Set<str> = Set.new()
     for raw in text.lines() {
         let line = raw.trim()
-        if line.is_empty() || line.starts_with("#") || !seen.insert(line.clone()) { continue }
-        out.push(line)
+        if line.is_empty() { continue }
+        if line == "#" || line.starts_with("# ") || line.starts_with("#\t") {
+            out.comments += 1
+        } else if !seen.insert(line.clone()) {
+            out.duplicates += 1
+        } else {
+            out.lines.push(line)
+        }
     }
     out
 }
 
-fn text_for(line: str, base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+fn text_for(line: str, base: str) -> str needs { std.sys.Fs } fails { gitd.Error } {
     let text = if line.starts_with("@") {
         let rel = line[1..line.len()].clone()
         let path = if rel.starts_with("/") { rel.clone() } else { "$base/$rel" }
-        if !std.sys.Fs.exists(path)? { fail gitd.Error.NotFound { msg: "no file $path for the task `$line`" } }
-        std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?).trim()
+        let bytes = std.sys.Fs.read(path) catch { _ => fail gitd.Error.NotFound { msg: "cannot read $path" } }
+        std.sys.decode_utf8_lossy(bytes).trim()
     } else {
         line.clone()
     }
@@ -197,13 +227,13 @@ fn text_for(line: str, base: str) -> str needs { std.sys.Fs } fails { std.sys.Io
 /// The first line, short enough for a table.
 pub fn title(t: Task) -> str {
     let lines = t.text.lines()
-    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    let first = if lines.is_empty() { t.line.clone() } else { lines[0].clone() }
     gitd.worker.printable(gitd.worker.clip(first, 72))
 }
 
 /// Matches the list with what is known: tasks keep their number, new lines get the next ones, and
 /// those no longer listed come last and are not started.
-fn merge_list(dir: str, lines: Vec<str>, base: str, retries: u64) -> Vec<Task>
+fn merge_list(dir: str, lines: Vec<str>, base: str, retry_failed: bool) -> Vec<Task>
     needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error }
 {
     let known = read_tasks(dir)?
@@ -215,13 +245,27 @@ fn merge_list(dir: str, lines: Vec<str>, base: str, retries: u64) -> Vec<Task>
         let t = old ?? Task { number: next, line: line.clone(), text: "" }
         if t.number == next { next += 1 }
         t.listed = true
-        if t.state != "done" && t.state != "running" { t.text = text_for(line, base)? }
-        // Allowing more retries than before takes up a failed task again.
-        if t.state == "failed" && t.close_tries > 0 {
+        if t.state == "failed" && t.close_tries > 0 && !retry_failed {
             t.state = "closing"
             t.close_tries = 0
-        } else if t.state == "failed" && t.failures <= retries {
+        } else if t.state == "failed" && (retry_failed || t.text.is_empty() || t.unstarted > 0) {
+            // What never ran is no failure of the task, so those need no asking for.
             t.state = "queued"
+            t.failures = 0
+            t.lost = 0
+            t.unstarted = 0
+            t.close_tries = 0
+        }
+        if t.state != "done" && t.state != "running" {
+            let text: Result<str, gitd.Error> = try text_for(line, base)
+            match text {
+                .Ok(found) => t.text = found.clone(),
+                // One that had its text before goes on with that.
+                .Err(e) => if t.text.is_empty() {
+                    t.state = "failed"
+                    t.error = e.message()
+                },
+            }
         }
         if t.state != "running" { t.not_before = 0 }
         out.push(t)

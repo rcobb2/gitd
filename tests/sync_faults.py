@@ -710,6 +710,11 @@ def damaged_case(kind):
                    inp=(child + "\n").encode()) == pack_tip
     b.start()
     turn(True)
+    if kind == "tips":
+        # Nothing needs this commit: the leftover goes, or it would stop `git repack` for good.
+        wait(lambda: not damaged.exists() and not blocked_damage(b, name))
+        git("repack", "-d", "-l", "--cruft", cwd=b.bare())
+        return
     wait(lambda: blocked_damage(b, name))
     incoming, outgoing = commit(base), commit(base)
     a.push(incoming, "refs/heads/incoming")
