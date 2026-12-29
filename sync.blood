@@ -12,6 +12,9 @@ priv const MAX_LIST: u64 = 2 * 1024 * 1024
 priv const MAX_JOURNAL: u64 = 96 * 1024 * 1024
 priv const SECOND: u64 = 1_000_000_000
 priv const PERIOD: u64 = 30 * SECOND
+// Changes wake the secret loop at once and every ordinary round looks too. This covers a missed wake
+// while a round is held up by a long fetch.
+priv const SECRET_PERIOD: u64 = 75 * SECOND
 priv const DISCOVERY_PERIOD: u64 = 60 * SECOND
 priv const SHORT_GIT_TIMEOUT: u64 = 45 * SECOND
 priv const PACK_FETCH_TIMEOUT: u64 = 2 * 3600 * SECOND
@@ -1511,7 +1514,7 @@ priv fn secret_peer_loop(root: str, own: str, peer: gitd.config.Peer, slots: Pee
         }
         if pull != received || std.sys.Clock.now() >= next {
             received = pull
-            next = std.sys.Clock.now() + PERIOD
+            next = std.sys.Clock.now() + SECRET_PERIOD
             let _ = try {
                 let listed = control(peer, "_gitd/repos", .None, true)?
                 if repo_list_body(listed, own)?.is_some() && participating(peer, slots, slot, stop) {

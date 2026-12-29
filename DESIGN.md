@@ -214,7 +214,8 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   `git -C <bare-repo> -c fetch.hideRefs=refs/ fetch --refetch --no-tags --no-write-fetch-head <healthy-peer-url> <oid>`.
   For an unreadable ref file itself, restore a valid ref file on the keeper before retrying.
 - `gitd sync status` includes the last failed repack and the damaged refs found when it failed,
-  including missing ancestors. An outstanding error triggers another check after five minutes
+  including missing ancestors. An outstanding error triggers another check after five to sixty
+  minutes, depending on how long the failed attempt took
   (or on the first maintenance pass after restart), even if a manual repack brought usage
   below the usual thresholds. A successful repack clears the report.
 - Stock Git's `tmp_pack_*` names don't identify the owning fetch or repack. Maintenance ages

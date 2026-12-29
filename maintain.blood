@@ -18,6 +18,10 @@ priv const SCAN_PERIOD: u64 = 60 * SECOND
 // After a run that failed, or left the repository still over a limit.
 priv const RETRY_PERIOD: u64 = 3600 * SECOND
 priv const ERROR_RETRY_PERIOD: u64 = 300 * SECOND
+
+/// How long to rest after a failure: soon enough to notice a repair, but never more than about 2% of a
+/// core for a repository that stays damaged, whose scan grows with its branches and history.
+priv fn error_rest(spent: u64) -> u64 { std.num.min(std.num.max(ERROR_RETRY_PERIOD, std.num.min(spent, RETRY_PERIOD) * 50), RETRY_PERIOD) }
 priv const RUN_TIMEOUT: u64 = 6 * 3600 * SECOND
 priv const STALE_TEMPORARY_NS: i64 = 86_400_000_000_000
 // Git gives fetch leftovers and repack temporaries the same prefix. This
@@ -118,6 +122,7 @@ priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64
         let reported = std.sys.Fs.exists(status)?
         if std.sys.Clock.now() < (resting.get_cloned(dir) ?? 0) || (!reported && !due(repo)?) || pushing(repo)? { continue }
         let _ = std.sys.Stdio.eprintln("gitd: maintaining $dir")
+        let began = std.sys.Clock.now()
         let out = gitd.gitcmd.exec_background(dir, repack(), env, RUN_TIMEOUT, 65536, stop)?
         if stopping(stop) { return }
         if out.code != 0 {
@@ -126,7 +131,8 @@ priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64
             let found: Option<Vec<str>> = try damaged_refs(repo, stop)
             if stopping(stop) { return }
             std.sys.Fs.write_atomic(status, std.json.encode(Problem { reason: reason.clone(), refs: found ?? [] }))?
-            resting.insert(dir.clone(), std.sys.Clock.now() + ERROR_RETRY_PERIOD)
+            let ended = std.sys.Clock.now()
+            resting.insert(dir.clone(), ended + error_rest(ended - began))
         } else {
             if reported { std.sys.Fs.remove(status)? }
             if due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
@@ -196,4 +202,10 @@ priv fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoErr
     let names: Vec<str> = []
     for e in listed { names.push(e.name.clone()) }
     names
+}
+
+test "a failing repository is retried in proportion to what the attempt cost" {
+    assert error_rest(1 * SECOND) == 300 * SECOND
+    assert error_rest(15 * SECOND) == 750 * SECOND
+    assert error_rest(6 * 3600 * SECOND) == 3600 * SECOND
 }
