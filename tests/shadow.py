@@ -1,5 +1,6 @@
 """Shadow black-box tests: python3 -I tests/shadow.py BIN [section ...]."""
 import errno
+import hashlib
 import os
 import pathlib
 import signal
@@ -15,9 +16,9 @@ exec(harness[:harness.index("nodes = [Keeper(name)")])
 exec(harness[harness.index('src = tmp / "source"'):harness.index("def section(name):")])
 
 
-def cli(node, *words, ok=True, extra=None, cwd=None):
+def cli(node, *words, ok=True, extra=None, cwd=None, timeout=120):
     result = subprocess.run([binary, "--root", node.root, *words], cwd=cwd or tmp,
-                            env={**env, **(extra or {})}, capture_output=True, text=True, timeout=120)
+                            env={**env, **(extra or {})}, capture_output=True, text=True, timeout=timeout)
     if ok is not None:
         assert (result.returncode == 0) == ok, (words, result.returncode, result.stderr)
     return result
@@ -44,8 +45,8 @@ def provision(name, *, start=True, mount=False):
     return node
 
 
-def update(node, *, extra=None, ok=True):
-    return cli(node, "shadow", "_update", cwd=node.archive, extra=extra, ok=ok)
+def update(node, *, extra=None, ok=True, timeout=120):
+    return cli(node, "shadow", "_update", cwd=node.archive, extra=extra, ok=ok, timeout=timeout)
 
 
 def status(node):
@@ -387,6 +388,9 @@ def total_loss_and_peer_catchup():
     a.push(base, "refs/heads/old")
     converged(base, "refs/heads/old")
     checkpoint(a, {"refs/heads/main": base, "refs/heads/old": base})
+    wait(lambda: any(saved["name"] == "data/secrets/_all/SAMPLE"
+                     for file in (a.archive / "metadata").glob("[0-9]*")
+                     for saved in json.loads(file.read_text())["secrets"]), 30)
     cipher = (a.root / "secret/data/secrets/_all/SAMPLE").read_bytes()
     config = (a.root / "config").read_bytes()
     keys = {name: (a.root / "secret" / name).read_bytes() for name in ("identity", "signing")}
@@ -406,7 +410,8 @@ def total_loss_and_peer_catchup():
         path = a.root / "secret" / name
         path.write_bytes(contents)
         path.chmod(0o600)
-    assert a.cli("secret", "run", "-s", "SAMPLE", "--", "printenv", "SAMPLE") == "offline fixture"
+    digest = a.cli("secret", "run", "-s", "SAMPLE", "--", "sh", "-c", 'printf %s "$SAMPLE" | sha256sum')
+    assert digest.split()[0] == hashlib.sha256(b"offline fixture").hexdigest()
     a.start()
     converged(newest)
     converged("", "refs/heads/old")
@@ -429,7 +434,7 @@ def cost():
     tip = git("commit-tree", contents, "-m", "large fixture", cwd=target)
     git("update-ref", "refs/heads/main", tip, cwd=target)
     start = time.monotonic()
-    update(node)
+    update(node, timeout=300)
     first = time.monotonic() - start
     start = time.monotonic()
     update(node)

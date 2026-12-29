@@ -19,7 +19,12 @@ priv fn restore_metadata(archive: str, stage: str, until: i64) needs { std.sys.F
     put("$stage/$OWNER", "${owner(archive)?}\n")?
     for f in meta.secrets {
         if !gitd.secret.shadow_name(f.name) { fail refusal("invalid shadow secret file") }
-        put("$stage/secret/${f.name}", f.data)?
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(f.base64), .Standard) catch {
+            _ => fail refusal("invalid encoded shadow secret file"),
+        }
+        let path = "$stage/secret/${f.name}"
+        directory(parent(path)?)?
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
     }
 }
 
