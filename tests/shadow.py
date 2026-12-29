@@ -4,6 +4,7 @@ import hashlib
 import os
 import pathlib
 import signal
+import statistics
 import subprocess
 import sys
 import textwrap
@@ -58,7 +59,7 @@ def entries(node, branch=None):
     if branch is not None:
         args.append(branch)
     result = cli(node, *args, ok=None)
-    return [tuple(line.split("\t")) for line in result.stdout.splitlines()]
+    return [tuple(line.split("\t")[:3]) for line in result.stdout.splitlines()]
 
 
 def checkpoint(node, refs):
@@ -96,10 +97,13 @@ def basic_history():
     node.push("", "refs/tags/v1")
     checkpoint(node, {"refs/heads/main": base})
     node.stop()
-    cli(node, "shadow", "restore", "project", "work", "--at", when)
-    assert node.ref(f"refs/heads/restored/{when}/work") == base
+    restored = cli(node, "shadow", "restore", "project", "work", "--at", when).stdout.split()[-1]
+    assert node.ref(restored) == base
     assert not node.ref("refs/heads/work")
-    cli(node, "shadow", "restore", "project", "work", "--at", when, ok=False)
+    again = cli(node, "shadow", "restore", "project", "work", "--at", when)
+    assert "already restored" in again.stdout
+    restored_tag = cli(node, "shadow", "restore", "project", "refs/tags/v1").stdout.split()[-1]
+    assert node.ref(restored_tag) == tag
     assert git("cat-file", "-t", tag, cwd=archived) == "tag"
     assert not (archived / "objects/info/alternates").exists()
     assert all(p.stat().st_nlink == 1 for p in (archived / "objects").rglob("*") if p.is_file())
@@ -188,10 +192,30 @@ def load_fault_library():
         #define _GNU_SOURCE
         #include <dlfcn.h>
         #include <errno.h>
+        #include <fcntl.h>
         #include <signal.h>
         #include <stdlib.h>
         #include <string.h>
+        #include <sys/stat.h>
+        #include <time.h>
         #include <unistd.h>
+
+        int clock_gettime(clockid_t clock, struct timespec *ts) {
+            int (*real)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
+            int result = real(clock, ts);
+            if (result == 0 && clock == CLOCK_REALTIME && getenv("SHADOW_FUTURE")) ts->tv_sec += 86400;
+            return result;
+        }
+        int lstat(const char *path, struct stat *out) {
+            int (*real)(const char *, struct stat *) = dlsym(RTLD_NEXT, "lstat");
+            const char *hung = getenv("SHADOW_HANG");
+            if (hung && !strcmp(hung, path)) {
+                int fd = open(getenv("SHADOW_HANG_MARKER"), O_WRONLY | O_CREAT, 0600);
+                if (fd >= 0) close(fd);
+                for (;;) pause();
+            }
+            return real(path, out);
+        }
 
         static int arm(const char *path) {
             const char *match = getenv("SHADOW_FAULT_MATCH");
@@ -291,29 +315,342 @@ def interrupted_updates():
         ("before publishing the checkpoint", "/gitd/shadow-checkpoints/", "before"),
         ("after publishing the checkpoint", "/gitd/shadow-checkpoints/", "after"),
     ):
-        node.stop()
-        # Use a stock ref creation while offline and let sync create its view.
-        # The manual update under fault is the only shadow writer.
         tip = commit(base)
-        git("-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--no-write-fetch-head", str(src), tip, cwd=node.bare())
-        git("update-ref", "refs/heads/main", tip, cwd=node.bare())
-        # Publish a coherent old-state checkpoint by letting capture act once,
-        # with writes to the shadow path refused until the faulted update.
+        middle = commit(base)
+        node.stop()
         detached = node.archive.with_suffix(".detached")
         node.archive.rename(detached)
         node.archive.mkdir()
         node.start()
+        node.push(middle)
+        node.push(tip)
         captured(node, "refs/heads/main", tip)
         node.stop()
         node.archive.rmdir()
         detached.rename(node.archive)
+        if "archive ref" in phase:
+            queued = git("for-each-ref", "--format=%(objectname) %(refname)",
+                         "refs/gitd/shadow-pending", cwd=node.bare())
+            anchor = next(line.split()[1] for line in queued.splitlines() if line.startswith(middle + " "))
+            stamp = anchor.split("/")[3]
+            match = f"/{stamp}/heads/main"
         crashed = update(node, extra=fault(match, mode), ok=None)
         assert crashed.returncode == -signal.SIGKILL, (phase, crashed)
         cli(node, "shadow", "check")
         update(node)
         checkpoint(node, {"refs/heads/main": tip})
         assert any(e[1] == tip for e in entries(node))
+        assert any(e[1] == middle for e in entries(node)), "acknowledged a queued tip before archiving it"
         base = tip
+
+
+def destination_changed():
+    node = provision("changed", start=False)
+    other = tmp / "same-marker-other-inode"
+    other.mkdir()
+    shutil.copy(node.archive / ".gitd-shadow", other)
+    result = cli(node, "shadow", "_update", cwd=other, ok=None)
+    assert result.returncode and "destination changed" in result.stderr, result
+    assert sorted(p.name for p in other.iterdir()) == [".gitd-shadow"]
+
+
+def historical_interval():
+    node = provision("interval")
+    a, b, c = commit(), commit(), commit()
+    node.push(a, "refs/heads/work")
+    wait(lambda: any(row[1] == a for row in entries(node, "work")))
+    detached = node.archive.with_suffix(".offline")
+    node.archive.rename(detached)
+    node.push(b, "refs/heads/work")
+    during_b = time.time_ns()
+    time.sleep(.05)
+    node.push(c, "refs/heads/work")
+    node.stop()
+    detached.rename(node.archive)
+    update(node)
+    result = cli(node, "shadow", "restore", "project", "work", "--at", str(during_b))
+    restored = result.stdout.strip().split()[-1]
+    assert node.ref(restored) == b, (restored, entries(node, "work"))
+
+
+def check_inventory_and_hashes():
+    node = provision("inventory")
+    tip = commit()
+    node.push(tip)
+    checkpoint(node, {"refs/heads/main": tip})
+    node.stop()
+    bare = node.archive / "repos/project.git"
+    saved = max((bare / "gitd/shadow-checkpoints").glob("[0-9]*"))
+    metadata = max((node.archive / "metadata").glob("[0-9]*"))
+    for path, transform in ((saved, lambda original: original + b"\n"),
+                            (saved, lambda _: b"{ broken"),
+                            (metadata, lambda _: b"garbage")):
+        original = path.read_bytes()
+        path.write_bytes(transform(original))
+        cli(node, "shadow", "check", ok=False)
+        path.write_bytes(original)
+    refs = bare / "refs/shadow"
+    refs.rename(bare / "hidden-refs")
+    cli(node, "shadow", "check", ok=False)
+    (bare / "hidden-refs").rename(refs)
+    bare.rename(node.archive / "hidden-repo")
+    cli(node, "shadow", "check", ok=False)
+    (node.archive / "hidden-repo").rename(bare)
+    later = commit(tip)
+    git("-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--no-write-fetch-head", src, later, cwd=node.bare())
+    git("update-ref", "refs/heads/main", later, cwd=node.bare())
+    assert "behind" in cli(node, "shadow", "check", ok=None).stdout.lower()
+
+
+def corrupt_checkpoint_fallback():
+    node = provision("fallback")
+    older = commit()
+    node.push(older)
+    checkpoint(node, {"refs/heads/main": older})
+    latest = commit(older)
+    node.push(latest)
+    checkpoint(node, {"refs/heads/main": latest})
+    node.stop()
+    bare = node.archive / "repos/project.git"
+    broken = max((bare / "gitd/shadow-checkpoints").glob("[0-9]*"))
+    broken.write_bytes(b"{invalid")
+    lost = Keeper("fallback-lost")
+    lost.root.rmdir()
+    cli(lost, "shadow", "restore", "project", "--from", node.archive)
+    assert lost.ref() == older
+    newest = commit(latest)
+    node.start()
+    node.push(newest)
+    wait(lambda: any(r[1] == newest for r in entries(node)), 25)
+    cli(node, "shadow", "check", ok=False)
+
+
+def accepts_keeper_objects():
+    node = provision("odd")
+    base = commit()
+    node.push(base)
+    checkpoint(node, {"refs/heads/main": base})
+    data = f"tree {tree}\nparent {base}\nauthor fixture<fixture@example.invalid> 100 +0000\ncommitter fixture <fixture@example.invalid> 100 +0000\n\nodd\n"
+    odd = git("hash-object", "--literally", "-w", "-t", "commit", "--stdin", cwd=src, inp=data.encode())
+    node.push(odd)
+    checkpoint(node, {"refs/heads/main": odd})
+    cli(node, "shadow", "check")
+
+
+def symlinked_repos():
+    node = provision("symlink", start=False)
+    actual = tmp / "detached-repositories"
+    (node.root / "repos").rename(actual)
+    (node.root / "repos").symlink_to(actual, target_is_directory=True)
+    node.start()
+    base = commit()
+    node.push(base)
+    checkpoint(node, {"refs/heads/main": base})
+    hidden = node.archive.with_suffix(".offline")
+    node.archive.rename(hidden)
+    pending, newest = commit(base), commit(base)
+    node.push(pending)
+    node.push(newest)
+    node.stop()
+    hidden.rename(node.archive)
+    update(node)
+    assert {e[1] for e in entries(node, "main")} >= {base, pending, newest}
+
+
+def bounded_queue_scan():
+    node = provision("queue")
+    base = commit()
+    node.push(base)
+    checkpoint(node, {"refs/heads/main": base})
+    node.stop()
+    detached = node.archive.with_suffix(".offline")
+    node.archive.rename(detached)
+    node.start()
+    orphan = commit(base)
+    node.push(orphan, "refs/heads/work")
+    node.push("", "refs/heads/work")
+    node.stop()
+    git("pack-refs", "--all", cwd=node.bare())
+    git("gc", "--prune=now", cwd=node.bare())
+    assert git("cat-file", "-t", orphan, cwd=node.bare()) == "commit"
+    detached.rename(node.archive)
+    update(node)
+    assert any(r[1] == orphan for r in entries(node, "work"))
+    assert not git("for-each-ref", "refs/gitd/shadow-pending", cwd=node.bare())
+
+
+def checkpoint_fanout():
+    node = provision("fanout")
+    base = commit()
+    updates = [f"{base}:refs/heads/b-{i}" for i in range(300)]
+    git("push", "-q", node.url(), *updates, cwd=src)
+    expected = {f"refs/heads/b-{i}": base for i in range(300)}
+    checkpoint(node, expected)
+    tip = commit(base)
+    node.push(tip, "refs/heads/b-42")
+    expected["refs/heads/b-42"] = tip
+    checkpoint(node, expected)
+    refs = git("for-each-ref", "--format=%(refname)", "refs/shadow/checkpoints",
+               cwd=node.archive / "repos/project.git").splitlines()
+    assert not any("/tips/" in ref for ref in refs), refs[:8]
+
+
+def partial_root_restore():
+    node = provision("partial")
+    tip = commit()
+    node.push(tip)
+    checkpoint(node, {"refs/heads/main": tip})
+    node.stop()
+    git("init", "-q", "--bare", node.archive / "repos/unfinished.git")
+    lost = Keeper("partial-recovered")
+    lost.root.rmdir()
+    result = cli(lost, "shadow", "restore", "--from", node.archive, ok=False)
+    assert "unfinished" in result.stderr
+    assert lost.ref() == tip
+
+
+def clock_regression():
+    node = provision("clock", start=False)
+    base = commit()
+    git("-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--no-write-fetch-head", src, base, cwd=node.bare())
+    git("update-ref", "refs/heads/main", base, cwd=node.bare())
+    update(node, extra={"LD_PRELOAD": str(load_fault_library()), "SHADOW_FUTURE": "1"})
+    tip = commit(base)
+    git("-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--no-write-fetch-head", src, tip, cwd=node.bare())
+    git("update-ref", "refs/heads/main", tip, cwd=node.bare())
+    update(node)
+    restored = cli(node, "shadow", "restore", "project", "main").stdout.strip().split()[-1]
+    assert node.ref(restored) == tip
+
+
+def stalled_status_and_shutdown():
+    node = provision("hung")
+    base = commit()
+    node.push(base)
+    checkpoint(node, {"refs/heads/main": base})
+    node.stop()
+    marker = tmp / "hung-entered"
+    node.extra.update(LD_PRELOAD=str(load_fault_library()), SHADOW_HANG=str(node.archive),
+                      SHADOW_HANG_MARKER=str(marker))
+    node.start()
+    wait(marker.exists, 12)
+    report = status(node).stdout.lower()
+    start = time.monotonic()
+    node.stop()
+    assert time.monotonic() - start < 5
+    assert "started" in report and "success" in report and "running" in report, report
+    node.extra.clear()
+    tip = commit(base)
+    git("-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--no-write-fetch-head", src, tip, cwd=node.bare())
+    git("update-ref", "refs/heads/main", tip, cwd=node.bare())
+    assert "stopped" in status(node).stdout.lower() and "behind" in status(node).stdout.lower()
+
+
+def stalled_git_shutdown():
+    node = provision("git-child", start=False)
+    wrapper = tmp / "slow-git"
+    wrapper.mkdir()
+    marker = tmp / "git-child.pid"
+    (wrapper / "git").write_text("""#!/bin/sh
+for arg; do
+    if [ "$arg" = fetch ]; then
+        echo "$$" > "$SHADOW_PID_FILE"
+        exec sleep 90
+    fi
+done
+exec "$REAL_GIT" "$@"
+""")
+    (wrapper / "git").chmod(0o755)
+    node.extra.update(PATH=f"{wrapper}:{env['PATH']}", SHADOW_PID_FILE=str(marker),
+                      REAL_GIT=shutil.which("git", path=env["PATH"]))
+    node.start()
+    node.push(commit())
+    wait(lambda: marker.exists() and marker.stat().st_size > 0, 12)
+    pid = int(marker.read_text())
+    proc = pathlib.Path(f"/proc/{pid}/stat")
+
+    def stopped():
+        try:
+            return proc.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        except FileNotFoundError:
+            return True
+
+    try:
+        node.stop()
+        wait(stopped, 4)
+    finally:
+        if not stopped():
+            os.kill(pid, signal.SIGKILL)
+
+
+def layout_cost():
+    node = provision("layout-queue", start=False)
+    base = commit()
+    node.start()
+    node.push(base)
+    checkpoint(node, {"refs/heads/main": base})
+    node.stop()
+    node.archive.rename(node.archive.with_suffix(".offline"))
+    node.start()
+    client = tmp / "queue-client"
+    git("init", "-q", "--bare", client)
+    queue = node.bare() / "refs/gitd/shadow-pending"
+    existing = 0
+    for count in (0, 3000, 20000):
+        for i in range(existing, count):
+            path = queue / f"{1_700_000_000_000_000_000 + i}-1-1" / "heads" / "fixture"
+            path.parent.mkdir(parents=True)
+            path.write_text(base + "\n")
+        existing = count
+        pushes, fetches = [], []
+        for _ in range(5):
+            tip = commit(base)
+            started = time.monotonic()
+            node.push(tip)
+            pushes.append(time.monotonic() - started)
+            started = time.monotonic()
+            git("fetch", "-q", "--no-tags", node.url(), "main", cwd=client)
+            fetches.append(time.monotonic() - started)
+            base = tip
+        print(f"queue {count}: push {statistics.median(pushes):.3f}s fetch {statistics.median(fetches):.3f}s", flush=True)
+    node.stop()
+
+    node = provision("layout-checkpoint")
+    base = commit()
+    tips = {f"refs/heads/b-{i}": commit(base) for i in range(300)}
+    git("push", "-q", node.url(), *(f"{oid}:{ref}" for ref, oid in tips.items()), cwd=src)
+    checkpoint(node, tips)
+    node.stop()
+    bare = node.archive / "repos/project.git"
+
+    def count():
+        return len(git("for-each-ref", "refs/shadow", cwd=bare).splitlines())
+
+    initial = count()
+    off = node.archive.with_suffix(".offline")
+    node.archive.rename(off)
+    node.start()
+    ref = "refs/heads/b-42"
+    tip = commit(tips[ref])
+    node.push(tip, ref)
+    captured(node, ref, tip)
+    node.stop()
+    off.rename(node.archive)
+    started = time.monotonic()
+    update(node)
+    print(f"300 branches: {time.monotonic() - started:.3f}s, {count() - initial} new archive refs", flush=True)
+    for total in (0, 120_000):
+        extras = bare / "refs/shadow/checkpoints/synthetic/tips"
+        if total:
+            extras.mkdir(parents=True)
+            for i in range(total):
+                (extras / f"{i:06d}").write_text(tip + "\n")
+        samples = []
+        for _ in range(3):
+            started = time.monotonic()
+            update(node)
+            samples.append(time.monotonic() - started)
+        print(f"idle with {total} extra archive pins: {statistics.median(samples):.3f}s", flush=True)
 
 
 def interrupted_restore():
@@ -449,9 +786,12 @@ def cost():
     print(f"     {size} MiB: initial {first:.2f}s, idle {idle:.3f}s, one small commit {incremental:.3f}s, archive {used / 1048576:.1f} MiB")
 
 
-sections = ((tmpfs_child,) if wanted == ["tmpfs_child"] else
+sections = ((tmpfs_child,) if wanted == ["tmpfs_child"] else (layout_cost,) if wanted == ["layout_cost"] else
             (basic_history, unavailable_shadow, damaged_shadow, full_shadow, interrupted_updates,
-             interrupted_restore, storm, total_loss_and_peer_catchup, cost))
+             interrupted_restore, storm, total_loss_and_peer_catchup, historical_interval,
+             check_inventory_and_hashes, corrupt_checkpoint_fallback, accepts_keeper_objects,
+             symlinked_repos, bounded_queue_scan, checkpoint_fanout, partial_root_restore,
+             clock_regression, stalled_status_and_shutdown, stalled_git_shutdown, destination_changed, cost))
 ran = 0
 for test in sections:
     if wanted and test.__name__ not in wanted:

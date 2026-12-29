@@ -268,7 +268,7 @@ priv fn apply_fetched(site: Site, updates: Vec<gitd.refs.Update>, keep: bool, no
 {
     if updates.is_empty() { return false }
     let changed = false
-    let results = gitd.refs.apply(site.repo, updates, keep, now)?
+    let results = gitd.refs.apply(site.repo, updates, keep, now, site.root)?
     for i in 0..results.len() {
         let result = results[i]
         if result is .Err(e) { notes.push("not updated (will retry): ${e.message()}") }

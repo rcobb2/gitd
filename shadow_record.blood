@@ -1,6 +1,7 @@
 namespace gitd.shadow
 
 pub const OWNER: str = "shadow-owner"
+pub const QUEUE_DIR: str = "refs/gitd/shadow-pending"
 pub const PENDING: str = "refs/gitd/shadow-pending/"
 pub const CAPTURE_ERROR: str = "shadow-capture-error"
 
@@ -9,8 +10,30 @@ pub fn public_ref(name: str) -> bool {
 }
 
 pub fn event() -> str needs { std.sys.Fs, std.sys.Clock } {
+    event_at(std.num.max(0i64, std.sys.Clock.wall().ns))
+}
+
+pub fn event_at(time: i64) -> str needs { std.sys.Fs } {
     let (pid, seed) = std.sys.Fs.temp_seed("shadow")
-    "${std.num.max(0i64, std.sys.Clock.wall().ns)}-$pid-$seed"
+    "$time-$pid-$seed"
+}
+
+pub fn clock(path: str) -> i64 needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let .Some(value) = text(path, 128)? else { return 0 }
+    let .Some(time) = time_of(value.trim()) else { fail refusal("invalid shadow clock: $path") }
+    time
+}
+
+pub fn next_time(root: str, floor: i64 = 0) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    let lock = std.sys.Fs.lock_path("$root/shadow-time")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let path = "$root/shadow-clock"
+    let previous = std.num.max(clock(path)?, floor)
+    if previous == LATEST { fail refusal("shadow clock exhausted") }
+    let time = std.num.max(std.sys.Clock.wall().ns, previous + 1)
+    std.sys.Fs.write_durable(path, "$time\n", .Stable)?
+    time
 }
 
 // Repository names have at most three components. A primary owner file is
@@ -29,13 +52,18 @@ priv fn primary(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.Io
     .None
 }
 
-pub fn record(dir: str, name: str, old: git.Oid) needs { std.sys.Fs, std.sys.Clock } {
-    let found: Option<Option<str>> = try primary(dir)
+pub fn record(root: str, dir: str, name: str, old: git.Oid) needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<Option<str>> = if root.is_empty() { try primary(dir) }
+        else { .Some(.Some(root.clone())) }
     if (found ?? .None) is .Some(root) {
+        let enrolled: Option<bool> = try std.sys.Fs.exists("$root/$OWNER")
+        if enrolled != .Some(true) { return }
         let cfg: Option<gitd.config.Config> = try gitd.config.load(root)
         if cfg is .Some(active) && (active.shadow.is_none() || active.role != .Keeper) { return }
-        let ref = "$PENDING${event()}/${name[5..name.len()]}"
-        let saved: Option<()> = try put_ref(dir, ref, old.to_hex())
+        let saved: Option<()> = try {
+            let stamp = event_at(next_time(root)?)
+            put_ref(dir, "$PENDING$stamp/${name[5..name.len()]}", old.to_hex())?
+        }
         if saved.is_none() {
             let _ = try std.sys.Fs.write_durable("$root/$CAPTURE_ERROR", "a displaced tip could not be queued: $name\n", .Stable)
         }

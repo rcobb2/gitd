@@ -114,12 +114,12 @@ MIT licensed.
 Set `shadow = /path/to/backup` in a keeper's `config`. Use a dedicated empty directory on another
 disk or mounted share. Run `gitd --root <keeper-root> shadow init` while it is mounted, then
 restart `gitd serve`. `gitd shadow status` reports failures without stopping the keeper.
-`gitd shadow check [repo]` verifies the Git objects, and `gitd shadow log <repo> [branch]` lists
-saved tips and time tokens. The bare repositories under the shadow's `repos/` are readable with
+`gitd shadow check [repo]` checks the archives and reports when they are behind; `gitd shadow log
+<repo> [branch]` lists saved tips and time tokens. The bare repositories under `repos/` are readable with
 stock Git (`git show-ref` lists the `refs/shadow/` history). History grows without a retention limit.
 
 Stop the keeper before restoring. `gitd shadow restore <repo> <branch> [--at TIME]` creates a
-`restored/<time>/<branch>` branch. `gitd shadow restore <repo>` recreates a missing repo; for a
+`restored/<time>/<branch>` branch or tag. `gitd shadow restore <repo>` recreates a missing repo; for a
 lost root use `gitd --root <missing-root> shadow restore --from <shadow-path>` after stopping the
 original keeper.
 Changes not yet copied can be lost if the keeper's disk fails. The backup includes encrypted

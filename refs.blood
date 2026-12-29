@@ -85,12 +85,18 @@ priv fn parse_entry(line: [u8]) -> Option<(git.Oid, str)> {
     .Some((oid, n))
 }
 
-priv fn packed_entries(data: [u8]) -> Vec<git.refs.Ref> {
+priv fn queue_line(line: [u8]) -> bool {
+    let end = 41 + gitd.shadow.PENDING.len()
+    line.len >= end && std.bytes.eq_ignore_ascii_case(line, 41, end, gitd.shadow.PENDING)
+}
+
+priv fn packed_entries(data: [u8], queue: bool = false) -> Vec<git.refs.Ref> {
     let out: Vec<git.refs.Ref> = []
     let pos: u64 = 0
     while pos < data.len {
         let (end, next) = line_bounds(data, pos)
-        if parse_entry(data[pos..end]) is .Some((oid, name)) {
+        let line = data[pos..end]
+        if queue_line(line) == queue && parse_entry(line) is .Some((oid, name)) {
             out.push(git.refs.Ref { name: name, target: .Direct { oid: oid } })
         }
         pos = next
@@ -104,7 +110,8 @@ priv fn packed_lookup(repo: git.Repo, name: str) -> Option<git.Oid> needs { std.
     let pos: u64 = 0
     while pos < data.len {
         let (end, next) = line_bounds(data, pos)
-        if parse_entry(data[pos..end]) is .Some((oid, n)) && n == name { return .Some(oid) }
+        let line = data[pos..end]
+        if !queue_line(line) && parse_entry(line) is .Some((oid, n)) && n == name { return .Some(oid) }
         pos = next
     }
     .None
@@ -129,7 +136,7 @@ priv fn without_entry(data: [u8], name: str) -> Option<std.bytes.Bytes> {
     while pos < data.len {
         let (end, next) = line_bounds(data, pos)
         let line = data[pos..end]
-        if parse_entry(line) is .Some((_, n)) {
+        if !queue_line(line) && parse_entry(line) is .Some((_, n)) {
             dropping = n == name
             found = found || dropping
         } else if !(line.len > 0 && line[0] == '^') {
@@ -352,7 +359,7 @@ priv fn delete_both(repo: git.Repo, name: str) needs { std.sys.Fs } fails { std.
 }
 
 /// Runs with `<ref>.lock` held. Returns whether the lock was renamed into place.
-priv fn change_locked(repo: git.Repo, u: Update, keep_old: bool, now: i64) -> bool
+priv fn change_locked(repo: git.Repo, u: Update, keep_old: bool, now: i64, root: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
     let current = read_current(repo, u.name)?
     let expected: Option<git.Oid> = if u.old.is_zero() { .None } else { .Some(u.old) }
@@ -362,7 +369,7 @@ priv fn change_locked(repo: git.Repo, u: Update, keep_old: bool, now: i64) -> bo
     // Record the value still visible under this lock, before it can disappear.
     // The shadow disk is never accessed by a ref writer.
     if current is .Some(old) && old != u.new && gitd.shadow.public_ref(u.name) {
-        gitd.shadow.record(repo.common_dir, u.name, old)
+        gitd.shadow.record(root, repo.common_dir, u.name, old)
     }
     if u.new.is_zero() {
         if current is .Some(old) {
@@ -390,7 +397,7 @@ priv fn io_failure(name: str, e: std.sys.IoError) -> gitd.Error {
     }
 }
 
-priv fn update_one(repo: git.Repo, u: Update, keep_old: bool, now: i64) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error } {
+priv fn update_one(repo: git.Repo, u: Update, keep_old: bool, now: i64, root: str) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error } {
     if !valid_ref_name(u.name) { fail gitd.Error.Refused { msg: "invalid ref name" } }
     if !(u.old.format() is .Sha1) || !(u.new.format() is .Sha1) {
         fail gitd.Error.Refused { msg: "${u.name}: not a SHA-1 object id" }
@@ -410,7 +417,7 @@ priv fn update_one(repo: git.Repo, u: Update, keep_old: bool, now: i64) needs { 
     defer { let _ = release(marker(repo, "normal")) }
     let done: Result<bool, gitd.Error> = try {
         try {
-            change_locked(repo, u, keep_old, now)?
+            change_locked(repo, u, keep_old, now, root)?
         } catch {
             std.sys.IoError { kind, path } => fail io_failure(u.name, std.sys.IoError { kind: kind, path: path.clone() }),
             e => fail e,
@@ -426,13 +433,13 @@ priv fn update_one(repo: git.Repo, u: Update, keep_old: bool, now: i64) needs { 
 /// `old`; a failure leaves that ref alone and does not stop the others. With `keep_old`, every
 /// tip that is replaced or deleted is first recorded under `refs/gitd/kept/<now>/`.
 /// The caller is responsible for `new` naming an object that is present and of a suitable type.
-pub fn apply(repo: git.Repo, updates: Vec<Update>, keep_old: bool, now: i64) -> Vec<Result<(), gitd.Error>>
+pub fn apply(repo: git.Repo, updates: Vec<Update>, keep_old: bool, now: i64, root: str = "") -> Vec<Result<(), gitd.Error>>
     needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
     if !(repo.object_format()? is .Sha1) { fail gitd.Error.Refused { msg: "only SHA-1 repositories are supported" } }
     if updates.len() > MAX_UPDATES { fail gitd.Error.Refused { msg: "too many ref updates" } }
     let out: Vec<Result<(), gitd.Error>> = []
     for u in updates {
-        let r: Result<(), gitd.Error> = try { update_one(repo, u, keep_old, now)? }
+        let r: Result<(), gitd.Error> = try { update_one(repo, u, keep_old, now, root)? }
         out.push(r)
     }
     out
@@ -475,6 +482,7 @@ priv fn walk_loose(dir: str, prefix: str, depth: u64, mut found: Vec<Seen>)
     }
     for e in entries {
         let name = "$prefix/${e.name}"
+        if "$name/" == gitd.shadow.PENDING { continue }
         let path = "$dir/${e.name}"
         if e.kind is .Dir {
             walk_loose(path, name, depth + 1, mut found)?
@@ -492,9 +500,21 @@ priv fn walk_loose(dir: str, prefix: str, depth: u64, mut found: Vec<Seen>)
 /// A broken loose ref shadows its packed value; callers that infer deletions also need its name.
 pub fn snapshot(repo: git.Repo, mut unreadable: Vec<str>) -> Vec<git.refs.Ref>
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    scan(repo, mut unreadable, false)?
+}
+
+/// The backup is the only consumer that walks its GC anchors.
+pub fn shadow_queue(repo: git.Repo, mut unreadable: Vec<str>) -> Vec<git.refs.Ref>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    scan(repo, mut unreadable, true)?
+}
+
+priv fn scan(repo: git.Repo, mut unreadable: Vec<str>, queue: bool) -> Vec<git.refs.Ref>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let seen: Vec<Seen> = []
-    walk_loose("${repo.common_dir}/refs", "refs", 0, mut seen)?
-    for r in packed_entries(read_packed(repo)?.view_of()) {
+    let prefix = if queue { gitd.shadow.QUEUE_DIR.clone() } else { "refs" }
+    walk_loose("${repo.common_dir}/$prefix", prefix, 0, mut seen)?
+    for r in packed_entries(read_packed(repo)?.view_of(), queue) {
         if git.refs.is_safe_ref_name(r.name) {
             seen.push(Seen { name: r.name.clone(), packed: true, target: .Some(r.target.clone()) })
         }

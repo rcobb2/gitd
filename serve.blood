@@ -190,7 +190,7 @@ priv fn answer(site: Site, caller: Option<gitd.tailnet.Caller>, req: gitd.httpd.
             gitd.httpd.Response.header("Content-Type", "application/x-git-receive-pack-result")?
             let changed: Vec<str> = provide { CallerPolicy(who.clone(), r.repo.clone()) } {
                 let lane: Option<str> = if site.keeper { .Some(gitd.sync.repo_lane(site.root, r.repo)) } else { .None }
-                try { gitd.receive.serve(repo, unix_now(), lane)? } catch {
+                try { gitd.receive.serve(repo, unix_now(), lane, site.root)? } catch {
                     gitd.Error.Protocol { msg } | gitd.Error.Refused { msg } | gitd.Error.Corrupt { msg }
                         | gitd.Error.NotFound { msg } | gitd.Error.Conflict { msg } => { gitd.upload.send_error(msg)?; [] },
                     std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
