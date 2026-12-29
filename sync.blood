@@ -919,6 +919,27 @@ priv fn clear_locks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+/// A backup copied from a running keeper can hold a tracking ref without its objects, and git then refuses
+/// every fetch into the repository, from any peer. Tracking refs only cache what a peer has: drop the
+/// broken ones of all peers. True if there were any.
+priv fn drop_broken_tracking(repo: git.Repo) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    // Listed before the store is opened, so another peer's fetch cannot look broken.
+    let refs = gitd.refs.merged(repo)?
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
+    let good: Vec<git.Oid> = []
+    let dropped = false
+    for r in refs {
+        if !r.name.starts_with("refs/gitd/peers/") { continue }
+        let .Direct { oid: id } = r.target else { continue }
+        if gitd.reach.connected(repo, mut store, [id], good)? { good.push(id); continue }
+        apply_change(repo, r.name, id, git.Oid.zero(.Sha1), false)?
+        dropped = true
+    }
+    dropped
+}
+
 priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, name)
@@ -934,7 +955,10 @@ priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str)
     ]
     let present = has_state(advert)
     if present { args.push("+$STATE_REF:$prefix/state") }
-    let _ = network(repo.common_dir, move args, MAX_LIST)?
+    let _ = network(repo.common_dir, args.clone(), MAX_LIST) catch { e => {
+        if !drop_broken_tracking(repo)? { fail e.clone() }
+        network(repo.common_dir, args.clone(), MAX_LIST)?
+    } }
     if !present {
         let old = ref_id(repo, "$prefix/state")?
         if !old.is_zero() { apply_change(repo, "$prefix/state", old, git.Oid.zero(.Sha1), false)? }

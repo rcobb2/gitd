@@ -85,6 +85,8 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 - Maintenance never deletes unreachable objects, so disk space from deleted branches is not reclaimed.
 - The secret scanner matches patterns. It catches accidents, not someone trying to get past it.
 - Every approved machine is fully trusted with secrets.
+- Back up a keeper with `gitd serve` stopped, or from a filesystem snapshot. A plain copy of a running one can
+  catch a branch before its commits. A second keeper protects against a lost disk, not a mistaken deletion.
 
 ## Working on gitd
 

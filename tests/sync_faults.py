@@ -589,6 +589,24 @@ def ordinary_restore():
         assert set(heads) == {f"main {base}", f"w {new}", f"later {later}"}, (node.name, heads)
 
 
+def torn_backup():
+    """A backup copied from a live keeper may hold peer tracking refs without their objects."""
+    a, b, base = pair("torn")
+    b.stop()
+    parent = "1" * 40
+    text = git("cat-file", "commit", base, cwd=b.bare()).replace("\nauthor", f"\nparent {parent}\nauthor", 1) + "\n"
+    orphan = git("hash-object", "-t", "commit", "-w", "--stdin", "--literally", cwd=b.bare(), inp=text.encode())
+    for name, oid in ((f"{a.name}/state", "2" * 40), ("gone/heads/x", orphan)):
+        path = b.bare() / "refs/gitd/peers" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(oid + "\n")
+    b.start()
+    later = commit(base)
+    a.push(later, "refs/heads/later")
+    converged(later, "refs/heads/later")
+    assert not b.ref("refs/gitd/peers/gone/heads/x")
+
+
 def idle_keeper_is_cheap():
     """Rounds that find nothing new must not walk the whole history again (that took over 1000 ticks)."""
     a, b, base = pair("idle")
@@ -686,7 +704,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
-             contact_repairs_collision, ordinary_restore, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails]
+             contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails]
 
 ran = 0
 for test in SECTIONS:
