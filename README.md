@@ -156,6 +156,7 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 - Pushes and fetches past 96 at once wait their turn. Clients that hang can hold those places for two minutes.
 - `gitd worker sweep` removes closed workers' leftovers; until you run it, shared stores only grow.
 - Maintenance never deletes unreachable objects, so disk space from deleted branches is not reclaimed.
+  As with stock Git, whoever may read a repo can fetch anything in it by commit ID, deleted branches included.
 - The secret scanner matches patterns. It catches accidents, not someone trying to get past it.
 - Every approved machine is fully trusted with secrets.
 - Back up a keeper with `gitd serve` stopped, or from a filesystem snapshot. A plain copy of a running one can

@@ -321,7 +321,9 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     let patterns = discard_patterns(ctx, rec.repo)
     let ignored = precious_ignored(co, "", patterns, mut dropped)?
     if !ignored.is_empty() && !opts.discard_ignored {
-        let result = kept(rec, "ignored files would be deleted; move them or discard them explicitly")
+        let some = std.text.join(ignored[0..std.num.min(ignored.len(), 3)].to_vec(), ", ")
+        let more = if ignored.len() > 3 { " and ${ignored.len() - 3} more" } else { "" }
+        let result = kept(rec, "ignored files would be deleted: $some$more. Move them, close with --discard-ignored, or list what may always go as `discard.${rec.repo}` in the config")
         result.ignored = move ignored
         return result
     }

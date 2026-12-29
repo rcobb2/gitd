@@ -9,9 +9,11 @@ const POLL_NS: u64 = 50_000_000u64
 const FALLBACK_DEPTH: str = "--depth=50"
 const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 const KEY_PATTERN: str = "^(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File)"
-const BUILD_DIRS: [str; 13] = [
+const BUILD_DIRS: [str; 24] = [
     "target", "node_modules", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", ".gradle", ".next", ".zig-cache", "zig-cache", "zig-out",
+    ".venv", "venv", ".tox", ".nox", ".eggs", "htmlcov", ".nyc_output", ".turbo", ".parcel-cache",
+    ".svelte-kit", ".nuxt",
 ]
 const ADJECTIVES: [str; 16] = [
     "amber", "brisk", "calm", "deft", "eager", "fair", "glad", "keen", "lucid", "mellow", "nimble",

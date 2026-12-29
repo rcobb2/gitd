@@ -3,6 +3,7 @@
 Usage: python3 -I tests/swarm.py GITD_BINARY [--agents 100] [--commits 4]
 """
 import argparse
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -121,6 +122,26 @@ class Trial:
               flush=True)
         return self.directory / "maintenance-trace.json"
 
+    def check_commit_during_save(self):
+        """A commit between a snapshot's files and its HEAD must not come back as undone."""
+        here = Path(self.gitd("worker", "start", "project").splitlines()[-1])
+        real, shims, count = shutil.which("git"), self.directory / "shims", self.directory / "count"
+        shims.mkdir()
+        (shims / "git").write_text(f"""#!/bin/sh
+{real} "$@"; rc=$?
+case "$*" in *write-tree*) echo x >> {count}
+  if [ $(wc -l < {count}) = 2 ]; then
+    env -u GIT_INDEX_FILE sh -c 'cd {here} && echo new > new && {real} add new && {real} commit -qm new' >&2
+  fi;; esac
+exit $rc
+""")
+        (shims / "git").chmod(0o755)
+        self.run("env", f"PATH={shims}:{os.environ['PATH']}", self.binary, "worker", "save", here.name)
+        assert self.git("log", "-1", "--format=%s", cwd=here) == "new", "the shim never committed"
+        saved = self.git("for-each-ref", "--format=%(refname)", f"refs/heads/agent/*/{here.name}/_saved", cwd=self.bare)
+        assert self.git("show", f"{saved}:new", cwd=self.bare) == "new", "the snapshot has the commit but not its files"
+        self.gitd("worker", "close", here.name)
+
     def check_protection(self, case):
         seed = self.seed
         base = self.git("rev-parse", "HEAD", cwd=seed)
@@ -191,6 +212,9 @@ def main():
                 if args.only != "workers":
                     assert '["git","maintenance","run"' not in trace.read_text(), "commit started automatic maintenance"
                     print("ok automatic maintenance disabled")
+            if args.only in (None, "configured"):
+                trial.check_commit_during_save()
+                print("ok commit during a save")
             for case in ("default", "configured"):
                 if args.only in (None, case):
                     trial.check_protection(case)

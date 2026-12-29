@@ -58,8 +58,24 @@ fn snapshot(co: str) -> Snapshot
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
 {
+    let snap = snapshot_once(co)?
+    // A commit made meanwhile would pair its parent's files with it, which reads as undoing it.
+    for _ in 0..3 {
+        if rev(co, "HEAD^{commit}")? == snap.head { break }
+        snap = snapshot_once(co)?
+    }
+    snap
+}
+
+fn snapshot_once(co: str) -> Snapshot
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, gitd.Error }
+{
     let gitdir = checkout_gitdir(co)?
     refuse_unfinished(co, gitdir)?
+    // First, so that the files can only be newer than it: that restores as changes yet to be committed.
+    let head = rev(co, "HEAD^{commit}")?
+    let head_ref = gitd.gitcmd.probe(co, ["symbolic-ref", "-q", "HEAD"])? ?? ""
     let tag = hex(random(6)?.view_of())
     let staged = "$gitdir/gitd-staged-$tag"
     let full = "$gitdir/gitd-full-$tag"
@@ -74,8 +90,6 @@ fn snapshot(co: str) -> Snapshot
     add_all(co, full)?
     check_nested(co, ["GIT_INDEX_FILE=$full"])?
     let work_tree = index_git(co, full, ["write-tree"])?
-    let head = rev(co, "HEAD^{commit}")?
-    let head_ref = gitd.gitcmd.probe(co, ["symbolic-ref", "-q", "HEAD"])? ?? ""
     Snapshot { head, head_ref, index_tree, work_tree }
 }
 

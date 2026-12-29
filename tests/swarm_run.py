@@ -33,7 +33,7 @@ case $what in
     echo "$GITD_LAST_ERROR" | grep -q "^?? ok" || exit 97; git add ok; step 2 ;;
   careless) step 1; echo ok > ok ;;
   once) step 1; if first; then echo loose > loose; exit 3; fi
-    [ "$(cat loose)" = loose ] && [ "$GITD_LAST_ERROR" = "exit status 3" ] || exit 93; git add loose; step 2 ;;
+    [ "$(cat loose)" = loose ] && case $GITD_LAST_ERROR in "exit status 3"*"end of its log"*) :;; *) exit 93;; esac; git add loose; step 2 ;;
   always) step 1; exit 4 ;;
   killed) step 1; if first; then kill -9 $$; fi; echo "$GITD_LAST_ERROR" | grep -q "signal 9" || exit 94; step 2 ;;
   hang) step 1; echo loose > loose; if first; then sleep 1000 & echo $! > "$LEDGER/$name.child"; wait; fi
@@ -45,6 +45,7 @@ case $what in
   full) head -c 16777000 /dev/zero | tr '\0' x; echo; head -c 300 /dev/zero | tr '\0' y; echo; echo THE-END; step 1 ;;
   loud) head -c 40000000 /dev/zero | tr '\0' x; echo; echo THE-END; step 1 ;;
   precious) step 1; echo keep > notes.keep ;;
+  python) mkdir -p .venv/lib; echo lib > .venv/lib/x; echo .venv/ > .gitignore; git add .gitignore; git commit -qm "$name step 1" ;;
   deaf) step 1
     if first; then
       sh -c 'trap "" TERM; echo $$ > "$0"; while :; do echo x >> written; sleep 0.1; done' "$LEDGER/$name.child" > /dev/null 2>&1 &
@@ -64,7 +65,7 @@ case $what in
   parent) kill $PPID; sleep 30 ;;
   late) step 1; if first; then exec > /dev/null 2>&1; trap 'step 2; echo loose > loose; exit 0' TERM; while :; do sleep 0.1; done; fi
     git log --format=%s | grep -qx "$name step 2" && [ -e loose ] || exit 98
-    git add loose; git commit -qm loose ;;
+    git add -A; git commit -qm loose ;;
   conflict) # Dies in the middle of a rebase or merge that has a conflict, half of it resolved.
     # Workers of one repository share their branch names, so this one has the task in it.
     if first; then
@@ -86,7 +87,8 @@ case $what in
     git -C sub add new && git -C sub commit -qm inside && git -C sub push -q origin HEAD:refs/heads/from-task || exit 92
     git add sub; git commit -qm "$name step 2" ;;
   locked) step 1; first && { : > "$(git rev-parse --git-dir)/index.lock"; kill -9 $$; }; step 2 ;;
-  fill) head -c 6000000 /dev/urandom > blob; step 1; step 2 ;;
+  fill) git cat-file -e HEAD:blob 2>/dev/null || { head -c 6000000 /dev/urandom > blob && git add blob || exit 92; }
+    step 1; step 2 ;;
   *) echo "unknown behaviour $what"; exit 97 ;;
 esac
 rm -r "$LEDGER/live/$name"
@@ -282,7 +284,7 @@ def failures(w):
     assert {n for n in t if t[n]["state"] == "failed"} == {"c"} and len(t) == 9, r.stdout
     for name, steps in dict(a=2, b=2, c=1, d=2, e=2, f=2, g=2, h=2, j=2).items():
         s.steps(name, steps)
-    assert t["c"]["attempt"] == 2 and t["c"]["error"] == "exit status 4" and t["e"]["attempt"] == 2
+    assert (t["c"]["attempt"], t["c"]["error"], t["e"]["attempt"]) == (2, "exit status 4", 2), (t["c"], t["e"], r.stdout)
     assert "timed out after 3s" in r.stdout and "killed by signal 9" in r.stdout
     assert not alive(int((s.ledger / "e.child").read_text())), "a child outlived its agent"
     assert f"take up with: gitd worker resume proj {t['c']['worker']}" in s.cmd("status", s.name).stdout
@@ -326,12 +328,16 @@ def closing(w):
     """The agent is done but its checkout has something only the owner may throw away."""
     s = Swarm(w, "closing", ["p precious", "q work"])
     r = s.run(code=1)
+    assert "notes.keep" in s.tasks()["p"]["error"], s.tasks()["p"]
     t = s.tasks()["p"]
     assert t["state"] == "failed" and "ignored files" in t["error"] and t["attempt"] == 1, (t, r.stdout)
     assert f"gitd worker close {t['worker']}" in s.cmd("status", s.name).stdout
     (w.root / "work" / "proj" / t["worker"] / "notes.keep").unlink()
     s.run()
     assert s.tasks()["p"]["state"] == "done" and len(s.starts()) == 2, "the agent was run again only to close"
+    s.clean()
+    s = Swarm(w, "tools", ["v python"])
+    s.run()
     s.clean()
 
 
@@ -664,12 +670,12 @@ def deaf_child(w):
 def half_merged(w):
     """An agent that says it is done in the middle of a merge gets its checkout back when asked for."""
     s = Swarm(w, "halfmerged", ["h halfway"])
-    s.run(code=1)
+    s.run("--retries", "0", code=1)
     t = s.tasks()["h"]
     where, text = w.root / "work" / "proj" / t["worker"], s.cmd("status", s.name).stdout
     assert t["state"] == "failed" and str(where) in text and f"gitd worker run {t['worker']} -- " in text, text
     assert "not on the keeper yet" in text, text
-    s.run(code=1)
+    s.run("--retries", "0", code=1)
     assert len(s.starts()) == 1, "the agent was run again unasked"
     s.run("--retry-failed")
     assert [x[2] for x in s.starts()] == [t["worker"]] * 2, s.starts()
