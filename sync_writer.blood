@@ -1,6 +1,15 @@
 namespace gitd.sync
 
 priv const CLOCK_JUMP: i64 = 2_000_000_000
+// How long a walked history is believed. Damage under an anchor makes peers' fetches of the whole
+// repository fail; after this it is walked again, found incomplete and left out.
+priv const VERIFIED_FOR: u64 = 3_600_000_000_000
+
+priv struct Verified { ids: Vec<str>, since: u64 }
+
+priv fn believed(known: Option<Verified>, now: u64) -> Vec<str> {
+    if known is .Some(v) && now - v.since < VERIFIED_FOR { v.ids.clone() } else { [] }
+}
 
 priv struct RepoWriter {
     node: gitd.syncstate.Node
@@ -13,7 +22,7 @@ priv struct WriterMemory {
     generation: gitd.syncstate.Node
     offset: i64
     repos: std.BTreeMap<str, RepoWriter>
-    verified: std.BTreeMap<str, Vec<str>>
+    verified: std.BTreeMap<str, Verified>
 }
 
 pub shareable service Writers {
@@ -22,8 +31,8 @@ pub shareable service Writers {
     fn replace(repo: str, node: gitd.syncstate.Node)
     fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State)
     /// Sorted ids whose whole history this process has walked in this repository.
-    fn verified(repo: str) -> Vec<str>
-    fn set_verified(repo: str, ids: Vec<str>)
+    fn verified(repo: str, now: u64) -> Vec<str>
+    fn set_verified(repo: str, ids: Vec<str>, now: u64)
 }
 
 pub fn clock_offset() -> i64 needs { std.sys.Clock } {
@@ -81,10 +90,16 @@ pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers 
         }
     }
 
-    fn verified(repo: str) -> Vec<str> { memory.with { m => m.verified.get_cloned(repo) ?? [] } }
+    fn verified(repo: str, now: u64) -> Vec<str> {
+        memory.with { m => believed(m.verified.get_cloned(repo), now) }
+    }
 
-    fn set_verified(repo: str, ids: Vec<str>) {
-        memory.with { mut m => m.verified.insert(repo.clone(), ids.clone()) }
+    // Additions keep the first walk's time, or a busy repository would never be walked again.
+    fn set_verified(repo: str, ids: Vec<str>, now: u64) {
+        memory.with { mut m =>
+            let since = if m.verified.get_cloned(repo) is .Some(v) && now - v.since < VERIFIED_FOR { v.since } else { now }
+            m.verified.insert(repo.clone(), Verified { ids: ids.clone(), since })
+        }
     }
 
     fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State) {
@@ -157,5 +172,19 @@ test "a repair that could not be saved is still wanted at the next contact" {
             let merged = gitd.syncstate.merge(repaired, staged)?
             assert gitd.syncstate.rollback_writers(merged, peer, "keeper", now, Writers.retired(repo)) == []
         }
+    }
+}
+
+test "walked histories are believed for an hour, however often new ones are added" {
+    let hour = VERIFIED_FOR
+    provide { std.sys.Random.Live, WriterMemoryLayer(gitd.syncstate.Node.new("keeper", [0u8; 16])?, 0) } {
+        assert Writers.verified("r", 5) == []
+        Writers.set_verified("r", ["a"], 5)
+        Writers.set_verified("r", ["a", "b"], hour)
+        assert Writers.verified("r", hour + 4) == ["a", "b"]
+        assert Writers.verified("r", hour + 5) == []
+        assert Writers.verified("other", 6) == []
+        Writers.set_verified("r", ["b"], hour + 5)
+        assert Writers.verified("r", 2 * hour + 4) == ["b"]
     }
 }

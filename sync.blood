@@ -219,10 +219,10 @@ priv fn state_text(repo: git.Repo, name: str) -> Option<str>
 // A missing object changes the view, never the causal state. Use a batch reachability
 // check on the ordinary path; only narrow down individual failures when necessary.
 /// Ids walked before and still anchored under TIP_PREFIX. The anchor has kept their objects from every
-/// repack since; a repository restored or recreated underneath us has lost it, and is walked again.
+/// repack since; a repository recreated underneath us has lost it, and is walked again.
 priv fn known_complete(repo: git.Repo) -> Vec<str>
-    needs { std.sys.Fs, Writers } fails { git.Error, std.sys.IoError } {
-    let walked = Writers.verified(repo.common_dir)
+    needs { std.sys.Fs, std.sys.Clock, Writers } fails { git.Error, std.sys.IoError } {
+    let walked = Writers.verified(repo.common_dir, std.sys.Clock.now())
     let out: Vec<str> = []
     if walked.is_empty() { return out }
     for r in gitd.refs.merged(repo)? {
@@ -238,7 +238,7 @@ priv fn known_complete(repo: git.Repo) -> Vec<str>
 /// Which of the state's versions are here with their whole history. Only new ones are walked, and only
 /// down to known ones: walking everything on every round cost seconds of CPU on an idle keeper.
 priv fn complete_objects(repo: git.Repo, state: gitd.syncstate.State) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Random, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let known = known_complete(repo)?
     let trusted: Vec<git.Oid> = []
     for id in known { trusted.push(oid(id)?) }
@@ -251,7 +251,7 @@ priv fn complete_objects(repo: git.Repo, state: gitd.syncstate.State) -> Vec<str
     let complete = ids.filter { id => included(known, id) }
     ids = ids.filter { id => !included(known, id) }
     if ids.is_empty() {
-        Writers.set_verified(repo.common_dir, complete)
+        Writers.set_verified(repo.common_dir, complete, std.sys.Clock.now())
         return complete
     }
     let store = gitd.objread.open(repo)?
@@ -270,7 +270,7 @@ priv fn complete_objects(repo: git.Repo, state: gitd.syncstate.State) -> Vec<str
         at = end
     }
     complete.sort()
-    Writers.set_verified(repo.common_dir, complete)
+    Writers.set_verified(repo.common_dir, complete, std.sys.Clock.now())
     complete
 }
 

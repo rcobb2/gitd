@@ -163,8 +163,9 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   rewinds both memory and disk can still reuse a dot between restoration and clock correction,
   unless peer evidence has already triggered repair. The v2 wire format indexes a writer table
   of up to 65,536 entries. Local v1 state is discarded and current refs captured; peer v1 is refused.
-- A round walks only versions this process has not walked before. A walked id counts only while its anchor
-  under `TIP_PREFIX` exists, so a restored or recreated repository is walked again.
+- A round walks only versions this process has not walked in the last hour. A walked id counts only while its
+  anchor under `TIP_PREFIX` exists, so a recreated repository is walked again at once. Objects lost under an
+  anchor (corruption, a partial copy) can fail peers' fetches of that repository until that hour is over.
 - Known cost: every opened object store parses and sorts each pack index, about 0.1 s for 180,000 objects.
 - A peer counter ahead of a writer this process has used, or a conflicting payload at one of our dots,
   triggers repair. Stopping `serve`, restoring a repository from a backup and starting again is ordinary
