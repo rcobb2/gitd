@@ -76,7 +76,7 @@ fn existing(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.Io
 }
 
 fn run(root: str, words: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let spec = gitd.cli_worker.Spec {
@@ -118,7 +118,7 @@ struct Row {
 @derive(std.Json)
 struct Report { name: str, repo: str, running: bool, note: str, tasks: Vec<Row> }
 
-fn row(dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs { std.sys.Fs } fails { std.sys.IoError } {
+fn row(dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
     let worker = t.worker.clone()
     let branch = t.branch.clone()
     let state = t.state.clone()
@@ -146,7 +146,7 @@ fn row(dir: str, repo: str, t: gitd.swarm.Task, supervised: bool) -> Row needs {
     }
 }
 
-fn report(dir: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+fn report(dir: str) -> Report needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     let .Some(info) = gitd.swarm.read_info(dir)? else { fail gitd.Error.Corrupt { msg: "unreadable $dir/swarm.json" } }
     let running = gitd.swarm.same(info.pid, info.pid_start)
     let rows: Vec<Row> = []
@@ -192,7 +192,7 @@ fn render(r: Report) -> str {
 }
 
 fn status(root: str, words: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Fs, std.sys.Stdio, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     let .Some(w) = gitd.cli_worker.parse(words, gitd.cli_worker.Spec {}) else { return usage() }
     if w.args.len() > 1 || !w.run.is_empty() { return usage() }
@@ -236,7 +236,7 @@ fn log(root: str, words: Vec<str>) -> u8
 }
 
 fn stop(root: str, words: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Fs, std.sys.Stdio, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     let .Some(w) = gitd.cli_worker.parse(words, gitd.cli_worker.Spec { switches: ["--now"] }) else { return usage() }
     if w.args.len() != 1 || !w.run.is_empty() || w.has("--json") { return usage() }
@@ -263,7 +263,7 @@ fn stop(root: str, words: Vec<str>) -> u8
 // What the supervisor starts
 
 fn exec(root: str, words: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let .Some(w) = gitd.cli_worker.parse(words, gitd.cli_worker.Spec { values: ["--timeout", "--check"] }) else { return 2 }
@@ -276,7 +276,7 @@ fn exec(root: str, words: Vec<str>) -> u8
     }, w.run)?
 }
 
-fn mark(words: Vec<str>) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+fn mark(words: Vec<str>) -> u8 needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
     if words.len() != 2 { return 2 }
     let pid = digits(words[1]) ?? 0
     let agent = gitd.swarm.Agent { pid, start: gitd.worker.process_start(pid) }
@@ -285,7 +285,7 @@ fn mark(words: Vec<str>) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 pub fn command(root: str, words: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
 {
     if words.is_empty() { return usage() }
     let rest = words.slice(1, words.len())

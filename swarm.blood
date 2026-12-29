@@ -154,7 +154,7 @@ pub fn claim(dir: str, number: u64, attempt: u64, c: Claim) -> bool
 }
 
 /// Whether the process noted as `pid` still runs.
-pub fn same(pid: u64, start: u64) -> bool needs { std.sys.Fs } {
+pub fn same(pid: u64, start: u64) -> bool needs { std.sys.Fs, gitd.proc.Native } {
     pid != 0 && start != 0 && gitd.worker.process_start(pid) == start
 }
 

@@ -230,7 +230,7 @@ fn work(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, at: Attempt, argv: Vec<st
 
 /// Runs the attempt in the current worker's checkout and returns the status to exit with.
 pub fn exec(ctx: gitd.worker.Ctx, worker: str, at: Attempt, argv: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
@@ -246,7 +246,7 @@ pub fn exec(ctx: gitd.worker.Ctx, worker: str, at: Attempt, argv: Vec<str>) -> u
 }
 
 fn claimed(ctx: gitd.worker.Ctx, worker: str, at: Attempt, argv: Vec<str>, watcher: std.sys.SignalWatcher) -> Outcome
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let rec = gitd.worker.find(ctx, worker)?

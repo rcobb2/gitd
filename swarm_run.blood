@@ -99,7 +99,7 @@ fn worker_task(t: Task) -> str {
 }
 
 fn launch(mut s: Swarm, i: u64, mut kids: std.Vec<Kid>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, gitd.proc.Native } fails { std.sys.IoError }
 {
     let before = s.tasks[i].clone()
     let t = before.clone()
@@ -189,7 +189,7 @@ fn ready(s: Swarm) -> Vec<u64> needs { std.sys.Clock } {
 }
 
 fn start_more(mut s: Swarm, mut kids: std.Vec<Kid>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, gitd.proc.Native } fails { std.sys.IoError }
 {
     if s.stopping > 0 || s.gave_up { return }
     let running = count(s.tasks, "running")
@@ -214,7 +214,7 @@ fn start_more(mut s: Swarm, mut kids: std.Vec<Kid>)
 // ---- Finishing ----
 
 /// Whether nothing of the attempt runs any more. The runner may be gone while its command lives.
-fn over(s: Swarm, t: Task) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+fn over(s: Swarm, t: Task) -> bool needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
     if same(t.runner, t.runner_start) { return false }
     if read_claim(s.dir, t.number, t.attempt)? is .Some(c) { return !same(c.pid, c.start) }
     true
@@ -222,7 +222,7 @@ fn over(s: Swarm, t: Task) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
 
 // An agent whose own supervisor process was killed: nobody is left to read its exit status, so it
 // is ended, and what it did is saved and resumed.
-fn end_orphan(dir: str, t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn end_orphan(dir: str, t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError } {
     let text = text_of(attempt_path(dir, t.number, t.attempt, "agent"))?
     let noted: Option<Agent> = try std.json.decode<Agent>(text)
     let .Some(a) = noted else { return }
@@ -240,7 +240,7 @@ fn end_orphan(dir: str, t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Proc
 struct Closed { removed: bool, reason: str = "", keeper: str = "" }
 
 fn close_worker(ctx: gitd.worker.Ctx, id: str) -> Closed
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
 {
     try {
         let r = gitd.worker.close(ctx, id, gitd.worker.CloseOpts {})?
@@ -254,7 +254,7 @@ fn close_worker(ctx: gitd.worker.Ctx, id: str) -> Closed
 }
 
 fn closing_of(s: Swarm, t: Task, worker: str, cut_off: bool) -> Closed
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native } fails { std.sys.IoError }
 {
     let text = text_of(attempt_path(s.dir, t.number, t.attempt, "result"))?
     let told: Option<gitd.worker.RunResult> = try std.json.decode<gitd.worker.RunResult>(text)
@@ -270,7 +270,7 @@ fn closing_of(s: Swarm, t: Task, worker: str, cut_off: bool) -> Closed
 // A runner killed between creating its worker and running the command leaves a checkout that no
 // claim names. Nothing was done in it.
 fn close_strays(s: Swarm, t: Task)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
 {
     let found: Option<Vec<gitd.worker.Record>> = try gitd.worker.ps(s.ctx)
     for rec in found ?? [] {
@@ -297,7 +297,7 @@ fn start_error(dir: str, t: Task) -> str needs { std.sys.Fs } {
 }
 
 fn finish(mut s: Swarm, i: u64)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError }
 {
     let t = s.tasks[i].clone()
@@ -342,7 +342,7 @@ fn finish(mut s: Swarm, i: u64)
 }
 
 fn settle(mut s: Swarm, mut t: Task, o: Outcome, closed: Closed)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
 {
     if o.ended == "ok" {
         works(mut s)
@@ -364,7 +364,7 @@ fn settle(mut s: Swarm, mut t: Task, o: Outcome, closed: Closed)
 }
 
 fn done(s: Swarm, mut t: Task)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
 {
     t.state = "done"
     // Later attempts took over all that could be saved from these; what kept them may be over.
@@ -388,7 +388,7 @@ fn not_closed(s: Swarm, mut t: Task, reason: str) needs { std.sys.Clock, std.sys
 }
 
 fn close_again(mut s: Swarm, i: u64)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError }
 {
     let t = s.tasks[i].clone()
@@ -559,7 +559,7 @@ fn let_go(move kid: Kid) needs { std.sys.Process } {
 }
 
 fn step(mut s: Swarm, i: u64, now: i64)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError }
 {
     if s.unsaved.contains(i) { store(mut s, i)? }
@@ -568,7 +568,7 @@ fn step(mut s: Swarm, i: u64, now: i64)
 }
 
 fn turn(mut s: Swarm, watcher: std.sys.SignalWatcher, mut kids: std.Vec<Kid>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError }
 {
     look_for_stop(mut s, watcher)?
@@ -590,7 +590,7 @@ fn finished(s: Swarm) -> bool {
     s.stopping > 0 || s.gave_up || count(s.tasks, "queued") + count(s.tasks, "closing") == 0
 }
 
-fn idle(s: Swarm) -> bool needs { std.sys.Fs } {
+fn idle(s: Swarm) -> bool needs { std.sys.Fs, gitd.proc.Native } {
     for t in s.tasks {
         if t.state == "running" && !(over(s, t) ?? false) { return false }
     }
@@ -598,7 +598,7 @@ fn idle(s: Swarm) -> bool needs { std.sys.Fs } {
 }
 
 fn supervise(mut s: Swarm, watcher: std.sys.SignalWatcher, mut kids: std.Vec<Kid>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
 {
     let trouble = ""
     while !finished(s) {
@@ -625,7 +625,7 @@ fn summary(s: Swarm) -> str {
 /// Works through `lines` until nothing is left or it is told to stop. Returns 0 when every task is
 /// done, 1 when some failed, 3 when it gave up on agents that fail at once, 130 when stopped.
 pub fn run(ctx: gitd.worker.Ctx, name: str, lines: Vec<str>, base: str, plan: Plan) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     if lines.len() > MAX_TASKS { fail refused("more than $MAX_TASKS tasks") }
