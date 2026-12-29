@@ -459,6 +459,8 @@ def revocations_pass_stalled_fetches():
         links[owner.name, peer.name].mode = "pack-stall"
     for keeper in (a, b):
         keeper.push(commit(base), f"refs/heads/{keeper.name}")
+    # Only now: a keeper already stalled in a fetch cannot tell its peer about a later push.
+    for keeper in (a, b):
         keeper.now()
     for link in links.values():
         wait(link.entered.is_set, 8)

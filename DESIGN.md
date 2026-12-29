@@ -240,6 +240,8 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   below one byte per second. The upload side queues and spools a pack before sending bytes; it
   does not send keepalives during preparation. Advertisements, control calls, and secret fetches
   keep their short limits. Other repositories from the same peer wait for its round to advance.
+  A keeper busy with such a fetch does not notify that peer of new pushes; the peer finds them at its next
+  periodic round.
   Pushes, local capture, and other peers proceed independently. Secrets are tried before the
   repository fetches and also have independent per-peer polling and notifications, including
   revocations. A per-peer lock covers secret staging and import; the secret store serializes
