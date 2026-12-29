@@ -263,7 +263,7 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
 /// Takes over another worker's saved state in a new worker here, restoring its commits, staged
 /// changes and unstaged files.
 pub fn resume(ctx: Ctx, repo: str, from: str) -> ResumeResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }

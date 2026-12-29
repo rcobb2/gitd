@@ -276,25 +276,29 @@ pub fn find(ctx: Ctx, worker: str) -> Record needs { std.sys.Fs } fails { std.sy
 // ---------------------------------------------------------------------------
 // Process identity
 
-// Field 22 of /proc/<pid>/stat: with the pid it names one process even after the pid is reused.
-// 0 means no such live process (a zombie counts as dead).
-fn process_start(pid: u64) -> u64 needs { std.sys.Fs } {
-    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read("/proc/$pid/stat") ?? Vec.new())
-    let after: u64 = 0
-    for i in 0..text.len() {
-        if text.byte(i) == ')' { after = i + 2 }
+// The start time kept with a pid: 0 when there is no such live process, or it cannot be told.
+fn process_start(pid: u64) -> u64 needs { std.sys.Fs, gitd.proc.Native } {
+    match gitd.proc.look(pid) {
+        .Running { started } => started,
+        _ => 0,
     }
-    if after == 0 || after >= text.len() { return 0 }
-    let fields = text[after..text.len()].clone().split(" ")
-    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" { return 0 }
-    std.num.parse_u64(fields[19]) ?? 0
 }
 
-fn alive(rec: Record) -> bool needs { std.sys.Fs } {
-    rec.pid != 0 && process_start(rec.pid) == rec.pid_start && rec.pid_start != 0
+// Whether the process noted as `pid` may still be running. Only a process that is certainly gone,
+// or a certainly different one under the same pid, is not.
+fn may_be(pid: u64, started: u64) -> bool needs { std.sys.Fs, gitd.proc.Native } {
+    match gitd.proc.look(pid) {
+        .Gone => false,
+        .Running { started: now } => now == started,
+        .Unknown => true,
+    }
 }
 
-fn effective_state(rec: Record) -> str needs { std.sys.Fs } {
+fn alive(rec: Record) -> bool needs { std.sys.Fs, gitd.proc.Native } {
+    rec.pid != 0 && rec.pid_start != 0 && may_be(rec.pid, rec.pid_start)
+}
+
+fn effective_state(rec: Record) -> str needs { std.sys.Fs, gitd.proc.Native } {
     if rec.pid == 0 { "saved" } else if alive(rec) { "running" } else { "orphan" }
 }
 
@@ -367,17 +371,30 @@ fn remote_oid(remote: Remote, name: str) -> str {
 
 // A git that died while holding shallow.lock leaves it, and every later fetch then fails. It is
 // removed only when it is over a minute old and no git process is working under this repo's
-// directory or naming it; where that cannot be told (no /proc) it stays.
+// directory or naming it; where that cannot be told (no /proc, or no lsof on a Mac) it stays.
 const DROP_STALE_LOCK: str = r#"
-dir=$(cd "$1" && pwd -P) && [ -r /proc/self/comm ] || exit 0
+dir=$(cd "$1" && pwd -P) || exit 0
 lock="$dir/store.git/shallow.lock"
 [ -n "$(find "$lock" -mmin +1 2>/dev/null)" ] || exit 0
-for p in /proc/[0-9]*; do
-  read -r name 2>/dev/null < "$p/comm" || continue
-  case $name in git|git-*) ;; *) continue ;; esac
-  case $(readlink "$p/cwd") in "$dir"|"$dir"/*) exit 0 ;; esac
-  tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qF -e "$dir" -e "$1" && exit 0
-done
+if [ -r /proc/self/comm ]; then
+  for p in /proc/[0-9]*; do
+    read -r name 2>/dev/null < "$p/comm" || continue
+    case $name in git|git-*) ;; *) continue ;; esac
+    case $(readlink "$p/cwd") in "$dir"|"$dir"/*) exit 0 ;; esac
+    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qF -e "$dir" -e "$1" && exit 0
+  done
+elif [ "$(uname)" = Darwin ] && [ -x /usr/sbin/lsof ]; then
+  pids=$(ps -axo pid=,ucomm=) || exit 0
+  for pid in $(printf '%s\n' "$pids" | awk '$2 == "git" || $2 ~ /^git-/ { print $1 }'); do
+    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+    # Ours, running, and its directory unknown: it may be working here.
+    [ -n "$cwd" ] || ! kill -0 "$pid" 2>/dev/null || exit 0
+    case $cwd in "$dir"|"$dir"/*) exit 0 ;; esac
+    ps -o args= -p "$pid" | grep -qF -e "$dir" -e "$1" && exit 0
+  done
+else
+  exit 0
+fi
 rm -f "$lock"
 "#
 

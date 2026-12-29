@@ -1,0 +1,168 @@
+// What differs between systems when asking about processes.
+namespace gitd.proc
+
+/// A worker is only taken for dead on `Gone`, or on a start time that is not its own: whatever
+/// cannot be told is `Unknown`, and counts as running.
+pub enum Seen { Gone, Running { started: u64 }, Unknown }
+
+/// Looks at `pid`. `started` is never 0 and, with the pid, names one process even after the pid
+/// is reused.
+pub fn look(pid: u64) -> Seen needs { std.sys.Fs, Native } {
+    if pid == 0 || pid > 0x7fff_ffffu64 { return Seen.Gone }
+    match std.os.target() {
+        .MacOs => mac_look(pid),
+        .Windows => windows_look(pid),
+        _ => linux_look(pid),
+    }
+}
+
+/// The process group of `pid` and the foreground group of its terminal (0 without one).
+/// Windows has no such thing.
+pub fn groups(pid: u64) -> Option<(u64, u64)> needs { std.sys.Fs, Native } {
+    match std.os.target() {
+        .MacOs => mac_groups(pid),
+        .Windows => .None,
+        _ => linux_groups(pid),
+    }
+}
+
+// `struct kinfo_proc`, 648 bytes.
+@repr(C)
+pub struct KinfoProc { words: [u64; 81] }
+
+@repr(C)
+pub struct Length { bytes: u64 }
+
+@repr(C)
+pub struct FileTime { ticks: u64 }
+
+/// The system calls std does not make, in one place: `main` provides it.
+pub shareable extern service Native {
+    @target(os: "macos") fn sysctl(mut name: [i32], mut out: KinfoProc, mut len: Length, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl"
+    @target(os: "macos") fn host_name(mut name: [u8]) -> i32 = "gethostname"
+    @target(os: "windows") fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    @target(os: "windows") fn process_times(process: u64, mut created: FileTime, mut exited: FileTime, mut kernel: FileTime, mut user: FileTime) -> i32 = "GetProcessTimes"
+    @target(os: "windows") fn wait_object(process: u64, millis: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn last_error() -> u32 = "GetLastError"
+}
+
+/// This machine's host name, empty where `<root>/config` has to name it instead.
+pub fn hostname() -> str needs { std.sys.Fs, Native } fails { std.sys.IoError } {
+    match std.os.target() {
+        .MacOs => {
+            let buf = [0u8; 256]
+            if Native.host_name(mut buf) != 0 { return "" }
+            let end: u64 = 0
+            while end < 255 && buf[end] != 0u8 { end = end + 1 }
+            let host = std.text.from_utf8_lossy(buf[0..end])
+            // macOS appends the Bonjour domain, which changes with the network.
+            if host.ends_with(".local") { host[0..host.len() - 6].clone() } else { host }
+        },
+        .Windows => "",
+        _ => std.text.from_utf8_lossy(std.sys.Fs.read("/proc/sys/kernel/hostname")?.view_of()),
+    }
+}
+
+// ---- Linux: /proc ----
+
+// The fields of /proc/<pid>/stat after the command name, which may itself hold spaces and
+// parentheses: state is first, the start time the twentieth.
+priv fn stat_fields(bytes: [u8]) -> Vec<str> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let after: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ')' { after = i + 2 }
+    }
+    if after == 0 || after >= text.len() { return Vec.new() }
+    text[after..text.len()].trim().split(" ")
+}
+
+priv fn linux_look(pid: u64) -> Seen needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read("/proc/$pid/stat")
+    match read {
+        .Ok(bytes) => {
+            let fields = stat_fields(bytes.view_of())
+            if fields.len() < 20 { return Seen.Unknown }
+            // A zombie counts as dead.
+            if fields[0] == "Z" || fields[0] == "X" { return Seen.Gone }
+            let started = std.num.parse_u64(fields[19]) ?? 0
+            if started == 0 { Seen.Unknown } else { Seen.Running { started } }
+        },
+        .Err(e) => if e.kind is .NotFound { Seen.Gone } else { Seen.Unknown },
+    }
+}
+
+priv fn linux_groups(pid: u64) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read("/proc/$pid/stat")
+    let .Ok(bytes) = move read else { return .None }
+    let fields = stat_fields(bytes.view_of())
+    if fields.len() < 6 { return .None }
+    // The foreground group is -1 without a terminal.
+    .Some((std.num.parse_u64(fields[2]) ?? 0, std.num.parse_u64(fields[5]) ?? 0))
+}
+
+// ---- macOS: sysctl ----
+
+// CTL_KERN, KERN_PROC, KERN_PROC_PID, then the pid. A `struct kinfo_proc` comes back: words used
+// are 0 and 1 (start time, seconds and microseconds), 4 high (low byte: state), 70 high (process
+// group) and 72 low (the terminal's foreground group). A zombie is listed, as state 5.
+priv const ZOMBIE: u64 = 5
+priv const INFO_BYTES: u64 = 648
+
+// `.Some(None)` for no such process; `.None` when the system would not say.
+priv fn mac_info(pid: u64) -> Option<Option<KinfoProc>> needs { Native } {
+    let name = [1i32, 14i32, 1i32, pid.to_i64().to_i32()]
+    let info = KinfoProc { words: [0u64; 81] }
+    let len = Length { bytes: INFO_BYTES }
+    let asked: Result<i32, std.os.Errno> = try { Native.sysctl(mut name, mut info, mut len, 0u64, 0u64)? }
+    if asked.is_err() { return .None }
+    if len.bytes == 0 { return .Some(.None) }
+    if len.bytes != INFO_BYTES { return .None }
+    .Some(.Some(info))
+}
+
+priv fn mac_look(pid: u64) -> Seen needs { Native } {
+    let .Some(found) = mac_info(pid) else { return Seen.Unknown }
+    let .Some(info) = found else { return Seen.Gone }
+    if (info.words[4] >> 32) & 0xffu64 == ZOMBIE { return Seen.Gone }
+    let started = info.words[0] * 1_000_000 + (info.words[1] & 0xffff_ffffu64)
+    if started == 0 { Seen.Unknown } else { Seen.Running { started } }
+}
+
+priv fn mac_groups(pid: u64) -> Option<(u64, u64)> needs { Native } {
+    let .Some(found) = mac_info(pid) else { return .None }
+    let .Some(info) = found else { return .None }
+    .Some((info.words[70] >> 32, info.words[72] & 0xffff_ffffu64))
+}
+
+// ---- Windows ----
+
+
+// PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+priv const QUERY_AND_WAIT: u32 = 0x0010_1000u32
+priv const WAIT_OBJECT_0: u32 = 0u32
+priv const WAIT_TIMEOUT: u32 = 258u32
+priv const ERROR_INVALID_PARAMETER: u32 = 87u32
+
+priv fn windows_look(pid: u64) -> Seen needs { Native } {
+    let handle = Native.open_process(QUERY_AND_WAIT, 0i32, pid.to_u32())
+    if handle == 0 {
+        // No process has this id; anything else (access denied, say) means one does.
+        return if Native.last_error() == ERROR_INVALID_PARAMETER { Seen.Gone } else { Seen.Unknown }
+    }
+    let created = FileTime { ticks: 0 }
+    let exited = FileTime { ticks: 0 }
+    let kernel = FileTime { ticks: 0 }
+    let user = FileTime { ticks: 0 }
+    let timed = Native.process_times(handle, mut created, mut exited, mut kernel, mut user)
+    let waited = Native.wait_object(handle, 0u32)
+    let _ = Native.close_handle(handle)
+    if waited == WAIT_OBJECT_0 {
+        Seen.Gone
+    } else if waited != WAIT_TIMEOUT || timed == 0 || created.ticks == 0 {
+        Seen.Unknown
+    } else {
+        Seen.Running { started: created.ticks }
+    }
+}

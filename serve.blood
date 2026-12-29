@@ -302,7 +302,7 @@ priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoE
 }
 
 pub fn run(root: str, watched: std.sys.SignalWatcher)
-    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, gitd.proc.Native }
     fails { gitd.Error, std.sys.IoError } {
     let cfg = gitd.config.load(root)?
     recover(root)
@@ -349,7 +349,7 @@ priv fn recover(root: str) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn keeper(site: Site, cfg: gitd.config.Config, local: std.os.Fd, watched: std.sys.SignalWatcher)
-    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { gitd.httpd.Transport, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, gitd.proc.Native }
     fails { gitd.Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(site.root)?
     let lock = std.sys.Fs.try_lock_path("${site.root}/sync-daemon-lock")?

@@ -161,7 +161,7 @@ fn merge_locked(ctx: Ctx, child: Record, parent: Record) -> Merged
 /// Merges the worker's commits into its parent's branch and closes it. A conflict, or anything
 /// else in the way, is reported and leaves both workers as they were.
 pub fn finish_into_parent(ctx: Ctx, worker: str, opts: CloseOpts) -> MergeResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let child = find(ctx, worker)?

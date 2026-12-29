@@ -1,7 +1,7 @@
 namespace gitd.worker
 
 test "side branches and stashes made in a worker must be discarded explicitly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "side")?
         let other = start(r.a, "proj", task: "other")?
@@ -25,7 +25,7 @@ test "side branches and stashes made in a worker must be discarded explicitly" {
 }
 
 test "a committed secret is uploaded with a warning" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "leak")?
         let _ = sh(checkout_path(r.a, w), "echo TOKEN=1 > .env\necho ok > fine\ngit add -A\ngit commit -qm oops")?
@@ -41,7 +41,7 @@ test "a committed secret is uploaded with a warning" {
 }
 
 test "a save without a note keeps the handoff note" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", .{})?
         let _ = save(r.a, w.id, "read the parser first", .{})?
@@ -53,7 +53,7 @@ test "a save without a note keeps the handoff note" {
 }
 
 test "automatic saves upload changes only, leave the branch and yield to git" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "auto")?
         let co = checkout_path(r.a, w)
@@ -77,7 +77,7 @@ test "automatic saves upload changes only, leave the branch and yield to git" {
 }
 
 test "a subagent's commits merge into its parent only when that is clean" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let parent = start(r.a, "proj", task: "parent")?
         let pco = checkout_path(r.a, parent)
@@ -109,7 +109,7 @@ test "a subagent's commits merge into its parent only when that is clean" {
 }
 
 test "a parent with something else checked out still receives the merge" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let parent = start(r.a, "proj", task: "parent")?
         let pco = checkout_path(r.a, parent)
@@ -125,7 +125,7 @@ test "a parent with something else checked out still receives the merge" {
 }
 
 test "an existing branch is opened with its own commits and never force-pushed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(5)?
         let _ = sh("${r.dir}/seed", "git checkout -q -b feature\necho 1 > f1\ngit add -A\ngit commit -qm f1\necho 2 > f2\ngit add -A\ngit commit -qm f2\ngit push -q ../keeper/proj.git feature")?
         let w = start(r.a, "proj", open: "feature")?
@@ -159,7 +159,7 @@ test "an existing branch is opened with its own commits and never force-pushed" 
 }
 
 test "the keeper is localhost on a keeper, else a peer that answers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let own = gitd.config.parse("role = keeper\nlocal_port = 1234\nnode = Box\n")?
         assert keeper_url(own, "proj")? == "http://localhost:1234"
         assert machine_of(own)? == "box"

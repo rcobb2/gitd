@@ -1205,7 +1205,7 @@ priv fn repo_list_body(listed: str, own: str) -> Option<str> fails { gitd.Error 
 
 priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
     stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers, gitd.proc.Native } fails { gitd.Error, std.sys.IoError } {
     let listed = control(peer, "_gitd/repos", .None, true)?
     let answered = try { repo_list_body(listed, node.name())? } catch {
         gitd.Error.Refused { msg } => { retries = []; return msg.clone() },
@@ -1287,7 +1287,7 @@ priv fn participating(peer: gitd.config.Peer, slots: PeerSlots, slot: u64, stop:
 // `.None` means the other slot still has it.
 priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
     stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> Option<str>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers, gitd.proc.Native } fails { gitd.Error, std.sys.IoError } {
     let lane = std.sys.Fs.try_lock_path("$root/sync-status/${peer.name}.round")?
     let .Some(held) = move lane else { return .None }
     defer std.sys.Fs.Lock.release(move held)
@@ -1296,7 +1296,7 @@ priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.
 
 priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, stop: std.sync.Shared<std.sync.Atomic<u64>>,
     slots: PeerSlots, slot: u64)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers, gitd.proc.Native } {
     let status = peer_status(root, peer)
     let push = ""
     let woke = ""
@@ -1349,7 +1349,7 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
 }
 
 priv fn local_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Git, Writers } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Git, Writers, gitd.proc.Native } {
     let push = ""
     let woke = ""
     let dirty = ""
@@ -1412,7 +1412,7 @@ priv fn git_text(repo: git.Repo, args: Vec<str>) -> str needs { Git } fails { gi
 }
 
 priv fn publish_secrets(root: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, Git, gitd.proc.Native } fails { gitd.Error, git.Error, std.sys.IoError } {
     if !std.sys.Fs.exists("$root/secret/data")? { return false }
     let ctx = gitd.secret.Ctx.load(root, unix_now())?
     let files = gitd.secret.replicated(ctx)?
@@ -1451,7 +1451,7 @@ priv fn secret_path(key: str) -> bool {
 }
 
 priv fn import_tree(root: str, peer: gitd.config.Peer, repo: git.Repo, commit: git.Oid)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Git } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Git, gitd.proc.Native } fails { gitd.Error, std.sys.IoError } {
     let files = gitd.gitcmd.records(git_bytes(repo, ["ls-tree", "-rz", "--full-tree", commit.to_hex()], MAX_LIST)?)
     if files.len() > gitd.secret.MAX_IMPORT_FILES { fail refusal("too many peer secret files") }
     let stage = "$root/sync-internal/import-${peer.name}"
@@ -1482,7 +1482,7 @@ priv fn import_tree(root: str, peer: gitd.config.Peer, repo: git.Repo, commit: g
 }
 
 priv fn fetch_secrets(root: str, peer: gitd.config.Peer)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Git, gitd.proc.Native } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, SECRET_ROUTE)
     let advert: Option<str> = try network(root, ["ls-remote", "--", url.clone(), SECRET_REF], MAX_LIST)
     let .Some(text) = advert else { return }
@@ -1505,7 +1505,7 @@ priv fn fetch_secrets(root: str, peer: gitd.config.Peer)
 // round and from another slot reusing its name. secret.import serializes changes
 // to the live store across different peers.
 priv fn exclusive_secrets(root: str, peer: gitd.config.Peer)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Git, gitd.proc.Native } fails { gitd.Error, git.Error, std.sys.IoError } {
     let lane = std.sys.Fs.try_lock_path("$root/sync-status/${peer.name}.secrets")?
     let .Some(held) = move lane else { return }
     defer std.sys.Fs.Lock.release(move held)
@@ -1513,7 +1513,7 @@ priv fn exclusive_secrets(root: str, peer: gitd.config.Peer)
 }
 
 priv fn secret_peer_loop(root: str, own: str, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
-    stop: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, Git } {
+    stop: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, Git, gitd.proc.Native } {
     let notified = ""
     let received = ""
     let next: u64 = 0
@@ -1605,7 +1605,7 @@ priv fn publish_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
 }
 
 priv fn peer_slot(root: str, node: gitd.syncstate.Node, slots: PeerSlots, slot: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers, gitd.proc.Native } {
     while !stopping(stop) {
         if assigned(slots, slot) is .Some(peer) { peer_loop(root, node, peer, stop, slots, slot) }
         else { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
@@ -1613,7 +1613,7 @@ priv fn peer_slot(root: str, node: gitd.syncstate.Node, slots: PeerSlots, slot: 
 }
 
 priv fn secret_slot(root: str, own: str, slots: PeerSlots, slot: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, gitd.proc.Native } {
     while !stopping(stop) {
         if assigned(slots, slot) is .Some(peer) { secret_peer_loop(root, own, peer, slots, slot, stop) }
         else { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
@@ -1621,7 +1621,7 @@ priv fn secret_slot(root: str, own: str, slots: PeerSlots, slot: u64, stop: std.
 }
 
 pub fn run(root: str, node: gitd.syncstate.Node, cfg: gitd.config.Config, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Git, Writers, gitd.publish.Commands } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Git, Writers, gitd.publish.Commands, gitd.proc.Native } {
     // Stable slots let discovery change membership without restarting or joining busy peers.
     let empty: Vec<Option<gitd.config.Peer>> = Vec.filled(MAX_PEERS, .None)
     let slots = PeerSlots { shared: std.sync.Shared.new_mutex(move empty) }

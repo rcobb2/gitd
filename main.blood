@@ -41,7 +41,7 @@ priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let .Some(a) = parse_args() else { std.sys.Stdio.eprintln(USAGE); return 2 }
         let verb = if a.words.len() > 0 { a.words[0].clone() } else { "" }
         try {

@@ -50,7 +50,7 @@ fn private_state(co: str) -> str needs { std.sys.Process, std.sys.Stdio } fails 
 const AWKWARD: str = "echo committed > committed.txt\ngit add committed.txt\ngit commit -qm mine\nsed -i s/one/ONE/ src/main.c\ngit add src/main.c\nsed -i s/three/THREE/ src/main.c\ngit rm -q gone.txt\ngit mv 'old name.txt' 'new näme ✓.txt'\nrm unstaged-del.txt\nchmod +x mode.sh\nmkdir -p 'dir with space/deep'\necho u > 'dir with space/deep/ünï côde.txt'\nprintf '#!/bin/sh\\n' > tool.sh\nchmod +x tool.sh\nln -s 'no where' dangling\nrm link\nln -s committed.txt link\necho staged-new > staged-new.txt\ngit add staged-new.txt\nrm staged-new.txt\necho both > both.txt\ngit add both.txt\necho both-more >> both.txt\nprintf 'crlf\\r\\n' > crlf.txt\nhead -c 70000 /dev/urandom > blob.bin\nprintf '\\n-n' > -dash"
 
 test "start downloads only the tip of the base branch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(6)?
         let _ = sh("${r.dir}/seed", "git checkout -q -b other\nhead -c 50000 /dev/urandom > other.bin\ngit add -A\ngit commit -qm other\ngit push -q ../keeper/proj.git other")?
         let w = start(r.a, "proj", task: "Fix the Parser!")?
@@ -70,7 +70,7 @@ test "start downloads only the tip of the base branch" {
 }
 
 test "save leaves the checkout alone and resume restores it exactly elsewhere" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(3)?
         let w = start(r.a, "proj", task: "awkward")?
         let co = checkout_path(r.a, w)
@@ -102,7 +102,7 @@ test "save leaves the checkout alone and resume restores it exactly elsewhere" {
 }
 
 test "resume works from a branch name and continues to save and close" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", name: "Docs Bot")?
         assert w.id.starts_with("docs-bot-")
@@ -120,7 +120,7 @@ test "resume works from a branch name and continues to save and close" {
 }
 
 test "a detached HEAD is restored detached" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "detach")?
         let co = checkout_path(r.a, w)
@@ -137,7 +137,7 @@ test "a detached HEAD is restored detached" {
 }
 
 test "an empty repository can be worked in, saved, resumed and closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(0)?
         let w = start(r.a, "proj", task: "first")?
         assert w.base_oid == ""
@@ -156,7 +156,7 @@ test "an empty repository can be worked in, saved, resumed and closed" {
 }
 
 test "unfinished merges and conflicts are refused and nothing is removed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "merge")?
         let co = checkout_path(r.a, w)
@@ -180,7 +180,7 @@ test "unfinished merges and conflicts are refused and nothing is removed" {
 }
 
 test "files that look like secrets are named and not uploaded" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "secrets")?
         let co = checkout_path(r.a, w)
@@ -200,7 +200,7 @@ test "files that look like secrets are named and not uploaded" {
 }
 
 test "close removes a clean worker and lists precious ignored files first" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "tidy")?
         let co = checkout_path(r.a, w)
@@ -223,7 +223,7 @@ test "close removes a clean worker and lists precious ignored files first" {
 }
 
 test "an unreachable keeper keeps everything until it returns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "offline")?
         let co = checkout_path(r.a, w)
@@ -243,7 +243,7 @@ test "an unreachable keeper keeps everything until it returns" {
 }
 
 test "a worker may rewrite its own branch, or push it itself" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "rewrite")?
         let co = checkout_path(r.a, w)
@@ -261,7 +261,7 @@ test "a worker may rewrite its own branch, or push it itself" {
 }
 
 test "a diverged keeper branch keeps the checkout" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "diverge")?
         let co = checkout_path(r.a, w)
@@ -278,7 +278,7 @@ test "a diverged keeper branch keeps the checkout" {
 }
 
 test "run hands the command its worker, returns its status and finishes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "run")?
         let ran = run(r.a, w.id, ["sh", "-c", "printf '%s|%s|%s|%s' \"$$GITD_WORKER\" \"$$GITD_REPO\" \"$$GITD_BRANCH\" \"$$EXTRA\" > env.txt; exit 7"], ["EXTRA=yes"], .{})?
@@ -290,7 +290,7 @@ test "run hands the command its worker, returns its status and finishes" {
 }
 
 test "an agent killed with SIGKILL still has its work saved" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "crash")?
         let ran = run(r.a, w.id, ["sh", "-c", "echo precious > p; kill -9 $$$$"], [], .{})?
@@ -302,7 +302,7 @@ test "an agent killed with SIGKILL still has its work saved" {
 }
 
 test "ps marks a killed process orphan and reap saves then closes it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "orphan")?
         let idle = start(r.a, "proj", task: "idle")?
@@ -325,7 +325,7 @@ test "ps marks a killed process orphan and reap saves then closes it" {
     }
 }
 
-fn state_of(ctx: Ctx, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+fn state_of(ctx: Ctx, id: str) -> str needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     for rec in ps(ctx)? {
         if rec.id == id { return rec.state.clone() }
     }
@@ -333,7 +333,7 @@ fn state_of(ctx: Ctx, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 test "a reused pid is not mistaken for the recorded process" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", .{})?
         let pid = std.sys.Process.pid().to_u64()
@@ -364,7 +364,7 @@ fn start_one(ctx: Ctx, env: std.sys.EnvMap) -> bool
 }
 
 test "ten concurrent starts share one store" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gitd.proc.Native } {
         let r = rig(3)?
         let env = std.sys.Env.snapshot()
         let ctx = r.a.clone()
@@ -389,7 +389,7 @@ test "ten concurrent starts share one store" {
 }
 
 test "from_worker builds on another worker's commits, local or on the keeper" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(4)?
         let w = start(r.a, "proj", task: "parent")?
         let _ = sh(checkout_path(r.a, w), "echo p > parent.txt\ngit add -A\ngit commit -qm parent-work")?
@@ -404,7 +404,7 @@ test "from_worker builds on another worker's commits, local or on the keeper" {
 }
 
 test "history, base branches and deepen" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(8)?
         let w = start(r.a, "proj", history: 3)?
         assert sh(checkout_path(r.a, w), "git rev-list --count HEAD")? == "3"
@@ -423,7 +423,7 @@ test "history, base branches and deepen" {
 }
 
 test "later shallow fetches never cut history another worker already has" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(6)?
         let w = start(r.a, "proj", task: "deep")?
         let co = checkout_path(r.a, w)
@@ -442,7 +442,7 @@ test "later shallow fetches never cut history another worker already has" {
 }
 
 test "run passes SIGTERM on to the command" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "signal")?
         let script = "trap 'echo got > sig; exit 5' TERM\nsleep 0.3\nkill -TERM $$PPID\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.1; done"
@@ -454,7 +454,7 @@ test "run passes SIGTERM on to the command" {
 }
 
 test "sweep drops closed workers' leftovers and keeps live and unpublished ones" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "keep")?
         let _ = sh(checkout_path(r.a, w), "echo k > k\ngit add k\ngit commit -qm keep\ngit branch side-quest")?
@@ -470,7 +470,7 @@ test "sweep drops closed workers' leftovers and keeps live and unpublished ones"
 }
 
 test "a nested repository with its own work blocks saving" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "nested")?
         let co = checkout_path(r.a, w)
@@ -484,7 +484,7 @@ test "a nested repository with its own work blocks saving" {
 }
 
 test "a worker that is running here cannot be taken over" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", .{})?
         attach(r.a, w.id, std.sys.Process.pid().to_u64())?
@@ -499,7 +499,7 @@ test "a worker that is running here cannot be taken over" {
 }
 
 test "resume takes commits pushed after the last snapshot, or with no snapshot at all" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let w = start(r.a, "proj", task: "pushed")?
         let co = checkout_path(r.a, w)
@@ -516,7 +516,7 @@ test "resume takes commits pushed after the last snapshot, or with no snapshot a
 }
 
 test "repositories may be nested in groups" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gitd.proc.Native } {
         let r = rig(2)?
         let _ = sh(r.dir, "git init -q --bare -b main keeper/team/tool.git\ngit -C seed push -q ../keeper/team/tool.git main")?
         let w = start(r.a, "team/tool.git", .{})?

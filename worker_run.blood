@@ -6,14 +6,20 @@ namespace gitd.worker
 
 /// Records the process working in a worker, so that `ps` and `reap` can tell when it dies.
 pub fn attach(ctx: Ctx, worker: str, pid: u64)
-    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Clock, std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     let found = find(ctx, worker)?
     std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
         let rec = reload(ctx, found)?
         if alive(rec) && rec.pid != pid { fail refused("worker $worker already has a running process") }
         rec.pid = pid
-        rec.pid_start = process_start(pid)
+        rec.pid_start = match gitd.proc.look(pid) {
+            .Running { started } => started,
+            // Already over: nothing to watch.
+            .Gone => 0,
+            // Noted without a start time, a running command would be taken for dead and reaped.
+            .Unknown => fail refused("cannot tell whether process $pid is running"),
+        }
         rec.last_active = now_secs()
         rec.state = "running"
         write_record(ctx, rec)?
@@ -40,7 +46,7 @@ fn await_exit(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, pid: u
     }
 }
 
-fn attach_problem(ctx: Ctx, id: str, pid: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
+fn attach_problem(ctx: Ctx, id: str, pid: u64) -> str needs { std.sys.Clock, std.sys.Fs, gitd.proc.Native } {
     try {
         attach(ctx, id, pid)?
         ""
@@ -61,7 +67,7 @@ pub fn worker_env(ctx: Ctx, rec: Record) -> Vec<str> {
 /// Starts `argv` in the checkout with the caller's stdio, forwards signals, and returns its
 /// exit status (128 + signal when killed).
 fn execute(ctx: Ctx, rec: Record, argv: Vec<str>, env: Vec<str>) -> u64
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let cmd = std.sys.command(argv[0])
@@ -99,7 +105,7 @@ fn execute(ctx: Ctx, rec: Record, argv: Vec<str>, env: Vec<str>) -> u64
 const TICK_NS: i64 = 200_000_000
 
 /// What `ps` needs to know about a worker about to be given a process.
-pub fn idle_worker(ctx: Ctx, worker: str) -> Record needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+pub fn idle_worker(ctx: Ctx, worker: str) -> Record needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     let rec = find(ctx, worker)?
     if alive(rec) { fail refused("worker $worker already has a running process") }
     rec
@@ -140,7 +146,7 @@ pub fn stop_autosave(ctx: Ctx, rec: Record, move helper: Option<std.sys.IoChild>
 
 /// The helper's body: saves every `every` seconds while the runner or the command lives.
 pub fn autosave_loop(ctx: Ctx, worker: str, every: u64, runner: u64)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     if every == 0 { return }
@@ -150,7 +156,7 @@ pub fn autosave_loop(ctx: Ctx, worker: str, every: u64, runner: u64)
     let said = ""
     while std.sys.Fs.exists(record_path(ctx, rec.repo, rec.id))? {
         let current = read_record(record_path(ctx, rec.repo, rec.id))?
-        let working = (runner_start != 0 && process_start(runner) == runner_start) || alive(current)
+        let working = (runner_start != 0 && may_be(runner, runner_start)) || alive(current)
         if !working { break }
         std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
         waited = waited + 1
@@ -168,7 +174,7 @@ pub fn autosave_loop(ctx: Ctx, worker: str, every: u64, runner: u64)
 
 /// Saves and closes after the command; a failure to do so keeps the worker and says why.
 pub fn finish_run(ctx: Ctx, rec: Record, status: u64) -> RunResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
 {
     let closed = try { close(ctx, rec.id, CloseOpts {})? } catch {
         std.sys.IoError { kind, path } => kept(rec, "I/O error: ${std.sys.io(kind, path)}"),
@@ -184,7 +190,7 @@ pub struct RunOpts {
 
 /// Runs a command as the worker's process, then finishes the worker.
 pub fn run(ctx: Ctx, worker: str, argv: Vec<str>, env: Vec<str>, opts: RunOpts) -> RunResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     if argv.is_empty() { fail refused("no command to run") }

@@ -249,7 +249,7 @@ fn remove_locked(ctx: Ctx, rec: Record)
 }
 
 fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     if alive(rec) { return kept(rec, "its process ${rec.pid} is still running") }
@@ -346,7 +346,7 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
 /// Saves, confirms the keeper has it, and only then removes the checkout and record. Anything
 /// that goes wrong keeps both and is reported in `reason`.
 pub fn close(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let found = find(ctx, worker)?
@@ -361,13 +361,13 @@ pub fn close(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
 
 /// `close` under the name an agent runner uses when its task ends.
 pub fn finish(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     close(ctx, worker, opts)?
 }
 
-pub fn ps(ctx: Ctx) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+pub fn ps(ctx: Ctx) -> Vec<Record> needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     let out: Vec<Record> = Vec.new()
     for repo in repos(ctx)? {
         for rec in move records_of(ctx, repo)? {
@@ -381,7 +381,7 @@ pub fn ps(ctx: Ctx) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError,
 
 /// Closes every worker whose process died without closing.
 pub fn reap(ctx: Ctx) -> Vec<CloseResult>
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let out: Vec<CloseResult> = Vec.new()

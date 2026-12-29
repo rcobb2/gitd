@@ -354,7 +354,8 @@ def hidden_work():
     (co / "sub" / "new").unlink()
     exclude = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co / "sub")) / "info" / "exclude"; exclude.parent.mkdir(exist_ok=True)
     exclude.write_text("*.data\n"); (co / "sub" / "r.data").write_text("r"); held(co, ignored="sub/r.data"); wk(A, "close", co.name, "--discard-ignored")
-    for name in ("a\tb", os.fsdecode(b"a\xffb")):
+    # macOS file systems refuse names that are not UTF-8.
+    for name in ("a\tb",) if sys.platform == "darwin" else ("a\tb", os.fsdecode(b"a\xffb")):
         co = fresh(); repo(co / name); held(co, reason="nested git repository"); shutil.rmtree(co / name); wk(A, "close", co.name)
     co = fresh(); (co / "td").mkdir(); (co / "td" / "f").write_text("f"); git("add", "td", cwd=co); git("commit", "-qm", "td", cwd=co); repo(co / "td")
     held(co, local="repository inside td"); wk(A, "close", co.name, "--discard-local")
@@ -421,7 +422,7 @@ def detached():
     r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and not any("detached" in n for n in r["notes"]), r
 
 def secret_in_files():
-    if not shutil.which("age"): raise Skip
+    if not shutil.which("age"): raise Skip("no age")
     value = "s3cr3t-" + os.urandom(12).hex()
     run(GITD, "--root", A, "secret", "init"); run(GITD, "--root", A, "secret", "set", "LEAK", "--repo", "proj", inp=value.encode())
     def everywhere(): return git("log", "--all", "-m", "-p", "--format=%B", cwd=REPO)
@@ -592,6 +593,7 @@ def saved_refs_side_branch():
     assert taken(w["branch"]) == ("topic", head) and taken(side) == ("zz-experiment", base)
 
 CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
+class Skip(Exception): pass
 passed, failed, skipped = 0, [], []
 try:
     setup()
@@ -600,6 +602,7 @@ try:
         if fn in (secrets, secret_ctrl_c) and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
         t = time.time()
         try: fn(); passed += 1; print(f"ok   {fn.__name__} ({time.time()-t:.1f}s)", flush=True)
+        except Skip as e: skipped.append(fn.__name__); print(f"skip {fn.__name__} ({e})", flush=True)
         except Exception as e:
             import traceback; failed.append(fn.__name__); print(f"FAIL {fn.__name__}: {traceback.format_exc()[-2500:]}", flush=True)
             for root in (A, B):

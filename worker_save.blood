@@ -207,7 +207,7 @@ fn refuse_secrets(co: str, snap: Snapshot)
 
 // Everything that would leave this machine is looked through before any of it does.
 fn refuse_upload(ctx: Ctx, rec: Record, snap: Snapshot, note: str)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
     refuse_secrets(co, snap)?
@@ -337,7 +337,7 @@ fn track(store: str, rec: Record, oid: str)
 }
 
 fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Saved
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
@@ -354,7 +354,7 @@ fn save_locked(ctx: Ctx, mut rec: Record, note: str, allow_secrets: bool) -> Sav
 struct Upload { allow_secrets: bool, branch: bool }
 
 fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload) -> Saved
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
@@ -400,7 +400,7 @@ fn reload(ctx: Ctx, rec: Record) -> Record needs { std.sys.Fs } fails { std.sys.
 
 /// Uploads everything in the checkout, committed or not, without changing the checkout.
 pub fn save(ctx: Ctx, worker: str, note: str, opts: SaveOpts) -> SaveResult
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let found = find(ctx, worker)?
@@ -414,7 +414,7 @@ pub fn save(ctx: Ctx, worker: str, note: str, opts: SaveOpts) -> SaveResult
 
 // The snapshot-and-upload of one automatic save; the caller holds the worker lock.
 fn autosave_locked(ctx: Ctx, mut rec: Record) -> str
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
@@ -438,7 +438,7 @@ fn autosave_locked(ctx: Ctx, mut rec: Record) -> str
 /// Skipped while the agent's own git holds the index. Reads through throwaway indexes only.
 /// Why it could not is kept in the record, for `ps` and the helper to show.
 pub fn autosave(ctx: Ctx, worker: str) -> str
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
     let found = find(ctx, worker)?
