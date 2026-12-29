@@ -609,7 +609,16 @@ def names_differing_in_case():
     if folds: assert "Notes" in r.err and leftovers(A) == before, r.err
     else: wk(A, "close", js(r)["worker"]["id"])
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case]
+def empty_repository():
+    run(GITD, "--root", KEEPER, "init", "empty"); at = KEEPER / "repos" / "empty.git"
+    w = js(wk(A, "start", "empty", "--json")); co = pathlib.Path(w["dir"]); w = w["worker"]
+    assert run("git", "rev-parse", "-q", "--verify", "HEAD", cwd=co, code=None).returncode != 0
+    assert git("symbolic-ref", "HEAD", cwd=co) == f"refs/heads/{w['branch']}" and git("status", "--porcelain", cwd=co) == ""
+    (co / "first").write_text("1\n"); git("add", "first", cwd=co); git("commit", "-qm", "first", cwd=co)
+    assert git("rev-list", "--count", "HEAD", cwd=co) == "1"
+    wk(A, "close", w["id"]); assert not co.exists() and git("show", f"{w['branch']}:first", cwd=at) == "1"
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, empty_repository]
 class Skip(Exception): pass
 passed, failed, skipped = 0, [], []
 try:

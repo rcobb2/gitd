@@ -117,17 +117,35 @@ fn add_worktree(store: str, at: NewCheckout, flags: Vec<str>)
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let NewCheckout { path, branch, oid, existing } = move at.clone()
+    if !existing && oid.is_empty() { return add_unborn(store, path, branch)? }
     let args: Vec<str> = ["worktree", "add", "--quiet", "--lock", "--reason", "gitd worker"]
     for f in flags { args.push(f.clone()) }
     if !existing {
         args.push("-b")
         args.push(branch.clone())
-        if oid.is_empty() { args.push("--orphan") } else { args.push("--no-track") }
+        args.push("--no-track")
     }
     args.push("--end-of-options")
     args.push(path.clone())
-    if existing { args.push(branch.clone()) } else if !oid.is_empty() { args.push(oid.clone()) }
+    if existing { args.push(branch.clone()) } else { args.push(oid.clone()) }
     let _ = git(store, args)?
+}
+
+// A checkout of a branch with no commit yet. `worktree add --orphan` needs git 2.42, so: check
+// out a commit of the empty tree that nothing refers to, then move HEAD to the branch.
+fn add_unborn(store: str, path: str, branch: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let empty = git(store, [
+        "-c", "user.name=gitd", "-c", "user.email=gitd@localhost", "commit-tree", "-m", "empty",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    ])?
+    let _ = git(store, [
+        "worktree", "add", "--quiet", "--lock", "--reason", "gitd worker", "--detach", "--end-of-options",
+        path.clone(), empty,
+    ])?
+    errdefer discard_checkout(store, path, branch, true)
+    let _ = git(path, ["symbolic-ref", "HEAD", "refs/heads/$branch"])?
 }
 
 fn discard_checkout(store: str, path: str, branch: str, keep_branch: bool) needs { std.sys.Env, std.sys.Process } {
