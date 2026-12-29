@@ -199,19 +199,21 @@ priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: 
         for i in 0..updates.len() { if verdicts[i].is_none() { verdicts[i] = .Some("unpacker error") } }
         return
     }
+    if staged is .Some(pack) { stage = .Some(pack.stage_dir()) }
+    let targets = accepted(updates, verdicts)
+    if targets.is_empty() { return }
     let tips = existing_tips(repo)?
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
     if staged is .Some(pack) {
-        stage = .Some(pack.stage_dir())
         store.add_staged(pack.idx_path, pack.pack_path)?
     }
     // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
-    if complete(repo, mut store, accepted(updates, verdicts), tips)? { return }
+    if complete(repo, mut store, targets, tips)? { return }
     for i in 0..updates.len() {
         let u = updates[i]
         if verdicts[i].is_none() && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips)? {
-            verdicts[i] = .Some("missing necessary objects")
+            verdicts[i] = .Some("missing necessary objects; repair the keeper from a healthy peer and retry")
         }
     }
 }
@@ -280,8 +282,24 @@ priv fn copy_rest(mut r: gitd.pkt.Reader, fd: std.os.Fd) needs { std.sys.Fs, git
 
 priv fn existing_tips(repo: git.Repo) -> Vec<git.Oid>
     needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let damaged = gitd.sync.damaged_names(repo)?
+    damaged.sort()
+    // `list` already omits missing objects. Exclude every alias of a damaged
+    // ID, including tracking, tip and kept refs, before trusting the rest.
+    let refs = gitd.refs.list(repo, true)?
+    let excluded: std.Set<str> = Set.new()
+    if !damaged.is_empty() {
+        for r in refs {
+            let at: Option<u64> = try damaged.binary_search(r.name)
+            if at.is_some() && r.target is .Direct { oid } {
+                let _ = excluded.insert(oid.to_hex())
+            }
+        }
+    }
     let tips: Vec<git.Oid> = []
-    for r in gitd.refs.list(repo, true)? { if r.target is .Direct { oid } { tips.push(oid) } }
+    for r in refs {
+        if r.target is .Direct { oid } && (excluded.len() == 0 || !excluded.contains(oid.to_hex())) { tips.push(oid) }
+    }
     tips
 }
 

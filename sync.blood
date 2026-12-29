@@ -622,13 +622,16 @@ pub fn blocked_refs(root: str, repo_name: str) -> Vec<Blocked> needs { std.sys.F
     out
 }
 
+pub fn damaged_names(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    read_blocked(repo)?.filter { item => item.reason.starts_with(DAMAGE) }.map { item => item.name.clone() }
+}
+
 pub fn hidden_damage(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } {
-    let found: Option<Vec<Blocked>> = try read_blocked(repo)
+    let found: Option<Vec<str>> = try damaged_names(repo)
     let out: Vec<str> = []
-    for item in found ?? [] {
-        if !item.reason.starts_with(DAMAGE) { continue }
-        out.push(item.name.clone())
-        let current: Option<git.Oid> = try ref_id(repo, item.name)
+    for name in found ?? [] {
+        out.push(name.clone())
+        let current: Option<git.Oid> = try ref_id(repo, name)
         if current is .Some(id) && !id.is_zero() { out.push("$TIP_PREFIX${id.to_hex()}") }
     }
     out

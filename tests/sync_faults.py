@@ -856,17 +856,21 @@ def refetch_missing_parent():
     assert git("hash-object", "-t", "commit", "-w", "--stdin", cwd=b.bare(),
                inp=(git("cat-file", "commit", tip, cwd=src) + "\n").encode()) == tip
     loose_ref(b, ref, tip + "\n")
+    loose_ref(b, f"refs/gitd/kept/1900000000/{tip}", tip + "\n")
     a.push(tip, ref)
     captured(a, ref, tip)
     turn(False)
     b.start()
+    wait(lambda: blocked_damage(b, ref))
+    assert git("cat-file", "-t", parent, cwd=b.bare(), ok=None) == ""
     same = subprocess.run(["git", "push", b.url(), f"{tip}:{ref}"], cwd=src, env=env,
                           capture_output=True, timeout=30)
     assert same.returncode == 0 and b"Everything up-to-date" in same.stderr, same.stderr
     newer = commit(tip)
     push = ["git", "push", "--force", b.url(), f"{newer}:{ref}"]
     refused = subprocess.run(push, cwd=src, env=env, capture_output=True, timeout=30)
-    assert refused.returncode and b"missing necessary objects" in refused.stderr, refused.stderr
+    assert refused.returncode and b"missing necessary objects" in refused.stderr, (refused.stdout, refused.stderr)
+    assert b"retry" in refused.stderr
     unrelated = commit(base)
     a.push(unrelated, "refs/heads/unrelated")
     turn(True)
