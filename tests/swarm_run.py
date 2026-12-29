@@ -53,6 +53,9 @@ def free_port():
 
 
 def alive(pid):
+    if sys.platform == "darwin":
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(state) and state[0] != "Z"
     try:
         return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
     except OSError:
@@ -66,6 +69,7 @@ class World:
         self.bare = self.keeper / "repos" / "proj.git"
         self.port, tail = free_port(), free_port()
         self.env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "TMPDIR": str(tmp), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+                    "GITD_UNTESTED_SERVE": "1",
                     **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
         for root, text in ((self.keeper, f"role = keeper\nlocal_port = {self.port}\ntailnet_port = {tail}\nnode = keep\nmaintenance = off\n"),
                            (self.root, f"node = alpha\npeer = k=http://localhost:{self.port}\n")):
@@ -550,6 +554,11 @@ def main():
                 print(f"FAIL {case.__name__}: {traceback.format_exc()[-3500:]}", flush=True)
     finally:
         # Agents live in sessions of their own, so they are found by the directory they work for.
+        if sys.platform == "darwin":
+            for line in subprocess.run(["ps", "-axEww", "-o", "pid=,command="], capture_output=True).stdout.splitlines():
+                if f"LEDGER={tmp}".encode() in line:
+                    try: os.kill(int(line.split()[0]), signal.SIGKILL)
+                    except OSError: pass
         for p in pathlib.Path("/proc").glob("[0-9]*/environ"):
             try:
                 if f"LEDGER={tmp}".encode() in p.read_bytes():
