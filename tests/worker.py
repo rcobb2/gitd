@@ -592,7 +592,24 @@ def saved_refs_side_branch():
     r = wk(B, "resume", "proj", w["id"], code=1); assert w["branch"] in r.err and side in r.err, r.err
     assert taken(w["branch"]) == ("topic", head) and taken(side) == ("zz-experiment", base)
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
+def names_differing_in_case():
+    # Made with plumbing: the machine running this may not be able to hold both files.
+    seed = TMP / "seed"
+    blob = run("git", "hash-object", "-w", "--stdin", cwd=seed, inp=b"one\n").out.strip()
+    other = run("git", "hash-object", "-w", "--stdin", cwd=seed, inp=b"two\n").out.strip()
+    tree = run("git", "mktree", cwd=seed, inp=f"100644 blob {blob}\tNotes\n100644 blob {other}\tnotes\n".encode()).out.strip()
+    commit = git("commit-tree", "-m", "clash", tree, cwd=seed)
+    git("push", "-q", "origin", f"{commit}:refs/heads/clash", cwd=seed)
+    (TMP / "probe-case").write_text(""); folds = (TMP / "PROBE-CASE").exists()
+    before = leftovers(A)
+    r = wk(A, "open", "proj", "clash", code=1 if folds else 0)
+    if folds: assert "ignores case" in r.err and leftovers(A) == before, r.err
+    else: wk(A, "close", pathlib.Path(r.out.strip()).name)
+    r = wk(A, "start", "proj", "--base", "clash", "--json", code=1 if folds else 0)
+    if folds: assert "Notes" in r.err and leftovers(A) == before, r.err
+    else: wk(A, "close", js(r)["worker"]["id"])
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case]
 class Skip(Exception): pass
 passed, failed, skipped = 0, [], []
 try:

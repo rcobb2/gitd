@@ -161,6 +161,8 @@ fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
         host: machine_name(ctx), created: now, last_active: now, last_saved: "", pushed: "",
         note: "", state: "saved", last_state: "",
     }
+    if opened { check_branch_apart(ctx, repo, rec.branch, remote)? }
+    check_names_apart(ctx, repo, [origin.oid.clone()])?
     let path = checkout_path(ctx, rec)
     let existing = opened && !rev(store, "refs/heads/${rec.branch}")?.is_empty()
     if existing { catch_up(store, rec.branch, origin.oid)? }

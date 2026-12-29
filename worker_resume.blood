@@ -238,6 +238,8 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
         pid: 0, pid_start: 0, host: machine_name(ctx), created: now, last_active: now,
         last_saved: "", pushed: "", note: t.note.clone(), state: "saved", last_state: "",
     }
+    if !opened.is_empty() { check_branch_apart(ctx, repo, opened, remote)? }
+    check_names_apart(ctx, repo, [p.start.clone(), p.work.clone(), p.index.clone(), p.detach.clone()])?
     let co = checkout_path(ctx, rec)
     let flags: Vec<str> = if p.start.is_empty() { [] } else { ["--no-checkout"] }
     let existing = !opened.is_empty() && !rev(store, "refs/heads/$opened")?.is_empty()

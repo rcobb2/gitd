@@ -1,0 +1,61 @@
+// File systems that take two spellings of a name for one (the default on macOS and Windows).
+namespace gitd.worker
+
+fn ignores_case(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/case-probe", std.bytes.of_str("").view_of())?
+    std.sys.Fs.exists("$dir/CASE-PROBE")?
+}
+
+/// The first two names in `paths` that such a file system cannot keep apart. Two directories
+/// spelt differently merge and lose nothing; a file that meets either does not.
+pub fn case_clash(paths: Vec<str>) -> Option<(str, str)> {
+    // Folded name to (spelling, is a file).
+    let seen: Map<str, (str, bool)> = Map.new()
+    for path in paths {
+        let parts = path.split("/")
+        let name = ""
+        for i in 0..parts.len() {
+            name = if i == 0 { parts[0].clone() } else { "$name/${parts[i]}" }
+            let file = i + 1 == parts.len()
+            let key = std.text.lower(name)
+            if seen.lookup(key) is .Some((other, was_file)) {
+                if other != name && (file || was_file) { return .Some((other, name.clone())) }
+                if !file { continue }
+            }
+            let _ = seen.insert(key, (name.clone(), file))
+        }
+    }
+    .None
+}
+
+// Checking such names out would leave one file holding the other's content, and the next save
+// would record that, so the checkout is not made at all.
+fn check_names_apart(ctx: Ctx, repo: str, revs: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !ignores_case(repo_dir(ctx, repo))? { return }
+    for rev in revs {
+        if rev.is_empty() { continue }
+        let out = net(store_of(ctx, repo), ["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev.clone()])?
+        if case_clash(gitd.gitcmd.records(out.view_of())) is .Some((a, b)) {
+            fail refused("this file system ignores case, and the commit has both ${printable(a)} and ${printable(b)}: rename one on a system that tells them apart")
+        }
+    }
+}
+
+// Branches are files too: `open Topic` beside `topic` would move the other one.
+fn check_branch_apart(ctx: Ctx, repo: str, branch: str, remote: Remote)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if !ignores_case(repo_dir(ctx, repo))? { return }
+    let others: Vec<str> = []
+    for r in remote.refs { others.push(r.name.clone()) }
+    let local = git(store_of(ctx, repo), ["for-each-ref", "--format=%(refname)", "refs/heads"])?
+    for name in local.lines() { others.push(name.clone()) }
+    let wanted = "refs/heads/$branch"
+    for other in others {
+        if other != wanted && std.text.lower(other) == std.text.lower(wanted) {
+            fail refused("this file system ignores case, and there is also a branch ${printable(other)}")
+        }
+    }
+}
