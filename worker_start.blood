@@ -187,8 +187,13 @@ fn start_locked(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Record
     let path = checkout_path(ctx, rec)
     let existing = opened && !rev(store, "refs/heads/${rec.branch}")?.is_empty()
     if existing { catch_up(store, rec.branch, origin.oid)? }
-    add_worktree(store, NewCheckout { path: path.clone(), branch: rec.branch.clone(), oid: origin.oid.clone(), existing }, [])?
-    errdefer discard_checkout(store, path, rec.branch, existing)
+    // A branch that was here before must survive a checkout that fails.
+    let kept_branch = !rev(store, "refs/heads/${rec.branch}")?.is_empty()
+    errdefer discard_checkout(store, path, rec.branch, kept_branch)
+    try { add_worktree(store, NewCheckout { path: path.clone(), branch: rec.branch.clone(), oid: origin.oid.clone(), existing }, [])? } catch {
+        std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+        e => fail explain_checkout(store, [origin.oid.clone()], e.message())?,
+    }
     check_checked_out(ctx, repo, path)?
     // A subagent inherits its parent's environment, so the same values may turn up in its files.
     if !opts.from_worker.is_empty() && std.sys.Fs.exists(record_path(ctx, repo, opts.from_worker))? {

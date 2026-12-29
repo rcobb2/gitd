@@ -81,6 +81,43 @@ fn count_files(dir: str, top: bool) -> u64 needs { std.sys.Fs } fails { std.sys.
     n
 }
 
+// Whether Windows has no file of this name: a device, a trailing dot or space, or a character
+// its file names cannot have.
+fn windows_cannot_hold(path: str) -> bool {
+    let devices: Vec<str> = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+    for n in 1..10 {
+        devices.push("com$n")
+        devices.push("lpt$n")
+    }
+    let odd = "<>:\"|?*\\"
+    for part in path.split("/") {
+        if part.ends_with(".") || part.ends_with(" ") { return true }
+        for at in 0..part.len() {
+            let c = part.byte(at)
+            if c < 32u8 || std.text.find_byte_in(odd, 0, odd.len(), c) < odd.len() { return true }
+        }
+        if devices.contains(std.text.lower(part.split(".")[0])) { return true }
+    }
+    false
+}
+
+// git says only "invalid path"; this adds which system objects, and what to do.
+fn explain_checkout(store: str, revs: Vec<str>, said: str) -> gitd.Error
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if std.os.windows() {
+        for rev in revs {
+            if rev.is_empty() { continue }
+            for path in names_from(store, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev.clone()])? {
+                if windows_cannot_hold(path) {
+                    return refused("no checkout was made: Windows has no file named ${printable(path)} (device names such as aux and con, a trailing dot or space, and < > : \" | ? * are not allowed). Rename it on a system that has it\n$said")
+                }
+            }
+        }
+    }
+    refused(said)
+}
+
 // Branches are files too: `open Topic` beside `topic` would move the other one.
 fn check_branch_apart(ctx: Ctx, repo: str, branch: str, remote: Remote)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }

@@ -950,10 +950,27 @@ def batch_agents():
             r = wk(A, *verb, "--", "agent", "ok", bad, env=env, code=1)
             assert "cmd.exe" in r.err and not got.exists() and leftovers(A) == [] and ps(A) == [], (bad, verb, r.err)
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents]
+def names_windows_cannot_hold():
+    """A commit with a name that is no file name on Windows is refused with the name and why,
+    and leaves nothing behind."""
+    seed = TMP / "seed"
+    blob = run("git", "hash-object", "-w", "--stdin", cwd=seed, inp=b"x\n").out.strip()
+    for label, name in (("device", "aux.txt"), ("dot", "name.")):
+        tree = run("git", "mktree", "-z", cwd=seed, inp=f"100644 blob {blob}\t{name}\0".encode()).out.strip()
+        branch = f"unwritable-{label}"
+        git("push", "-q", "origin", f"{git('commit-tree', '-m', branch, tree, cwd=seed)}:refs/heads/{branch}", cwd=seed)
+        before = leftovers(A)
+        for verb in (["open", "proj", branch], ["start", "proj", "--base", branch], ["resume", "proj", branch]):
+            r = wk(A, *verb, code=None)
+            # Some Windows versions and git settings do take such a name.
+            if r.returncode == 0: wk(A, "close", pathlib.Path(r.out.strip().splitlines()[0]).name); continue
+            assert name in r.err and "Windows" in r.err and leftovers(A) == before, (verb[0], r.err, leftovers(A))
+    assert not list((A / "work").glob("*/case-probe")), "a probe file was left"
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
-ONLY_ON_WINDOWS = {batch_agents}
+ONLY_ON_WINDOWS = {batch_agents, names_windows_cannot_hold}
 NOT_ON_WINDOWS = {
     secrets: "`secret` is refused on Windows", secret_ctrl_c: "`secret` is refused on Windows", secret_in_files: "`secret` is refused on Windows",
     killed_git: "shims `git` with a sh script and signals it", written_while_closing: "shims `git` with a sh script",

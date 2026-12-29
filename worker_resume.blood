@@ -248,9 +248,16 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
     if existing && rev(store, "refs/heads/$opened")? != p.start {
         fail refused("the local branch $opened differs from the saved one; push or rename it first")
     }
-    add_worktree(store, NewCheckout { path: co.clone(), branch: rec.branch.clone(), oid: p.start.clone(), existing }, flags)?
-    errdefer discard_checkout(store, co, rec.branch, existing)
-    restore(ctx, repo, co, p)?
+    // A branch that was here before must survive a checkout that fails.
+    let kept_branch = !rev(store, "refs/heads/${rec.branch}")?.is_empty()
+    errdefer discard_checkout(store, co, rec.branch, kept_branch)
+    try {
+        add_worktree(store, NewCheckout { path: co.clone(), branch: rec.branch.clone(), oid: p.start.clone(), existing }, flags)?
+        restore(ctx, repo, co, p)?
+    } catch {
+        std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+        e => fail explain_checkout(store, [p.work.clone(), p.index.clone(), p.start.clone()], e.message())?,
+    }
     configure_branch(ctx, rec, !base_tip.is_empty())?
     if !opened.is_empty() { add_refspec(store, "+refs/heads/$opened:refs/remotes/origin/$opened")? }
     write_record(ctx, rec)?
