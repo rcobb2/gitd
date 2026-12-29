@@ -141,7 +141,7 @@ pub fn running_name(root: str) -> Option<str> needs { std.sys.Fs } {
 
 /// One coalescing mailbox each for local pushes and remote/manual wakeups.
 pub fn wake(root: str, repo: str, push: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let suffix = if push { "push" } else { "wake" }
+    let suffix = if push { "push" } else if repo == SECRET_NOTICE { "secret-pull" } else { "wake" }
     std.sys.Fs.write_atomic("$root/sync-$suffix", "${std.sys.Clock.now()}\t$repo")?
 }
 
@@ -1181,27 +1181,34 @@ priv struct RepoRetry { repo: str, error: str, failures: u64, until: u64 }
 
 priv fn retry_delay(failures: u64) -> u64 { std.num.min(300, 2u64 << failures) * SECOND }
 
-priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
-    stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
-    let listed = control(peer, "_gitd/repos", .None, true)?
+priv fn repo_list_body(listed: str, own: str) -> Option<str> fails { gitd.Error } {
     let boundary = listed.find("\r\n\r\n") catch { _ => fail refusal("invalid peer repository list") }
     let headers = listed[0..boundary].clone()
     let identity = "x-gitd-keeper:"
     for header in headers.lines() {
         if std.text.ascii_lower_str(header).starts_with(identity) &&
-            header[identity.len()..header.len()].trim() == node.name() {
-            retries = []
-            return "duplicate keeper display name: ${node.name()}"
-        }
+            header[identity.len()..header.len()].trim() == own { return .None }
     }
-    let names = listed[boundary + 4..listed.len()].clone().lines()
+    .Some(listed[boundary + 4..listed.len()].clone())
+}
+
+priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, std.sys.IoError } {
+    let listed = control(peer, "_gitd/repos", .None, true)?
+    let .Some(body) = repo_list_body(listed, node.name())? else {
+        retries = []
+        return "duplicate keeper display name: ${node.name()}"
+    }
+    let names = body.lines()
     if names.len() > MAX_REPOS { fail refusal("too many peer repositories") }
     let valid = names.filter { name => !name.is_empty() }
     for name in valid {
         if !gitd.repo.valid_name(name) { fail refusal("invalid peer repository name") }
     }
-    let error = ""
+    // Also run on its own timer, so a fetch below cannot delay a revocation.
+    let imported: Option<()> = try exclusive_secrets(root, peer)
+    let error = if imported.is_some() { "" } else { "cannot import peer secret snapshot" }
     let remaining: Vec<RepoRetry> = []
     for name in valid {
         if !participating(peer, slots, slot, stop) { return "" }
@@ -1226,11 +1233,6 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slot
         }
     }
     retries = move remaining
-    // Even when a repository fails: a revocation must not wait for it.
-    if participating(peer, slots, slot, stop) {
-        let imported: Option<()> = try fetch_secrets(root, peer)
-        if imported.is_none() && error.is_empty() { error = "cannot import peer secret snapshot" }
-    }
     error
 }
 
@@ -1266,7 +1268,7 @@ priv fn participating(peer: gitd.config.Peer, slots: PeerSlots, slot: u64, stop:
 }
 
 // A renamed or rejoining peer can get another slot while the old slot is still mid-round. Both
-// would write refs/gitd/peers/<name>/ and its secret stage, so one name has one round at a time.
+// would write the same refs/gitd/peers/<name>/, so one name has one round at a time.
 // `.None` means the other slot still has it.
 priv fn exclusive_round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
     stop: std.sync.Shared<std.sync.Atomic<u64>>, mut retries: Vec<RepoRetry>, force: Option<str>) -> Option<str>
@@ -1283,7 +1285,6 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
     let status = peer_status(root, peer)
     let push = ""
     let woke = ""
-    let ready = ""
     let retries: Vec<RepoRetry> = []
     let transport_failures: u64 = 0
     let next: u64 = 0
@@ -1293,19 +1294,14 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         let now = std.sys.Clock.now()
         let p = signal_text(root, "push")
         let w = signal_text(root, "wake")
-        let secret = signal_text(root, "secret-ready")
         let pushed = p != push
         if pushed && sent_repo(p) is .Some(name) {
             try { reconcile(gitd.repo.open(root, name)?, repo_lane(root, name), .None)? } catch { _ => {} }
             try { let _ = control(peer, "_gitd/notify", .Some(name))? } catch { _ => {} }
         }
-        if secret != ready && !secret.is_empty() {
-            try { let _ = control(peer, "_gitd/notify", .Some(SECRET_NOTICE))? } catch { _ => {} }
-        }
         push = p
-        ready = secret
         if w != woke || (now >= retry && (now >= next || pushed)) {
-            let force: Option<str> = if w != woke && !w.ends_with("\t$SECRET_NOTICE") { .Some(sent_repo(w) ?? "") } else { .None }
+            let force: Option<str> = if w != woke { .Some(sent_repo(w) ?? "") } else { .None }
             if !participating(peer, slots, slot, stop) { return }
             let result: Option<Option<str>> = try exclusive_round(root, node, peer, slots, slot, stop, mut retries, force)
             if !participating(peer, slots, slot, stop) { return }
@@ -1490,6 +1486,43 @@ priv fn fetch_secrets(root: str, peer: gitd.config.Peer)
     import_tree(root, peer, repo, id)?
 }
 
+// Protect this peer's tracking ref and import directory from the repository
+// round and from another slot reusing its name. secret.import serializes changes
+// to the live store across different peers.
+priv fn exclusive_secrets(root: str, peer: gitd.config.Peer)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Git } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let lane = std.sys.Fs.try_lock_path("$root/sync-status/${peer.name}.secrets")?
+    let .Some(held) = move lane else { return }
+    defer std.sys.Fs.Lock.release(move held)
+    fetch_secrets(root, peer)?
+}
+
+priv fn secret_peer_loop(root: str, own: str, peer: gitd.config.Peer, slots: PeerSlots, slot: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, Git } {
+    let notified = ""
+    let received = ""
+    let next: u64 = 0
+    while participating(peer, slots, slot, stop) {
+        let ready = signal_text(root, "secret-ready")
+        let pull = signal_text(root, "secret-pull")
+        if ready != notified {
+            notified = ready.clone()
+            let _: Option<str> = try control(peer, "_gitd/notify", .Some(SECRET_NOTICE))
+        }
+        if pull != received || std.sys.Clock.now() >= next {
+            received = pull
+            next = std.sys.Clock.now() + PERIOD
+            let _ = try {
+                let listed = control(peer, "_gitd/repos", .None, true)?
+                if repo_list_body(listed, own)?.is_some() && participating(peer, slots, slot, stop) {
+                    exclusive_secrets(root, peer)?
+                }
+            } catch { _ => {} }
+        }
+        wait_tick()
+    }
+}
+
 priv fn refresh_slots(slots: PeerSlots, wanted: Vec<gitd.config.Peer>) {
     slots.shared.with_mutex { mut peers =>
         // Keep surviving peers in place, including their retry timers.
@@ -1564,6 +1597,14 @@ priv fn peer_slot(root: str, node: gitd.syncstate.Node, slots: PeerSlots, slot: 
     }
 }
 
+priv fn secret_slot(root: str, own: str, slots: PeerSlots, slot: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git } {
+    while !stopping(stop) {
+        if assigned(slots, slot) is .Some(peer) { secret_peer_loop(root, own, peer, slots, slot, stop) }
+        else { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
+    }
+}
+
 pub fn run(root: str, node: gitd.syncstate.Node, cfg: gitd.config.Config, stop: std.sync.Shared<std.sync.Atomic<u64>>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Git, Writers, gitd.publish.Commands } {
     // Stable slots let discovery change membership without restarting or joining busy peers.
@@ -1574,12 +1615,14 @@ pub fn run(root: str, node: gitd.syncstate.Node, cfg: gitd.config.Config, stop: 
         std.sync.Shared.release_mutex(move shared)
     }
     refresh_slots(slots, select_peers(cfg, node.name(), []))
-    std.tasks.for_n_unordered(MAX_PEERS + 3, MAX_PEERS + 3, { i =>
+    let lanes = 2 * MAX_PEERS + 3
+    std.tasks.for_n_unordered(lanes, lanes, { i =>
         match i {
             0 => local_loop(root, stop),
             1 => publish_loop(root, stop),
             2 => discovery_loop(root, cfg, node, slots, stop),
-            _ => peer_slot(root, node, slots, i - 3, stop),
+            _ => if i < MAX_PEERS + 3 { peer_slot(root, node, slots, i - 3, stop) }
+                else { secret_slot(root, node.name(), slots, i - 3 - MAX_PEERS, stop) },
         }
     })
 }

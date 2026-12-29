@@ -182,7 +182,7 @@ class Forward(http.server.BaseHTTPRequestHandler):
                 self.send_header("X-Gitd-Keeper", keeper)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            if data.startswith(b"000dpackfile\n"):
+            if not self.path.startswith("/_gitd/") and data.startswith(b"000dpackfile\n"):
                 if self.server.mode == "pack-stall":
                     self.server.entered.set()
                     self.connection.settimeout(0.1)

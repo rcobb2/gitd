@@ -190,6 +190,9 @@ def one_round_per_peer():
                 self.end_headers()
                 self.wfile.write(b"one\ntwo\nthree\n" if host.startswith("yy.") else b"")
                 return
+            if "/_gitd/.secrets/" in self.path:
+                self.send_error(404)
+                return
             if host.startswith("yy."):
                 with lock:
                     busy[0] += 1
@@ -430,6 +433,43 @@ def secret_mutation_wakes_sync():
     a.cli("secret", "init")
     assert (a.root / "sync-secret-dirty").exists()
     wait(lambda: (b.root / "secret/data/machines" / a.name).exists(), 12)
+
+
+def revocations_pass_stalled_fetches():
+    a, b, base = pair("secret-lanes")
+    for keeper in (a, b):
+        keeper.cli("secret", "init")
+
+    def approve(owner, guest):
+        identity = guest.cli("secret", "id").split()
+        fingerprint = json.loads(guest.cli("secret", "id", "--json"))["fingerprint"]
+        owner.cli("secret", "approve", *identity, "--fingerprint", fingerprint)
+
+    approve(a, b)
+    approve(b, a)
+    targets = [Keeper(f"guest-{i}") for i in range(2)]
+    for keeper, target in zip((a, b), targets):
+        target.configure({})
+        approve(keeper, target)
+    for owner, peer in ((a, b), (b, a)):
+        exported = owner.root / "secret/data/machines" / owner.name
+        imported = peer.root / "secret/data/machines" / owner.name
+        wait(lambda: imported.exists() and imported.read_bytes() == exported.read_bytes(), 15)
+    for owner, peer in ((a, b), (b, a)):
+        links[owner.name, peer.name].mode = "pack-stall"
+    for keeper in (a, b):
+        keeper.push(commit(base), f"refs/heads/{keeper.name}")
+        keeper.now()
+    for link in links.values():
+        wait(link.entered.is_set, 8)
+
+    for keeper, target in zip((a, b), targets):
+        keeper.cli("secret", "revoke", target.name)
+    for owner, peer in ((a, b), (b, a)):
+        exported = owner.root / "secret/data/machines" / owner.name
+        imported = peer.root / "secret/data/machines" / owner.name
+        wait(lambda: imported.read_bytes() == exported.read_bytes(), 15)
+        assert not links[peer.name, owner.name].disconnected.is_set()
 
 
 def writer_rows(node, ref):
@@ -1015,6 +1055,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name,
              unrelated_delete_ff, unrelated_delete_new, unrelated_delete_both, rolled_back_root_writes_offline,
              projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync,
+             revocations_pass_stalled_fetches,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
              contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
