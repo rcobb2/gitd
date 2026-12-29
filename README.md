@@ -52,13 +52,14 @@ exits 0, the check passes and its branch is on the keeper. A failed one is tried
 (`--retries`, default 1). If several fail within seconds, say because a login expired, the swarm pauses and says why.
 
 ```sh
-gitd swarm status                 # every task: state, branch, log
+gitd swarm status                 # what runs or failed; --all: every task with its branch
 gitd swarm log project-tasks 7    # what the agent on task 7 printed
 gitd swarm stop project-tasks     # or Ctrl-C: let running agents finish; again, or --now: end them, keep their work
 ```
 
-Run the same command again to go on, after a stop, a crash or adding lines to the list. If only the supervisor dies,
-the agents carry on and the next run picks them up. Nothing is merged: review the branches, then `gitd land` them.
+Run the same command again to go on, after a stop, a crash or adding lines to the list; with `--retry-failed` it takes
+up failed tasks again too. If only the supervisor dies, the agents carry on and the next run picks them up. Whatever an
+agent leaves running is ended with it, except a child that started a session of its own (`setsid`). Nothing is merged: review the branches, then `gitd land` them.
 `gitd swarm help` lists the other options. The agent needs flags that let it work without asking anyone.
 
 ## Finished work and `main`
