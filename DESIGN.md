@@ -324,7 +324,7 @@ comment. A swarm belongs to one list file unless `--name` says otherwise.
 | running | an attempt was started; whether it still runs is read from its processes |
 | closing | the agent is done, the checkout could not be closed; only closing is tried again, five times |
 | done | agent exited 0, check passed, worker closed |
-| failed | more failures than `--retries`; `--retry-failed` takes it up again. One that never ran needs no asking |
+| failed | more failures than `--retries`; `--retry-failed` takes it up again, in its checkout if that is still here. One that never ran needs no asking |
 
 **Crash rules.** `tasks/<n>.json` says `running` before anything is spawned. An agent runs only under its exec's
 claim, and an attempt may be written off only by whoever holds its claim, so a supervisor that finds none takes it
@@ -338,8 +338,9 @@ first, the order is always: the agent ends, its work is saved, the checkout goes
   those alive and reads the files of those that ended. `stop --now` works without a supervisor, as exec looks for the file.
 - Runner killed: the agent goes on; the supervisor closes the worker afterwards.
 - Exec killed: nobody can learn the agent's exit status, so the supervisor ends the agent, saves, closes and resumes.
-  With no supervisor either, the agent runs until the next `run`. A group is only signalled while its leader is there
-  with the start time and boot noted for it.
+  With no supervisor either, the agent runs until the next `run`. A group is only signalled if its leader is there with
+  the start time and boot noted for it; then all of it is ended, also what ignores SIGTERM. Children of an agent that
+  was gone before cannot be told from strangers and are left alone.
 - Attempts cut off like this, by a signal to exec or by a reboot, cost no retry up to five times per task, with a
   growing wait from the second on.
 - An unfinished merge or rebase, or work inside a submodule, fits in no snapshot. It is not on the keeper, but its
