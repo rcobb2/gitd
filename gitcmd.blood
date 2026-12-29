@@ -153,12 +153,17 @@ pub fn exec_cancellable(
 pub fn exec_background(
     cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Finished needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let cmd = command(cwd, args, env, timeout_ns)
+    exec_low_priority(command(cwd, args, env, timeout_ns), timeout_ns, limit, stop)?
+}
+
+pub fn exec_low_priority(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    -> Finished needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = cmd.clone()
     let lowered: Vec<str> = ["-n", "19"]
     if std.sys.Fs.exists("/usr/bin/ionice")? {
         for a in ["ionice", "-c", "3"] { lowered.push(a.clone()) }
     }
-    lowered.push("git")
+    lowered.push(cmd.program.clone())
     for a in cmd.args { lowered.push(a.clone()) }
     cmd.program = "nice"
     cmd.args = lowered
