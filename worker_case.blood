@@ -2,8 +2,12 @@
 namespace gitd.worker
 
 fn ignores_case(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic("$dir/case-probe", std.bytes.of_str("").view_of())?
-    std.sys.Fs.exists("$dir/CASE-PROBE")?
+    let probe = "$dir/case-probe"
+    std.sys.Fs.write_atomic(probe, std.bytes.of_str("").view_of())?
+    let folds = std.sys.Fs.exists("$dir/CASE-PROBE")?
+    // Another worker starting may have removed it first.
+    let _ = try std.sys.Fs.remove(probe)
+    folds
 }
 
 /// The first two names in `paths` that such a file system cannot keep apart. Two directories
@@ -28,19 +32,53 @@ pub fn case_clash(paths: Vec<str>) -> Option<(str, str)> {
     .None
 }
 
-// Checking such names out would leave one file holding the other's content, and the next save
-// would record that, so the checkout is not made at all.
-fn check_names_apart(ctx: Ctx, repo: str, revs: Vec<str>)
+// Some file systems take two names for one: ignoring case, and also in ways no rule of ours
+// follows (two Unicode forms of a letter, ß and SS). Checking such names out leaves one file
+// holding the other's content, and the next save would record that. So on a system that may do
+// this, what was checked out is looked at, and anything but what was asked for is refused.
+fn check_checked_out(ctx: Ctx, repo: str, co: str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    if !ignores_case(repo_dir(ctx, repo))? { return }
-    for rev in revs {
-        if rev.is_empty() { continue }
-        let out = net(store_of(ctx, repo), ["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev.clone()])?
-        if case_clash(gitd.gitcmd.records(out.view_of())) is .Some((a, b)) {
-            fail refused("this file system ignores case, and the commit has both ${printable(a)} and ${printable(b)}: rename one on a system that tells them apart")
-        }
+    let macos = std.os.target() is .MacOs
+    if !macos && !std.os.windows() && !ignores_case(repo_dir(ctx, repo))? { return }
+    let _ = gitd.gitcmd.exec(co, ["update-index", "-q", "--refresh"], [], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+    let differing = names_from(co, ["diff-files", "-z", "--name-only", "--ignore-submodules=all"])?
+    for path in names_from(co, ["ls-files", "-z", "--others", "--exclude-standard"])? { differing.push(path.clone()) }
+    let names: Vec<str> = []
+    let files: u64 = 0
+    for entry in names_from(co, ["ls-files", "-z", "--stage"])? {
+        // `<mode> <oid> <stage>\t<path>`; a submodule is only an empty directory here.
+        if entry.len() <= 50 { continue }
+        names.push(entry[50..entry.len()].clone())
+        if !entry.starts_with("160000 ") { files = files + 1 }
     }
+    // Two names with the same content leave one file that git finds no fault with.
+    let there = count_files(co, true)?
+    if differing.is_empty() && there >= files { return }
+    let why = match case_clash(names) {
+        .Some((a, b)) => "this file system ignores case, and the commit has both ${printable(a)} and ${printable(b)}",
+        .None => "this file system takes two of its names for one name (two Unicode forms of a letter, or ß and SS), or its .gitattributes rewrite files on checkout",
+    }
+    let shown: Vec<str> = []
+    for i in 0..(if differing.len() < 4 { differing.len() } else { 4 }) { shown.push(printable(differing[i])) }
+    let what = if shown.is_empty() { "${files - there} files of ${files} are missing" } else { "not as committed: ${std.text.join(shown, ", ")}" }
+    fail refused("no checkout was made, because it would not have held what the commit does ($what): $why. Change that on a system where the checkout comes out whole")
+}
+
+fn names_from(co: str, args: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    gitd.gitcmd.records(gitd.gitcmd.run(co, args, [], gitd.gitcmd.LOCAL_TIMEOUT_NS)?.view_of())
+}
+
+fn count_files(dir: str, top: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    let n: u64 = listing.invalid.len()
+    for e in listing.entries {
+        if top && e.name == ".git" { continue }
+        n = n + (if e.kind is .Dir { count_files("$dir/${e.name}", false)? } else { 1 })
+    }
+    n
 }
 
 // Branches are files too: `open Topic` beside `topic` would move the other one.

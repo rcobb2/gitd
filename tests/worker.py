@@ -904,7 +904,32 @@ def removal_fails_part_way():
     (co / "new.txt").unlink(); (co / "f0").write_text("0\n")
     assert js(wk(A, "close", w["id"], "--json"))["removed"] and not co.exists()
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave]
+def names_the_file_system_merges():
+    """A commit whose names this file system cannot keep apart is not checked out, however it
+    takes them for one, so no file is lost and no file's content is saved under two names."""
+    seed = TMP / "seed"; refused = []
+    pairs = {"unicode": ("caf\u00e9", "cafe\u0301"), "sharp-s": ("stra\u00dfe", "STRASSE"), "case": ("Notes", "notes")}
+    for label, (a, b) in pairs.items():
+        (TMP / f"probe-{a}").write_text(""); merges = (TMP / f"probe-{b}").exists(); (TMP / f"probe-{a}").unlink()
+        for how, second in (("differ", b"two\n"), ("same", b"one\n")):
+            blobs = [run("git", "hash-object", "-w", "--stdin", cwd=seed, inp=x).out.strip() for x in (b"one\n", second)]
+            listing = "".join(f"100644 blob {oid}\t{name}\0" for oid, name in zip(blobs, (a, b)))
+            tree = run("git", "mktree", "-z", cwd=seed, inp=listing.encode()).out.strip()
+            branch = f"merged-{label}-{how}"
+            git("push", "-q", "origin", f"{git('commit-tree', '-m', branch, tree, cwd=seed)}:refs/heads/{branch}", cwd=seed)
+            before = leftovers(A)
+            for verb in (["open", "proj", branch], ["start", "proj", "--base", branch], ["resume", "proj", branch]):
+                r = wk(A, *verb, code=None)
+                if merges:
+                    assert r.returncode == 1 and leftovers(A) == before, (branch, verb[0], r.returncode, r.out, r.err)
+                    refused.append(branch)
+                    assert "one name" in r.err or "ignores case" in r.err, r.err
+                else:
+                    assert r.returncode == 0, (branch, verb[0], r.err)
+                    wk(A, "close", pathlib.Path(r.out.strip().splitlines()[0]).name)
+    print(f"     ({len(set(refused))} of {2 * len(pairs)} such commits cannot be checked out here)")
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 NOT_ON_WINDOWS = {

@@ -184,12 +184,12 @@ fn start_locked(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Record
         pushed: if named { origin.oid.clone() } else { "" }, note: "", state: "saved", last_state: "",
     }
     if opened { check_branch_apart(ctx, repo, rec.branch, remote)? }
-    check_names_apart(ctx, repo, [origin.oid.clone()])?
     let path = checkout_path(ctx, rec)
     let existing = opened && !rev(store, "refs/heads/${rec.branch}")?.is_empty()
     if existing { catch_up(store, rec.branch, origin.oid)? }
     add_worktree(store, NewCheckout { path: path.clone(), branch: rec.branch.clone(), oid: origin.oid.clone(), existing }, [])?
     errdefer discard_checkout(store, path, rec.branch, existing)
+    check_checked_out(ctx, repo, path)?
     // A subagent inherits its parent's environment, so the same values may turn up in its files.
     if !opts.from_worker.is_empty() && std.sys.Fs.exists(record_path(ctx, repo, opts.from_worker))? {
         rec.secrets = read_record(record_path(ctx, repo, opts.from_worker))?.secrets.clone()

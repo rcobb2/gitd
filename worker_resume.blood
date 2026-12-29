@@ -141,10 +141,12 @@ fn plan(store: str, src: Source, t: Trailers) -> Plan
     p
 }
 
-fn restore(co: str, p: Plan)
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+fn restore(ctx: Ctx, repo: str, co: str, p: Plan)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let _ = git(co, ["read-tree", "--reset", "-u", p.work.clone()])?
+    // The files and the index agree here, whatever HEAD and the staged changes are to be.
+    check_checked_out(ctx, repo, co)?
     if !p.switch.is_empty() {
         let _ = git(co, ["update-ref", "refs/heads/${p.switch}", p.detach.clone()])?
         let _ = git(co, ["symbolic-ref", "HEAD", "refs/heads/${p.switch}"])?
@@ -239,7 +241,6 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
         last_saved: "", pushed: "", note: t.note.clone(), state: "saved", last_state: "",
     }
     if !opened.is_empty() { check_branch_apart(ctx, repo, opened, remote)? }
-    check_names_apart(ctx, repo, [p.start.clone(), p.work.clone(), p.index.clone(), p.detach.clone()])?
     let co = checkout_path(ctx, rec)
     let flags: Vec<str> = if p.start.is_empty() { [] } else { ["--no-checkout"] }
     let existing = !opened.is_empty() && !rev(store, "refs/heads/$opened")?.is_empty()
@@ -249,7 +250,7 @@ fn resume_locked(ctx: Ctx, repo: str, from: str) -> ResumeResult
     }
     add_worktree(store, NewCheckout { path: co.clone(), branch: rec.branch.clone(), oid: p.start.clone(), existing }, flags)?
     errdefer discard_checkout(store, co, rec.branch, existing)
-    restore(co, p)?
+    restore(ctx, repo, co, p)?
     configure_branch(ctx, rec, !base_tip.is_empty())?
     if !opened.is_empty() { add_refspec(store, "+refs/heads/$opened:refs/remotes/origin/$opened")? }
     write_record(ctx, rec)?
