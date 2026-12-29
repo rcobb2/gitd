@@ -1,0 +1,8 @@
+namespace gitd.skill
+
+test "skills/gitd/SKILL.md is what the binary prints" {
+    provide { std.sys.Host } {
+        // When this fails: edit skill.blood, then `gitd skill > skills/gitd/SKILL.md`.
+        assert std.sys.Fs.read_text("skills/gitd/SKILL.md")? == TEXT
+    }
+}

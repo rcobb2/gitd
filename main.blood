@@ -8,6 +8,7 @@ usage: gitd <command> [--root DIR]
   serve            run the server on this machine
   setup            print the Tailscale policy and command a keeper needs (changes nothing)
   worker ...       start, resume and close workers and their checkouts
+  skill            print the guide for coding agents
   result ...       record and read check results for a commit
   watch <repo>     print ref changes as they happen
   secret ...       store secrets and run commands with them
@@ -78,6 +79,7 @@ pub fn main() -> u8 {
                 }
                 "sync" => return gitd.cli_sync.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "skill" => say(gitd.skill.TEXT),
                 "worker" => return gitd.cli_worker.command(a.root, a.words.slice(1, a.words.len())),
                 "result" => return gitd.cli_result.command(a.root, a.words.slice(1, a.words.len())),
                 "watch" => return gitd.cli_watch.command(a.root, a.words.slice(1, a.words.len())),
