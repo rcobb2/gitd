@@ -596,7 +596,7 @@ def torn_backup():
     parent = "1" * 40
     text = git("cat-file", "commit", base, cwd=b.bare()).replace("\nauthor", f"\nparent {parent}\nauthor", 1) + "\n"
     orphan = git("hash-object", "-t", "commit", "-w", "--stdin", "--literally", cwd=b.bare(), inp=text.encode())
-    for name, oid in ((f"{a.name}/state", "2" * 40), ("gone/heads/x", orphan)):
+    for name, oid in ((f"{a.name}/state", ""), ("gone/heads/x", orphan)):
         path = b.bare() / "refs/gitd/peers" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(oid + "\n")
@@ -604,7 +604,122 @@ def torn_backup():
     later = commit(base)
     a.push(later, "refs/heads/later")
     converged(later, "refs/heads/later")
-    assert not b.ref("refs/gitd/peers/gone/heads/x")
+    assert b.ref("refs/gitd/peers/gone/heads/x") == orphan
+    assert (b.bare() / f"refs/gitd/peers/{a.name}/state").read_text().strip() == ""
+    b.push(commit(later), "refs/heads/from-restored")
+    converged(b.ref("refs/heads/from-restored"), "refs/heads/from-restored")
+
+
+def blocked_damage(node, name):
+    return any(item["ref"] == name and "damaged ref:" in item["reason"]
+               for item in json.loads(node.cli("sync", "status", "--json"))["blocked"])
+
+
+def loose_ref(node, name, payload):
+    path = node.bare() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload)
+    return path
+
+
+def restore_objects(node, tip):
+    # Restore objects without making any ref change or going through receive-pack.
+    pack = subprocess.run(["git", "pack-objects", "--stdout", "--revs"], cwd=src, env=env,
+                          input=(tip + "\n").encode(), check=True, capture_output=True).stdout
+    git("index-pack", "--stdin", cwd=node.bare(), inp=pack)
+    node.now()
+
+
+def damaged_case(kind):
+    a, b, base = pair(f"damage-{kind}")
+    w = "refs/heads/w"
+    old = commit(base)
+    a.push(old, w)
+    captured(a, w, old)
+    converged(old, w)
+    name, expect, repair = w, old, commit(base)
+    pack_tip = repair
+    if kind == "new":
+        name, expect = "refs/heads/torn", ""
+    elif kind == "parent":
+        pack_tip = commit(repair)
+    elif kind == "tag":
+        name = "refs/tags/torn"
+        a.push(old, name)
+        converged(old, name)
+        git("tag", "-am", "restored annotation", "torn", repair, cwd=src)
+        pack_tip = git("rev-parse", "refs/tags/torn", cwd=src)
+    elif kind == "conflict":
+        left, right, _ = conflict(a, b, old, w)
+        name, expect = f"refs/heads/conflict/{a.name}/w", ""
+        wait(lambda: b.ref(name) == left)
+    elif kind in ("tips", "held", "kept", "peers"):
+        suffix = f"1900000000/{repair}" if kind == "kept" else f"missing/heads/branch" if kind == "peers" else repair
+        name, expect = f"refs/gitd/{kind}/{suffix}", ""
+    turn(False)
+    b.stop()
+    git_tip = old if kind == "empty" else pack_tip
+    damaged = loose_ref(b, name, "" if kind == "empty" else git_tip + "\n")
+    if kind == "parent":
+        child = git("cat-file", "commit", pack_tip, cwd=src)
+        assert git("hash-object", "-t", "commit", "-w", "--stdin", cwd=b.bare(),
+                   inp=(child + "\n").encode()) == pack_tip
+    b.start()
+    turn(True)
+    wait(lambda: blocked_damage(b, name))
+    incoming, outgoing = commit(base), commit(base)
+    a.push(incoming, "refs/heads/incoming")
+    b.push(outgoing, "refs/heads/outgoing")
+    converged(incoming, "refs/heads/incoming")
+    converged(outgoing, "refs/heads/outgoing")
+    assert a.ref(name) == expect
+    assert damaged.read_text().strip() == ("" if kind == "empty" else git_tip)
+    if kind == "parent":
+        clone = tmp / "clone-with-damaged-source"
+        git("clone", "-q", b.url(), clone)
+        assert git("rev-parse", "refs/remotes/origin/incoming", cwd=clone) == incoming
+    if kind == "empty":
+        loose_ref(b, name, old + "\n")
+        b.now()
+    else:
+        restore_objects(b, pack_tip)
+    wait(lambda: not blocked_damage(b, name))
+    if kind in ("new", "moved", "parent", "tag", "empty"):
+        converged(git_tip, name)
+        b.push("", name)
+        converged("", name)
+    else:
+        a.push("", "refs/heads/incoming")
+        converged("", "refs/heads/incoming")
+
+
+def damaged_new_branch(): damaged_case("new")
+def damaged_moved_branch(): damaged_case("moved")
+def damaged_history(): damaged_case("parent")
+def damaged_empty_ref(): damaged_case("empty")
+def damaged_tag(): damaged_case("tag")
+def damaged_conflict(): damaged_case("conflict")
+def damaged_tips(): damaged_case("tips")
+def damaged_kept(): damaged_case("kept")
+def damaged_held(): damaged_case("held")
+def damaged_peers(): damaged_case("peers")
+
+
+def push_repairs_damage():
+    a, b, base = pair("push-repair")
+    ref = "refs/heads/w"
+    old, repair = commit(base), commit(base)
+    a.push(old, ref)
+    converged(old, ref)
+    loose_ref(b, ref, "3" * 40 + "\n")
+    denied = subprocess.run(["git", "push", b.url(), f"{repair}:{ref}"], cwd=src, env=env,
+                            capture_output=True, timeout=30)
+    assert denied.returncode and b"fetch first" in denied.stderr, denied.stderr
+    b.push(repair, ref)
+    converged(repair, ref)
+    loose_ref(b, ref, "3" * 40 + "\n")
+    b.push("", ref)
+    converged("", ref)
 
 
 def idle_keeper_is_cheap():
@@ -704,7 +819,9 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
-             contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails]
+             contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
+             damaged_new_branch, damaged_moved_branch, damaged_history, damaged_empty_ref, damaged_tag,
+             damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage]
 
 ran = 0
 for test in SECTIONS:

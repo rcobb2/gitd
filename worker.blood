@@ -399,7 +399,15 @@ fn fetch(ctx: Ctx, repo: str, flags: Vec<str>, specs: Vec<str>)
     args.push(url_of(ctx, repo))
     for s in specs { args.push(s.clone()) }
     drop_stale_lock(ctx, repo)?
-    let _ = net(store_of(ctx, repo), args)?
+    let dir = store_of(ctx, repo)
+    let _ = net(dir, args) catch { e => {
+        let scanned: Option<gitd.refs.FetchDamage> = try { gitd.refs.fetch_damage(git.open_bare(dir)?)? }
+        let .Some(damage) = scanned else { fail e.clone() }
+        let options = damage.options()
+        if options.is_empty() { fail e.clone() }
+        for arg in args { options.push(arg.clone()) }
+        net(dir, options)?
+    } }
     heal_shallow(store_of(ctx, repo))?
 }
 

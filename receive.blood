@@ -21,7 +21,10 @@ pub fn advertise(repo: git.Repo, internal: bool)
     gitd.pkt.put_str(mut out, "# service=git-receive-pack\n")?
     gitd.pkt.flush(mut out)
     let first = true
-    for r in gitd.refs.list(repo, internal)? {
+    // The client needs the actual old OID to force-replace or delete a
+    // damaged ref. Unlike upload-pack, receive need not serve that object.
+    for r in gitd.refs.merged(repo)? {
+        if !internal && std.text.ascii_lower_str(r.name).starts_with("refs/gitd/") { continue }
         let .Direct { oid } = r.target else { continue }
         put_ref(mut out, "${oid.to_hex()} ${r.name}", first)?
         first = false
@@ -303,7 +306,8 @@ priv fn update_one(repo: git.Repo, mut store: gitd.objread.Store, u: gitd.refs.U
     if u.name.starts_with("refs/heads/") && !u.new.is_zero() && !is_commit(mut store, u.new) {
         return .Some("branch must point at a commit")
     }
-    let keep = !u.old.is_zero() && (u.new.is_zero() || !is_ancestor(repo, u.old, u.new))
+    let old: Option<git.object.Header> = if u.old.is_zero() { .None } else { try store.read_header(u.old) }
+    let keep = old.is_some() && (u.new.is_zero() || !is_ancestor(repo, u.old, u.new))
     let done = gitd.refs.apply(repo, [u.clone()], keep, now)?
     match done[0] {
         .Ok(_) => .None,

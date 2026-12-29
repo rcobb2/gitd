@@ -185,6 +185,20 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   beyond what the view can show stay in state. `gitd sync status` reports them as `held`; available
   held tips also have `refs/gitd/held/<oid>` anchors. A local capture limit leaves that edit pending
   under `blocked` and the rest of the repository keeps syncing.
+- A loose ref that cannot be read still counts as present. A local branch, tag or conflict ref whose
+  value cannot be read or whose history is incomplete is `blocked`: capture and journal replay
+  preserve its last applied view and leave the ref in place. It is reconsidered when the ref or its
+  objects are repaired. Actual ref removal still captures a deletion. History checks stop at
+  anchored, verified tips in the same repository directory. Replacing the directory invalidates
+  that cache; damage behind an otherwise intact anchor may take up to the hourly recheck to detect.
+  Fetch advertisements omit known damaged refs, while push advertisements include readable ref
+  OIDs so a client can force-replace or delete a ref with a missing object.
+- After a Git fetch fails, check local ref files and object headers and retry once with
+  `fetch.hideRefs` (Git 2.42+). Over 200 damaged refs, hide all `refs/` from the connectivity check.
+  The retry itself removes no refs. An unreadable peer tracking destination cannot be updated by
+  Git even with this option, so sync stages that peer's retry in a different namespace. Publishing
+  and worker fetches also use the connectivity retry; an unreadable destination in their own
+  caches still needs repair. Git's repack is separate and can still fail until broken refs are fixed.
 - Under the repository lock, capture edits against the last applied view before merging. Anchor complete
   tips and save a durable journal before changing refs by compare-and-swap, keeping replaced tips under
   `refs/gitd/kept/`. Replay records racing edits against the pre-merge state. The durable state blob and

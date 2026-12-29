@@ -33,7 +33,7 @@ priv fn listed(dir: str, prefix: str) -> Vec<(str, str)> needs { Commands } fail
 
 /// Copies the tracking refs of the keeper's branches to the seen refs. Runs before every pruning
 /// fetch, so a fetch that is killed half way loses nothing either.
-priv fn remember(site: Site) needs { Commands } fails { std.sys.IoError, gitd.Error } {
+priv fn remember(site: Site) needs { std.sys.Fs, Commands } fails { std.sys.IoError, gitd.Error } {
     let r = site.remote
     let ours = listed(site.dir, "refs/heads")?
     let seen = listed(site.dir, seen_prefix(r))?
@@ -42,7 +42,10 @@ priv fn remember(site: Site) needs { Commands } fails { std.sys.IoError, gitd.Er
             let _ = local_text_cmd(site.dir, ["update-ref", "-d", "${seen_prefix(r)}/$branch", oid.clone()])?
         }
     }
-    for (branch, oid) in listed(site.dir, "${tracking(r)}/heads")? {
+    let readable: Option<Vec<git.refs.Ref>> = try gitd.refs.list(site.repo, true)
+    let .Some(all) = readable else { fail gitd.Error.Refused { msg: "cannot read the publish tracking refs" } }
+    for (branch, id) in under(all, "${tracking(r)}/heads/") {
+        let oid = id.to_hex()
         if reserved(branch) || !ours.any({ e => e.0 == branch }) { continue }
         if !seen.any({ e => e.0 == branch && e.1 == oid }) {
             let _ = local_text_cmd(site.dir, ["update-ref", "${seen_prefix(r)}/$branch", oid.clone()])?
@@ -90,6 +93,16 @@ priv fn fetch_tracking_cmd(site: Site, timeout_ns: u64)
         args.push(a.clone())
     }
     let done = network_cmd(site.dir, args, timeout_ns)?
+    if done.code != 0 {
+        let scanned: Option<gitd.refs.FetchDamage> = try gitd.refs.fetch_damage(site.repo)
+        if scanned is .Some(damage) {
+            let options = damage.options()
+            if !options.is_empty() {
+                for arg in args { options.push(arg.clone()) }
+                done = network_cmd(site.dir, options, timeout_ns)?
+            }
+        }
+    }
     if done.code != 0 { fail remote_failure(r, "fetching from", done.stderr) }
 }
 

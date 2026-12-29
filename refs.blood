@@ -302,8 +302,7 @@ priv fn read_current(repo: git.Repo, name: str) -> Option<git.Oid> needs { std.s
             let target: git.refs.RefTarget = try {
                 git.refs.parse_loose_ref(.Sha1, raw.view_of())?
             } catch {
-                git.Error.BadRef => fail gitd.Error.Corrupt { msg: "$name: broken ref" },
-                _ => fail gitd.Error.Corrupt { msg: "$name: broken ref" },
+                _ => fail gitd.Error.Corrupt { msg: "$name: broken ref; restore a valid ref file on the keeper, then retry" },
             }
             match target {
                 .Direct { oid } => .Some(oid),
@@ -438,13 +437,12 @@ pub fn apply(repo: git.Repo, updates: Vec<Update>, keep_old: bool, now: i64) -> 
 
 /// What a loose ref file holds. The inner `.None` is a broken ref, which still hides a packed
 /// value; the outer one means the file is gone (packed or deleted since it was listed).
-priv fn read_loose(path: str) -> Option<Option<git.refs.RefTarget>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn read_loose(path: str) -> Option<Option<git.refs.RefTarget>> needs { std.sys.Fs } fails { git.Error } {
     let raw: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(path, MAX_LOOSE_BYTES)?
     } catch {
         std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
-        std.sys.IoError { kind: .Invalid | .IsDir | .Denied, .. } => return .Some(.None),
-        _ => ?,
+        std.sys.IoError { .. } => return .Some(.None),
     }
     try {
         .Some(.Some(git.refs.parse_loose_ref(.Sha1, raw.view_of())?))
@@ -486,8 +484,9 @@ priv fn walk_loose(dir: str, prefix: str, depth: u64, mut found: Vec<Seen>)
 /// Loose refs over packed ones, sorted by name. Loose is read first: `git pack-refs` writes
 /// `packed-refs` before it removes a loose file, so this order cannot miss a ref being packed.
 /// Sorting instead of hashing: ref names are chosen by clients.
-// Read physical ref values even when the object store is incomplete.
-pub fn merged(repo: git.Repo) -> Vec<git.refs.Ref> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+/// A broken loose ref shadows its packed value; callers that infer deletions also need its name.
+pub fn snapshot(repo: git.Repo, mut unreadable: Vec<str>) -> Vec<git.refs.Ref>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let seen: Vec<Seen> = []
     walk_loose("${repo.common_dir}/refs", "refs", 0, mut seen)?
     for r in packed_entries(read_packed(repo)?.view_of()) {
@@ -507,6 +506,45 @@ pub fn merged(repo: git.Repo) -> Vec<git.refs.Ref> needs { std.sys.Fs } fails { 
         if s.name == last { continue }
         last = s.name.clone()
         if s.target is .Some(t) { out.push(git.refs.Ref { name: s.name.clone(), target: t.clone() }) }
+        else { unreadable.push(s.name.clone()) }
+    }
+    out
+}
+
+pub fn merged(repo: git.Repo) -> Vec<git.refs.Ref> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let unreadable: Vec<str> = []
+    snapshot(repo, mut unreadable)?
+}
+
+pub struct FetchDamage {
+    pub missing: Vec<str>
+    pub unreadable: Vec<str>
+}
+
+/// Only examine ref files and object headers. A failed fetch may have thousands of old tips.
+pub fn fetch_damage(repo: git.Repo) -> FetchDamage
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let unreadable: Vec<str> = []
+    let all = snapshot(repo, mut unreadable)?
+    let missing: Vec<str> = []
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
+    for r in all {
+        let .Some(id) = resolve(all, r.target) else { continue }
+        let header: Option<git.object.Header> = try store.read_header(id)
+        if header.is_none() { missing.push(r.name.clone()) }
+    }
+    FetchDamage { missing, unreadable }
+}
+
+pub fn FetchDamage.options(damage: FetchDamage) -> Vec<str> {
+    if damage.missing.len() + damage.unreadable.len() > 200 { return ["-c", "fetch.hideRefs=refs/"] }
+    let out: Vec<str> = []
+    for names in [damage.missing.clone(), damage.unreadable.clone()] {
+        for name in names {
+            out.push("-c")
+            out.push("fetch.hideRefs=$name")
+        }
     }
     out
 }

@@ -5,10 +5,10 @@ priv const CLOCK_JUMP: i64 = 2_000_000_000
 // repository fail; after this it is walked again, found incomplete and left out.
 priv const VERIFIED_FOR: u64 = 3_600_000_000_000
 
-priv struct Verified { ids: Vec<str>, since: u64 }
+priv struct Verified { ids: Vec<str>, since: u64, identity: Option<std.sys.FileId> }
 
 priv fn believed(known: Option<Verified>, now: u64) -> Vec<str> {
-    if known is .Some(v) && now - v.since < VERIFIED_FOR { v.ids.clone() } else { [] }
+    if known is .Some(v) && now >= v.since && now - v.since < VERIFIED_FOR { v.ids.clone() } else { [] }
 }
 
 priv struct RepoWriter {
@@ -31,8 +31,8 @@ pub shareable service Writers {
     fn replace(repo: str, node: gitd.syncstate.Node)
     fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State)
     /// Sorted ids whose whole history this process has walked in this repository.
-    fn verified(repo: str, now: u64) -> Vec<str>
-    fn set_verified(repo: str, ids: Vec<str>, now: u64)
+    fn verified(repo: str, identity: Option<std.sys.FileId>, now: u64) -> Vec<str>
+    fn set_verified(repo: str, identity: Option<std.sys.FileId>, ids: Vec<str>, now: u64)
 }
 
 pub fn clock_offset() -> i64 needs { std.sys.Clock } {
@@ -90,15 +90,19 @@ pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers 
         }
     }
 
-    fn verified(repo: str, now: u64) -> Vec<str> {
-        memory.with { m => believed(m.verified.get_cloned(repo), now) }
+    fn verified(repo: str, identity: Option<std.sys.FileId>, now: u64) -> Vec<str> {
+        memory.with { m =>
+            let prior = m.verified.get_cloned(repo)
+            if prior is .Some(v) && v.identity == identity { believed(prior, now) } else { [] }
+        }
     }
 
     // Additions keep the first walk's time, or a busy repository would never be walked again.
-    fn set_verified(repo: str, ids: Vec<str>, now: u64) {
+    fn set_verified(repo: str, identity: Option<std.sys.FileId>, ids: Vec<str>, now: u64) {
         memory.with { mut m =>
-            let since = if m.verified.get_cloned(repo) is .Some(v) && now - v.since < VERIFIED_FOR { v.since } else { now }
-            m.verified.insert(repo.clone(), Verified { ids: ids.clone(), since })
+            let since = if m.verified.get_cloned(repo) is .Some(v) && v.identity == identity &&
+                now >= v.since && now - v.since < VERIFIED_FOR { v.since } else { now }
+            m.verified.insert(repo.clone(), Verified { ids: ids.clone(), since, identity })
         }
     }
 
@@ -178,13 +182,13 @@ test "a repair that could not be saved is still wanted at the next contact" {
 test "walked histories are believed for an hour, however often new ones are added" {
     let hour = VERIFIED_FOR
     provide { std.sys.Random.Live, WriterMemoryLayer(gitd.syncstate.Node.new("keeper", [0u8; 16])?, 0) } {
-        assert Writers.verified("r", 5) == []
-        Writers.set_verified("r", ["a"], 5)
-        Writers.set_verified("r", ["a", "b"], hour)
-        assert Writers.verified("r", hour + 4) == ["a", "b"]
-        assert Writers.verified("r", hour + 5) == []
-        assert Writers.verified("other", 6) == []
-        Writers.set_verified("r", ["b"], hour + 5)
-        assert Writers.verified("r", 2 * hour + 4) == ["b"]
+        assert Writers.verified("r", .None, 5) == []
+        Writers.set_verified("r", .None, ["a"], 5)
+        Writers.set_verified("r", .None, ["a", "b"], hour)
+        assert Writers.verified("r", .None, hour + 4) == ["a", "b"]
+        assert Writers.verified("r", .None, hour + 5) == []
+        assert Writers.verified("other", .None, 6) == []
+        Writers.set_verified("r", .None, ["b"], hour + 5)
+        assert Writers.verified("r", .None, 2 * hour + 4) == ["b"]
     }
 }

@@ -226,7 +226,12 @@ def large_files():
 def fetch_and_diverge():
     k = Keeper(options=["branches = main,release/*"]); k.publish("main", "--yes")
     o = k.other(); theirs = k.commit("r", "remote\n", work=o); git("push", "-q", "origin", "HEAD:main", "HEAD:release/1", "HEAD:private", "HEAD:agent/a/b/c", "HEAD:conflict/z/main", cwd=o)
+    damaged = k.bare / "refs/gitd/kept/1900000000" / ("3" * 40)
+    damaged.parent.mkdir(parents=True, exist_ok=True)
+    damaged.write_text("3" * 40 + "\n")
     r = k.fetch(); assert "fast-forwarded main" in r.out and "imported release/1" in r.out, r.all
+    assert damaged.read_text().strip() == "3" * 40
+    damaged.unlink()
     assert k.ref("main") == theirs and k.ref("release/1") == theirs and not k.ref("private") and not k.ref("agent/a/b/c") and not k.ref("conflict/z/main")
     assert "up to date" in k.fetch().out
     git("pull", "-q", "origin", "main", cwd=k.work); ours = k.commit("l", "local\n"); k.push()

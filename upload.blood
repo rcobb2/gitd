@@ -133,7 +133,10 @@ priv fn ls_refs(repo: git.Repo, args: Vec<str>, internal: bool, allowed: str)
         else if a == "unborn" { unborn = true }
         else if a.starts_with("ref-prefix ") && prefixes.len() < MAX_PREFIXES { prefixes.push(a[11..a.len()].clone()) }
     }
-    let refs = gitd.refs.list(repo, internal)?.filter { r => advertised_ref(r.name, internal, allowed) }
+    let damaged = gitd.sync.hidden_damage(repo)
+    let refs = gitd.refs.list(repo, internal)?.filter { r =>
+        !damaged.contains(r.name) && advertised_ref(r.name, internal, allowed)
+    }
     let out = std.bytes.Bytes.new()
     if allowed != gitd.sync.SECRET_REF && wanted("HEAD", prefixes) { put_head(repo, refs, symrefs, unborn, mut out)? }
     for r in refs {
