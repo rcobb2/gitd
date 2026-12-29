@@ -138,12 +138,11 @@ fn discard_checkout(store: str, path: str, branch: str, keep_branch: bool) needs
     let _ = try gitd.gitcmd.probe(store, ["branch", "--quiet", "-D", "--end-of-options", branch.clone()])
 }
 
-fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
+fn start_locked(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Record
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
 {
     let store = ensure_store(ctx, repo)?
-    let remote = ls_remote(ctx, repo, store)?
     let id = new_id(ctx, repo, opts.name, remote)?
     let opened = !opts.open.is_empty()
     let origin = if opened {
@@ -223,8 +222,14 @@ pub fn start(ctx: Ctx, repo: str, opts: StartOpts) -> Record
 {
     if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
     let name = repo_name(repo)?
-    std.sys.Fs.make_dir_all(repo_dir(ctx, name))?
-    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { start_locked(ctx, name, opts)? }?
+    let dir = repo_dir(ctx, name)
+    std.sys.Fs.make_dir_all(dir)?
+    let store = store_of(ctx, name)
+    let at = if std.sys.Fs.exists("$store/HEAD")? { store } else { dir }
+    // Discovery doesn't change the store. Keep shallow fetches, id allocation and
+    // worktree/config changes under the same lock as resume, close and sweep.
+    let remote = ls_remote(ctx, name, at)?
+    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { start_locked(ctx, name, opts, remote)? }?
 }
 
 fn clip(text: str, max: u64) -> str {

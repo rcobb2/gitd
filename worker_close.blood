@@ -214,6 +214,8 @@ fn left_on_keeper(rec: Record, extra: str) -> str {
 fn remove_worker(ctx: Ctx, rec: Record)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
+    let co = checkout_path(ctx, rec)
+    if std.sys.Fs.exists(co)? { make_removable(co) }
     std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec)? }?
 }
 
@@ -223,9 +225,7 @@ fn remove_locked(ctx: Ctx, rec: Record)
     let store = store_of(ctx, rec.repo)
     let co = checkout_path(ctx, rec)
     if std.sys.Fs.exists(co)? {
-        make_removable(co)
-        let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
-        let _ = git(store, ["worktree", "remove", "--force", co.clone()])?
+        let _ = git(store, ["worktree", "remove", "--force", "--force", co.clone()])?
     } else {
         let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
         let _ = git(store, ["worktree", "prune", "--expire=now"])?
