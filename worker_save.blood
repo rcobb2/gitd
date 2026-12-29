@@ -427,6 +427,8 @@ fn upload(ctx: Ctx, mut rec: Record, move snap: Snapshot, note: str, how: Upload
         rec.pushed = local.clone()
         track(store, rec, local)?
     }
+    // A save shows the checkout to be whole, whatever a close that stopped had begun.
+    if rec.state == "closing" { rec.state = "saved" }
     rec.last_saved = oid.clone()
     rec.last_state = fingerprint(snap)
     rec.note = clip(kept_note, MAX_NOTE)

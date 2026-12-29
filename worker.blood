@@ -6,6 +6,7 @@ namespace gitd.worker
 const MAX_NOTE: u64 = 16384
 const MAX_TASK: u64 = 4096
 const POLL_NS: u64 = 50_000_000u64
+const CLOSE_TRIES: u64 = 3
 const FALLBACK_DEPTH: str = "--depth=50"
 const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 const KEY_PATTERN: str = "^(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File)"

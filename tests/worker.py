@@ -728,8 +728,8 @@ def saved_refs_interrupted():
     for name, tool, pattern, body, kept, again in (
             ("before-delete", "git", delete, "kill -9 $PPID; exit 1", True, False),
             ("after-delete", "git", delete, f'{git_} "$@"; kill -9 $PPID; exit 1', False, False),
-            # `find` runs on the checkout once it is moved aside, `worktree prune` once it is deleted.
-            ("before-removal", "find", '*"chmod"*', "kill -9 $PPID; exit 1", True, True),
+            # `diff-files` looks at the checkout once it is moved aside, `worktree prune` runs once it is deleted.
+            ("before-removal", "git", '*"diff-files"*', "kill -9 $PPID; exit 1", True, True),
             ("after-removal", "git", '*"worktree prune"*', "kill -9 $PPID; exit 1", True, True)):
         w = start(A)["worker"]; head = commit_in(checkout(w), name)
         wk(A, "close", w["id"], code=-9, env=shim(name, tool, pattern, body))
@@ -983,7 +983,127 @@ def names_windows_cannot_hold():
             assert name in r.err and "Windows" in r.err and leftovers(A) == before, (verb[0], r.err, leftovers(A))
     assert not list((A / "work").glob("*/case-probe")), "a probe file was left"
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold]
+def set_record(w, **change):
+    rec = A / "work" / "proj" / f"{w['id']}.json"
+    rec.write_text(json.dumps({**json.loads(rec.read_text()), **change}))
+def interrupted(w, co, *save):
+    """`w` as a close that stopped after moving the checkout aside leaves it."""
+    wk(A, "save", w["id"], *save); set_record(w, state="closing")
+    aside = co.parent / f".{co.name}.removing"; os.rename(co, aside); return aside
+def refused_close(w, *named, flags=()):
+    r = js(wk(A, "close", w["id"], "--json", *flags, code=1)); assert not r["removed"], r
+    for n in named: assert n in r["reason"], (n, r["reason"])
+def delete_and_close(w, tree):
+    """What the refusal tells a person to do."""
+    shutil.rmtree(tree); wk(A, "close", w["id"]); assert leftovers(A) == [], leftovers(A)
+def with_submodule(co, *config):
+    sub = TMP / "submodule"
+    if not sub.exists(): git("init", "-q", sub); (sub / "f").write_text("f\n"); git("add", "f", cwd=sub); git("commit", "-qm", "f", cwd=sub)
+    git("-c", "protocol.file.allow=always", *config, "submodule", "add", "-q", sub, "sm", cwd=co); git("commit", "-qm", "sm", cwd=co)
+
+def late_writes():
+    """What appears while closing is saved by another round; what keeps appearing stops the close."""
+    def shim(name, body):
+        # `rev-parse HEAD^{tree}` is the last git run before the checkout is moved.
+        d = TMP / name; d.mkdir(); (d / "git").write_text(f'#!/bin/sh\ncase "$*" in *"^{{tree}}"*) {body};; esac\nexec {shutil.which("git")} "$@"\n'); (d / "git").chmod(0o755)
+        return {"PATH": f"{d}:{ENV['PATH']}"}
+    w = start(A)["worker"]; co = checkout(w); (co / "u").write_text("u"); git_ = shutil.which("git")
+    body = f'if [ ! -e {TMP}/once ]; then : > {TMP}/once; cd {co}; echo LATE > late; echo c > c; {git_} add c; {git_} commit -qm late; fi'
+    wk(A, "close", w["id"], env=shim("late-once", body))
+    assert not co.exists() and show(saved(w), "late") == "LATE" and show(w["branch"], "c") == "c" and leftovers(A) == []
+    w = start(A)["worker"]; co = checkout(w)
+    r = js(wk(A, "close", w["id"], "--json", code=1, env=shim("late-always", f"echo more >> {co}/shared.txt")))
+    assert not r["removed"] and "shared.txt" in r["reason"] and co.is_dir() and not (co.parent / f".{co.name}.removing").exists(), r
+    assert (co / "shared.txt").read_text().count("more") == 3
+    wk(A, "close", w["id"]); assert leftovers(A) == []
+
+def leftover_keeps_tracked():
+    """Build output and `discard.<repo>` paths may go only if they are ignored and untracked."""
+    config = (A / "config").read_text(); (A / "config").write_text(config + "discard.proj = gen/\n")
+    try:
+        w = start(A)["worker"]; co = checkout(w)
+        for f in ("build/run.sh", "dist/r", "gen/api.txt"): (co / f).parent.mkdir(); (co / f).write_text("orig\n")
+        git("add", "-A", "-f", cwd=co); git("commit", "-qm", "built", cwd=co)
+        aside = interrupted(w, co)
+        for f in ("build/run.sh", "dist/r", "gen/api.txt", "build/notes.txt"): (aside / f).write_text("EDITED\n")
+        refused_close(w, "build/run.sh", "dist/r", "gen/api.txt", "build/notes.txt")
+        set_record(w, pid=999999, pid_start=1)
+        r = js(wk(A, "reap", "--json", code=1)); assert not r[0]["removed"] and (aside / "dist" / "r").read_text() == "EDITED\n", r
+        set_record(w, pid=0, pid_start=0); delete_and_close(w, aside)
+    finally: (A / "config").write_text(config)
+
+def leftover_unreadable():
+    w = start(A)["worker"]; co = checkout(w); aside = interrupted(w, co)
+    (aside / "priv").mkdir(); (aside / "priv" / "work").write_text("w"); (aside / "priv").chmod(0)
+    try:
+        if os.access(aside / "priv", os.R_OK): raise Skip("permissions do not stop this user")
+        refused_close(w, "cannot be checked", "priv")
+    finally: (aside / "priv").chmod(0o755)
+    assert (aside / "priv" / "work").read_text() == "w"
+    delete_and_close(w, aside)
+
+def submodule_hidden_edit():
+    w = start(A)["worker"]; co = checkout(w); with_submodule(co)
+    (co / "sm" / "f").write_text("HIDDEN\n"); git("update-index", "--assume-unchanged", "f", cwd=co / "sm")
+    refused_close(w, "sm/f"); assert (co / "sm" / "f").read_text() == "HIDDEN\n"
+    git("update-index", "--no-assume-unchanged", "f", cwd=co / "sm"); git("checkout", "-q", "f", cwd=co / "sm")
+    wk(A, "close", w["id"]); assert leftovers(A) == []
+    # CRLF written by the checkout is no edit.
+    w = start(A)["worker"]; co = checkout(w); with_submodule(co, "-c", "core.autocrlf=true")
+    assert b"\r\n" in (co / "sm" / "f").read_bytes()
+    wk(A, "close", w["id"]); assert not co.exists() and leftovers(A) == []
+
+def leftover_commit():
+    w = start(A)["worker"]; co = checkout(w); aside = interrupted(w, co)
+    (aside / "t").write_text("t"); git("add", "t", cwd=aside); git("commit", "-qm", "after", cwd=aside)
+    tip = git("rev-parse", "HEAD", cwd=aside)
+    refused_close(w, f"commit {tip[:12]}")
+    delete_and_close(w, aside); assert on_keeper(tip + "^{commit}")
+
+def staged_only():
+    """A checkout a close left whole, then worked in: what is only staged counts too."""
+    w = start(A)["worker"]; co = checkout(w); (co / "u").write_text("u"); wk(A, "save", w["id"]); set_record(w, state="closing")
+    (co / "s").write_text("STAGED-ONLY"); git("add", "s", cwd=co); (co / "s").unlink(); (co / "u").unlink()
+    refused_close(w, "(staged changes)"); assert git("show", ":s", cwd=co) == "STAGED-ONLY"
+    git("reset", "-q", cwd=co); wk(A, "close", w["id"]); assert leftovers(A) == []
+
+def mount_inside():
+    """Nothing mounted below a checkout is deleted or has its permissions changed."""
+    if not shutil.which("unshare") or run("unshare", "-rm", "true", code=None).returncode: raise Skip("needs unprivileged mounts")
+    outside = TMP / "mounted"; (outside / "ro").mkdir(parents=True); (outside / "ro" / "k").write_text("k"); (outside / "ro").chmod(0o555)
+    w = start(A)["worker"]; co = checkout(w); (co / ".gitignore").write_text("*.o\ntarget/\n"); (co / "target").mkdir()
+    r = run("unshare", "-rm", "sh", "-c", f"mount --bind {outside} {co}/target && {GITD} --root {A} worker close {w['id']} --json", code=1)
+    assert "mounted at" in js(r)["reason"] and co.is_dir(), r.out
+    assert (outside / "ro" / "k").read_text() == "k" and (outside / "ro").stat().st_mode & 0o777 == 0o555
+    (outside / "ro").chmod(0o755); wk(A, "close", w["id"]); assert leftovers(A) == []
+
+def interrupted_submodule_close():
+    for partly in (False, True):
+        w = start(A)["worker"]; co = checkout(w); with_submodule(co); aside = interrupted(w, co)
+        if partly: (aside / "sm" / ".git").unlink()
+        wk(A, "close", w["id"]); assert not aside.exists() and leftovers(A) == [], leftovers(A)
+
+def leftover_discard_ignored():
+    w = start(A)["worker"]; co = checkout(w); (co / ".gitignore").write_text("*.o\n*.local\n"); (co / "x.local").write_text("x")
+    aside = interrupted(w, co); refused_close(w, "x.local")
+    wk(A, "close", w["id"], "--discard-ignored"); assert not aside.exists() and leftovers(A) == []
+    # A removal that already took the `.gitignore`: the rules are the snapshot's.
+    w = start(A)["worker"]; co = checkout(w); (co / ".gitignore").write_text("build/\n"); (co / "build").mkdir(); (co / "build" / "out").write_text("o")
+    aside = interrupted(w, co); (aside / ".gitignore").unlink()
+    wk(A, "close", w["id"]); assert not aside.exists() and leftovers(A) == []
+
+def closing_state_after_save():
+    w = start(A)["worker"]; co = checkout(w); (co / "u").write_text("u"); wk(A, "save", w["id"])
+    set_record(w, state="closing"); (co / "more").write_text("MORE"); wk(A, "save", w["id"])
+    assert ps(A)[0]["state"] == "saved", ps(A)
+    set_record(w, state="closing"); (co / "newer").write_text("NEWER")
+    r = js(wk(A, "resume", "proj", w["id"], "--json"))["resumed"]["worker"]
+    assert (checkout(r) / "newer").read_text() == "NEWER"
+    (co / "u").unlink(); wk(A, "save", w["id"])
+    for x in (w, r): wk(A, "close", x["id"])
+    assert leftovers(A) == []
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 ONLY_ON_WINDOWS = {batch_agents, names_windows_cannot_hold}
@@ -992,6 +1112,7 @@ NOT_ON_WINDOWS = {
     killed_git: "shims `git` with a sh script and signals it", written_while_closing: "shims `git` with a sh script",
     saved_refs_interrupted: "shims `git` with a sh script", removal: "needs Unix permissions",
     stale_shallow_lock: "a stale lock is not removed on Windows", add_fails: "needs `ulimit -f`",
+    late_writes: "shims `git` with a sh script", leftover_unreadable: "needs Unix permissions", mount_inside: "needs Linux mounts",
 }
 passed, failed, skipped = 0, [], []
 try:

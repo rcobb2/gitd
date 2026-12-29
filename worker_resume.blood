@@ -285,7 +285,8 @@ pub fn resume(ctx: Ctx, repo: str, from: str) -> ResumeResult
         let local = read_record(record_path(ctx, name, id))?
         if alive(local) { fail refused("worker $id is still running here") }
         // A half-removed checkout has nothing newer than what the keeper was checked to hold.
-        if local.state != "closing" && std.sys.Fs.exists(checkout_path(ctx, local))? {
+        let co = checkout_path(ctx, local)
+        if std.sys.Fs.exists(co)? && !(local.state == "closing" && cut_short(co, local)?) {
             let _ = save(ctx, id, local.note, SaveOpts {})?
         }
     }
