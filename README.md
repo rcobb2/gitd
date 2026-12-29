@@ -19,7 +19,8 @@ A decentralized Git server for a small crew of machines and coding agents, writt
 
 ## Try it
 
-You need Linux, a recent `git` (developed against 2.56.1) and Blood 0.0.25. Secrets also need `age` and `ssh-keygen`.
+You need Linux (for Mac and Windows see below), a recent `git` (developed against 2.56.1) and Blood 0.0.25.
+Secrets also need `age` and `ssh-keygen`.
 
 ```sh
 blood build -o gitd
@@ -93,7 +94,7 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 
 ## Limits
 
-- Linux only, SHA-1 repos only, no Git LFS, no web interface, no `push --atomic`.
+- The keeper runs on Linux only. SHA-1 repos only, no Git LFS, no web interface, no `push --atomic`.
 - Objects up to 128 MiB. Workers support submodules only partly and refuse sparse checkouts.
 - Checkouts, sync transport and publishing use your installed `git`. Serving clones, fetches and pushes is all Blood.
 - Do not run `git gc` or `git repack -d` by hand in a keeper's repo while gitd is running; it maintains them itself.
@@ -102,6 +103,25 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 - Every approved machine is fully trusted with secrets.
 - Back up a keeper with `gitd serve` stopped, or from a filesystem snapshot. A plain copy of a running one can
   catch a branch before its commits. A second keeper protects against a lost disk, not a mistaken deletion.
+
+## Mac and Windows
+
+A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Linux. Build natively with
+`blood build -o gitd` (on Windows this needs Clang 16 or newer besides the Visual Studio build tools). Set
+`node = NAME` in `<root>/config` unless `tailscale` is on `PATH`; `<root>` is `~/.gitd`, or `%USERPROFILE%\.gitd`.
+Tested with git 2.39.5 on a Mac and 2.49 on Windows.
+
+- **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too, but its tests have
+  not been run there for lack of `age`.
+- **Refused:** `serve`, `sync`, `publish` and `setup`. On Windows also `secret`, and running a command with
+  `--secret` or `--json`.
+- **Names differing only in case:** `start`, `open` and `resume` make no checkout of a commit that has both.
+- **Line endings:** gitd saves files byte for byte, whatever `core.autocrlf` says. With `autocrlf=true` (the Windows
+  default) a resumed checkout can therefore show files as modified that differ only in line endings.
+- **Windows:** a directory that a program is working in cannot be deleted, so leave a checkout before closing it;
+  if your shell is still inside, gitd says to delete what is left and close again. A `shallow.lock` left by a crashed git has to be removed by hand. A symbolic link or the
+  executable bit of a file not yet committed does not survive a `resume` there. Closing the console window
+  gives gitd only a few seconds, so what was done since the last automatic save stays in the checkout for `reap`.
 
 ## Working on gitd
 
