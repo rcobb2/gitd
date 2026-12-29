@@ -188,6 +188,7 @@ def one_round_per_peer():
             host = urlsplit(self.path).netloc
             if "/_gitd/repos" in self.path:
                 self.send_response(200)
+                self.send_header("X-Gitd-Keeper", host.split(".")[0])
                 self.end_headers()
                 self.wfile.write(b"one\ntwo\nthree\n" if host.startswith("yy.") else b"")
                 return
