@@ -972,6 +972,30 @@ def maintenance_reports_damage():
 
     wait(reported, 35)
     assert b.ref("refs/heads/torn") == missing and b.ref("refs/heads/orphan") == orphan
+    b.stop()
+    (bare / "refs/heads/torn").unlink()
+    (bare / "refs/heads/orphan").unlink()
+    git("repack", "-d", "-l", "-q", "--cruft", cwd=bare)
+    git("prune-packed", cwd=bare)
+    b.start()
+    wait(lambda: not json.loads(b.cli("sync", "status", "--json"))["maintenance"], 30)
+
+
+def ages_out_fetch_temporaries():
+    a, b, _ = pair("fetch-leftovers")
+    b.stop()
+    pack_dir = b.bare() / "objects/pack"
+    stale = pack_dir / "tmp_pack_old"
+    recent = pack_dir / "tmp_pack_recent"
+    other = pack_dir / "tmp_other"
+    aged = time.time() - 9 * 3600
+    for path in (stale, recent, other):
+        path.touch()
+    for path in (stale, other):
+        os.utime(path, (aged, aged))
+    b.start()
+    wait(lambda: not stale.exists(), 25)
+    assert recent.exists() and other.exists()
 
 
 def long_fetch_keeps_moving():
@@ -1061,7 +1085,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
              damaged_new_branch, damaged_moved_branch, damaged_history, damaged_empty_ref, damaged_tag,
              damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage,
-             replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage,
+             replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage, ages_out_fetch_temporaries,
              long_fetch_keeps_moving, stalled_fetch_is_cancellable]
 
 ran = 0

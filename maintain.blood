@@ -17,8 +17,12 @@ priv const FIRST_SCAN: u64 = 10 * SECOND
 priv const SCAN_PERIOD: u64 = 60 * SECOND
 // After a run that failed, or left the repository still over a limit.
 priv const RETRY_PERIOD: u64 = 3600 * SECOND
+priv const ERROR_RETRY_PERIOD: u64 = 300 * SECOND
 priv const RUN_TIMEOUT: u64 = 6 * 3600 * SECOND
 priv const STALE_TEMPORARY_NS: i64 = 86_400_000_000_000
+// Git gives fetch leftovers and repack temporaries the same prefix. This
+// exceeds both supervised runtimes; a fetch cannot safely unlink by name.
+priv const STALE_PACK_TEMPORARY_NS: i64 = 8 * 3600 * 1_000_000_000
 priv const PROBLEM_FILE: str = "maintenance-error"
 
 @derive(std.Json)
@@ -64,8 +68,12 @@ priv fn drop_temporaries(packs: str) needs { std.sys.Fs, std.sys.Clock } fails {
     for n in entries(packs)? {
         if !n.starts_with("tmp_") && !n.starts_with(".tmp-") { continue }
         let path = "$packs/$n"
+        let age = if n.starts_with("tmp_pack_") { STALE_PACK_TEMPORARY_NS } else { STALE_TEMPORARY_NS }
         // Another process may finish with it meanwhile.
-        try { if now - std.sys.Fs.stat(path)?.modified.ns > STALE_TEMPORARY_NS { std.sys.Fs.remove(path)? } } catch {
+        try {
+            let st = std.sys.Fs.stat(path)?
+            if st.kind is .File && now - st.modified.ns > age { std.sys.Fs.remove(path)? }
+        } catch {
             std.sys.IoError { kind: .NotFound, .. } => {},
             _ => ?,
         }
@@ -104,20 +112,25 @@ priv fn pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64
     for repo in repos {
         if stopping(stop) { return }
         let dir = repo.common_dir.clone()
-        if std.sys.Clock.now() < (resting.get_cloned(dir) ?? 0) || !due(repo)? || pushing(repo)? { continue }
-        let _ = std.sys.Stdio.eprintln("gitd: maintaining $dir")
+        // A cancelled fetch can leave a temporary even in a nearly empty repo.
         drop_temporaries(repo.packs_dir())?
+        let status = "$dir/gitd/$PROBLEM_FILE"
+        let reported = std.sys.Fs.exists(status)?
+        if std.sys.Clock.now() < (resting.get_cloned(dir) ?? 0) || (!reported && !due(repo)?) || pushing(repo)? { continue }
+        let _ = std.sys.Stdio.eprintln("gitd: maintaining $dir")
         let out = gitd.gitcmd.exec_background(dir, repack(), env, RUN_TIMEOUT, 65536, stop)?
         if stopping(stop) { return }
-        let status = "$dir/gitd/$PROBLEM_FILE"
         if out.code != 0 {
             let reason = if out.stderr.trim().is_empty() { "git repack exited ${out.code}" } else { out.stderr.trim() }
             let _ = std.sys.Stdio.eprintln("gitd: maintenance of $dir failed: $reason")
             let found: Option<Vec<str>> = try damaged_refs(repo, stop)
             if stopping(stop) { return }
             std.sys.Fs.write_atomic(status, std.json.encode(Problem { reason: reason.clone(), refs: found ?? [] }))?
-        } else if std.sys.Fs.exists(status)? { std.sys.Fs.remove(status)? }
-        if out.code != 0 || due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
+            resting.insert(dir.clone(), std.sys.Clock.now() + ERROR_RETRY_PERIOD)
+        } else {
+            if reported { std.sys.Fs.remove(status)? }
+            if due(repo)? { resting.insert(dir.clone(), std.sys.Clock.now() + RETRY_PERIOD) }
+        }
     }
 }
 

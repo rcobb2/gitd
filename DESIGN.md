@@ -193,6 +193,9 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   that cache; damage behind an otherwise intact anchor may take up to the hourly recheck to detect.
   Fetch advertisements omit known damaged refs, while push advertisements include readable ref
   OIDs so a client can force-replace or delete a ref with a missing object.
+  Push connectivity checks do not trust missing objects or tips marked damaged, even when a
+  tracking, tip, or kept ref points to the same object. A push carrying the missing history
+  can pass the normal connectivity check using its staged objects.
 - After a Git fetch fails, check local ref files and object headers and retry once with
   `fetch.hideRefs` (Git 2.42+). Over 200 damaged refs, hide all `refs/` from the connectivity check.
   The retry itself removes no refs. An unreadable peer tracking destination cannot be updated by
@@ -211,7 +214,12 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   `git -C <bare-repo> -c fetch.hideRefs=refs/ fetch --refetch --no-tags --no-write-fetch-head <healthy-peer-url> <oid>`.
   For an unreadable ref file itself, restore a valid ref file on the keeper before retrying.
 - `gitd sync status` includes the last failed repack and the damaged refs found when it failed,
-  including missing ancestors. A successful repack clears that report.
+  including missing ancestors. An outstanding error triggers another check after five minutes
+  (or on the first maintenance pass after restart), even if a manual repack brought usage
+  below the usual thresholds. A successful repack clears the report.
+- Stock Git's `tmp_pack_*` names don't identify the owning fetch or repack. Maintenance ages
+  them out after eight hours even in repos below the pack/loose-object thresholds. This grace
+  period exceeds gitd's fetch and repack limits; there is no removal on fetch exit.
 - Under the repository lock, capture edits against the last applied view before merging. Anchor complete
   tips and save a durable journal before changing refs by compare-and-swap, keeping replaced tips under
   `refs/gitd/kept/`. Replay records racing edits against the pre-merge state. The durable state blob and
@@ -230,8 +238,11 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
 - Peer repository fetches (including repair) allow up to two hours and abort after five minutes
   below one byte per second. The upload side queues and spools a pack before sending bytes; it
   does not send keepalives during preparation. Advertisements, control calls, and secret fetches
-  keep their short limits. Other repositories and secrets from the same peer wait for its round
-  to advance; pushes, local capture, and other peers proceed independently. Shutdown and peer
+  keep their short limits. Other repositories from the same peer wait for its round to advance.
+  Pushes, local capture, and other peers proceed independently. Secrets are tried before the
+  repository fetches and also have independent per-peer polling and notifications, including
+  revocations. A per-peer lock covers secret staging and import; the secret store serializes
+  imports from different peers. Shutdown and peer
   removal or URL changes cancel an in-flight repository fetch. Configured peers are checked
   once a second; discovered peers change on the next successful tailnet scan.
 
