@@ -11,7 +11,7 @@ priv const PUSH_PACK_LIMIT: u64 = gitd.objread.MAX_PACKS - 64
 
 /// Who may change what. Asked once per ref, before any pack data is read.
 pub service Policy {
-    fn rejection(name: str, is_delete: bool) -> Option<str>
+    fn rejection(name: str, is_delete: bool, first: bool) -> Option<str>
     fn protect_default() -> bool
 }
 
@@ -159,7 +159,7 @@ pub fn serve(repo: git.Repo, now: i64, keeper_lane: Option<str> = .None, root: s
     let changed = if keeper_lane is .Some(path) {
         // Pack ingestion can wait on the network. Only lock the ref commit,
         // and never let it run ahead of an unfinished sync journal.
-        let lane = std.sys.Fs.lock_path(path)?
+        let lane = gitd.sync.settled_lane(repo, path)?
         defer std.sys.Fs.Lock.release(move lane)
         if gitd.sync.journal_pending(repo)? {
             // A per-ref report, so the reason reaches a client that asked for side bands.
@@ -239,7 +239,8 @@ priv fn check(head: str, updates: Vec<gitd.refs.Update>) -> Vec<Option<str>> nee
         let is_delete = u.new.is_zero()
         let why: Option<str> = if !gitd.refs.valid_ref_name(u.name) { .Some("invalid ref name") }
             else if !seen.insert(u.name.clone()) { .Some("ref listed twice") }
-            else if Policy.rejection(u.name, is_delete) is .Some(reason) { .Some(reason) }
+            // The first push of the default branch: were it there already, the compare-and-swap would refuse it.
+            else if Policy.rejection(u.name, is_delete, u.name == head && u.old.is_zero() && !is_delete) is .Some(reason) { .Some(reason) }
             else if is_delete && u.name == head { .Some("cannot delete the default branch; use another branch for your work") }
             else { .None }
         out.push(why)

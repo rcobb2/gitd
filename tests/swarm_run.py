@@ -489,6 +489,11 @@ def lists(w):
     text = s.cmd("status", s.name).stdout
     assert "4 done" in text and "--all" in text and "#412" not in text, text
     assert "#412" in s.cmd("status", s.name, "--all").stdout
+    # Agents have nothing to start from in an empty repository.
+    for want in ("the keeper has no repository empty", "push a first commit"):
+        r = w.run(w.binary, "--root", w.root, "swarm", "run", "empty", s.list, "--agents", "1", "--", w.agent, "{task}", env=s.env, code=1)
+        assert want in r.stderr, r.stderr
+        w.run(w.binary, "--root", w.keeper, "init", "empty", code=None)
     # Two lists of one name are two swarms.
     (w.tmp / "one").mkdir()
     (w.tmp / "two").mkdir()

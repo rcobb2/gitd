@@ -74,7 +74,7 @@ priv fn local_host(req: gitd.httpd.Request) -> bool {
 priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str, site: Site): gitd.receive.Policy {
     fn protect_default() -> bool { !(site.door == .Local && site.unsafe_push.contains(repo)) }
 
-    fn rejection(name: str, is_delete: bool) -> Option<str> {
+    fn rejection(name: str, is_delete: bool, first: bool) -> Option<str> {
         let low = std.text.ascii_lower_str(name)
         let denied: Option<str> = .Some("not allowed for this machine")
         if low == "refs/gitd" || low.starts_with("refs/gitd/") { return denied }
@@ -83,7 +83,7 @@ priv layer CallerPolicy(caller: gitd.tailnet.Caller, repo: str, site: Site): git
         }
         if !gitd.tailnet.may_update(caller, repo, name, is_delete, true) { return denied }
         // Worker branches stay open, or a rule like `*` would stop workers from saving their work.
-        if name.starts_with("refs/heads/") && !name.starts_with("refs/heads/agent/") && !(site.door == .Local && site.unsafe_push.contains(repo)) {
+        if name.starts_with("refs/heads/") && !name.starts_with("refs/heads/agent/") && !first && !(site.door == .Local && site.unsafe_push.contains(repo)) {
             let branch = name[11..name.len()]
             for rule in site.protect {
                 if rule.repo != repo && rule.repo != "*" { continue }
