@@ -395,6 +395,10 @@ test "want tags, trees and blobs with blob:none; reject broken push edges" {
         defer store.close()
         for oid in [bad_tree, wrong, malformed, broken] { assert !connected(repo, mut store, [oid], [blob])? }
         assert connected(repo, mut store, [tip], [commits[10]])?
+        // More known tips than are looked at: the check takes longer, it does not fail.
+        let many: Vec<git.Oid> = [commits[10]]
+        for i in 0..100_001 { many.push(git.Oid.from_hex(std.bytes.of_str("${1_000_000_000 + i}000000000000000000000000000000").view_of())?) }
+        assert connected(repo, mut store, [tip], many)?
         for want in [tip, tree, tag, blob] {
             let p = plan(repo, mut store, Want { wants: [want], blob_none: true })?
             let expected = oid_set(git_ok(dir, ["rev-list", "--objects", "--filter=blob:none", want.to_hex()])?)?

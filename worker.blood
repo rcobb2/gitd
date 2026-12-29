@@ -583,7 +583,8 @@ fn ensure_store(ctx: Ctx, repo: str) -> str
     let store = store_of(ctx, repo)
     if !std.sys.Fs.exists("$store/HEAD")? {
         // Built aside and renamed so that a crash never leaves a half-made store in place.
-        let tmp = "$dir/store.tmp"
+        // The dot keeps it clear of the directory of a repository `$repo/<name>`, whose workers live there.
+        let tmp = "$dir/.store.tmp"
         if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
         let _ = git(dir, ["init", "--quiet", "--bare", "--object-format=sha1", tmp.clone()])?
         let _ = git(tmp, ["config", "core.logAllRefUpdates", "true"])?

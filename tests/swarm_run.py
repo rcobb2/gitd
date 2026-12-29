@@ -26,14 +26,18 @@ case $what in
   work) step 1; step 2; git push -q ;;
   steady) step 1 1; step 2 1.5; git push -q ;;
   slow) step 1 0.3; step 2 0.3; step 3 0.3 ;;
-  long) step 1; echo loose > loose; sleep 4; step 2 ;;
+  long) step 1; echo loose > loose; sleep 4; git add loose; step 2 ;;
   nothing) : ;;
+  forgets) # The fix it was asked for is there, but not in the commit.
+    step 1; if first; then echo ok > ok; exit 0; fi
+    echo "$GITD_LAST_ERROR" | grep -q "^?? ok" || exit 97; git add ok; step 2 ;;
+  careless) step 1; echo ok > ok ;;
   once) step 1; if first; then echo loose > loose; exit 3; fi
     [ "$(cat loose)" = loose ] && [ "$GITD_LAST_ERROR" = "exit status 3" ] || exit 93; git add loose; step 2 ;;
   always) step 1; exit 4 ;;
   killed) step 1; if first; then kill -9 $$; fi; echo "$GITD_LAST_ERROR" | grep -q "signal 9" || exit 94; step 2 ;;
   hang) step 1; echo loose > loose; if first; then sleep 1000 & echo $! > "$LEDGER/$name.child"; wait; fi
-    [ -e loose ] || exit 95; step 2 ;;
+    [ -e loose ] || exit 95; git add loose; step 2 ;;
   stubborn) step 1; if first; then trap '' TERM; while :; do sleep 1; done; fi; step 2 ;;
   unchecked) step 1; first || { echo "$GITD_LAST_ERROR" | grep -q "no ok file" || exit 96; echo ok > ok; git add ok; step 2; } ;;
   secret) echo "the value is $TOKEN"; step 1 ;;
@@ -59,7 +63,8 @@ case $what in
     fi ;;
   parent) kill $PPID; sleep 30 ;;
   late) step 1; if first; then exec > /dev/null 2>&1; trap 'step 2; echo loose > loose; exit 0' TERM; while :; do sleep 0.1; done; fi
-    git log --format=%s | grep -qx "$name step 2" && [ -e loose ] || exit 98 ;;
+    git log --format=%s | grep -qx "$name step 2" && [ -e loose ] || exit 98
+    git add loose; git commit -qm loose ;;
   conflict) # Dies in the middle of a rebase or merge that has a conflict, half of it resolved.
     # Workers of one repository share their branch names, so this one has the task in it.
     if first; then
@@ -299,6 +304,14 @@ def failures(w):
 
 
 def checks(w):
+    # Only what is committed gets landed, so a check that passes on the rest proves nothing.
+    s = Swarm(w, "forgets", ["f forgets", "g careless"])
+    r = s.run("--check", "[ -e ok ]", code=1)
+    t = s.tasks()
+    assert (t["f"]["state"], t["f"]["attempt"], t["g"]["state"], t["g"]["attempt"]) == ("done", 2, "failed", 2), r.stdout
+    assert "?? ok" in t["g"]["error"], t["g"]
+    s.steps("f", 2)
+    s.clean()
     s = Swarm(w, "checks", ["good unchecked"])
     s.run("--check", "[ -e ok ] || { echo no ok file; exit 5; }")
     t = s.tasks()["good"]
@@ -489,6 +502,14 @@ def lists(w):
     text = s.cmd("status", s.name).stdout
     assert "4 done" in text and "--all" in text and "#412" not in text, text
     assert "#412" in s.cmd("status", s.name, "--all").stdout
+    # A task file that changed after its task was done is a new task. Another check is only pointed out.
+    brief = w.tmp / "brief.md"
+    brief.write_text("p work\n")
+    s = Swarm(w, "briefs", ["@brief.md"])
+    s.run()
+    brief.write_text("q work\n")
+    assert "1 done, 0 failed" in s.run().stdout and [n for n, _, _ in s.starts()] == ["p", "q"]
+    assert "1 of the done tasks passed a different check" in s.run("--check", "true").stdout and len(s.starts()) == 2
     # Agents have nothing to start from in an empty repository.
     for want in ("the keeper has no repository empty", "push a first commit"):
         r = w.run(w.binary, "--root", w.root, "swarm", "run", "empty", s.list, "--agents", "1", "--", w.agent, "{task}", env=s.env, code=1)

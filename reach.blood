@@ -480,7 +480,11 @@ pub fn connected(_repo: git.Repo, mut store: gitd.objread.Store, new_tips: Vec<g
     needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
     let key = walk_key()?
     let trusted: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
-    add_ids(mut trusted, old_tips)?
+    // Only shortcuts, so leaving some out is safe. The names of kept refs sort first and matter least.
+    for i in 0..old_tips.len() {
+        if trusted.len() >= MAX_INPUTS { break }
+        trusted.insert(Key { oid: old_tips[old_tips.len() - 1 - i] }, true)
+    }
     let cuts: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
     let stop: std.SecureMap<Key, git.ObjectKind> = std.SecureMap.with_key(key)
     let walk = Walk { seen: std.SecureMap.with_key(key) }

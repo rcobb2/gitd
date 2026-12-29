@@ -138,6 +138,13 @@ class Trial:
         ahead = self.git("commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "ahead", cwd=seed)
         self.git("push", guarded, f"{ahead}:main", cwd=seed, error="protected branch")
         self.git("push", self.url, "HEAD:locked", cwd=seed, error="gitd land")
+        # A repository may have the name of something gitd keeps in another one's directory.
+        self.gitd("init", "guarded/store.tmp")
+        self.git("push", "-q", f"{guarded}/store.tmp", f"{base}:refs/heads/main", cwd=seed)
+        here = Path(self.gitd("worker", "start", "guarded/store.tmp").splitlines()[-1])
+        (here / "precious").write_text("not saved yet")
+        self.gitd("worker", "start", "guarded")
+        assert (here / "precious").read_text() == "not saved yet"
         self.git("push", "-q", self.url, "HEAD:topic", cwd=seed)
         self.gitd("land", "project", "topic", "--onto", "release/new", error="there is no branch")
         self.gitd("land", "project", "topic", "--onto", "release/new", "--create")
