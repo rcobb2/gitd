@@ -1,0 +1,40 @@
+namespace gitd.swarm
+
+test "a list is its lines, each once" {
+    assert parse_list("# plan\n\n  fix a \nfix b\r\n#x\nfix a\n@b.md") == ["fix a", "fix b", "@b.md"]
+}
+
+test "df's answer survives a file system name with spaces" {
+    let head = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+    assert parse_df("$head/dev/sda2 976101376 782000000 189000000  81% /home\n") == .Some(189_000_000 * 1024)
+    assert parse_df("${head}map auto home 0 0 7 100% /System/Volumes/x\n") == .Some(7 * 1024)
+    assert parse_df("df: nope\n").is_none()
+}
+
+test "waits double up to a limit" {
+    assert backoff(30, 0) == 30 && backoff(30, 2) == 120 && backoff(30, 60) == MAX_WAIT_SECS && backoff(0, 9) == 0
+}
+
+test "only a whole argument is replaced by the task" {
+    assert with_task(["agent", "-p", "{task}", "x{task}"], "a; b") == ["agent", "-p", "a; b", "x{task}"]
+}
+
+test "an attempt has one claim" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("claim")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        std.sys.Fs.make_dir_all(t.join("attempts"))?
+        let c = Claim { pid: 1, start: 2, worker: "w", branch: "b", base: "", at: 3 }
+        assert claim(t.path(), 1, 1, c)?
+        assert !claim(t.path(), 1, 1, Claim { pid: 9, start: 9, worker: "", branch: "", base: "", at: 0 })?
+        assert claim(t.path(), 1, 2, c)?
+        let kept = read_claim(t.path(), 1, 1)?
+        assert kept is .Some(k) && k.pid == 1 && k.worker == "w"
+    }
+}
+
+test "durations and sizes" {
+    assert gitd.cli_swarm.duration("90") == .Some(90) && gitd.cli_swarm.duration("2h") == .Some(7200) && gitd.cli_swarm.duration("0") == .Some(0)
+    assert gitd.cli_swarm.duration("2d").is_none() && gitd.cli_swarm.duration("").is_none() && gitd.cli_swarm.duration("-1s").is_none()
+    assert gitd.cli_swarm.size("2G") == .Some(2_147_483_648) && gitd.cli_swarm.size("1.5G").is_none()
+}

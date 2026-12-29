@@ -553,3 +553,14 @@ test "only the final paragraph of a snapshot message is trusted" {
     assert parse_snapshot("tree x\n\nhello\n\nworld").is_none()
     assert printable("a\u{1b}[31mb\u{9b}c\r\n") == "a[31mbc\n"
 }
+
+test "discard patterns cover what they say and nothing beside it" {
+    let patterns: Vec<str> = ["trunk/Build/", "*.pak", "cache/", "gen/*.cs"]
+    for path in ["trunk/Build/", "trunk/Build/a/b", "x/y.pak", "y.pak", "x.pak/", "x.pak/inner", "a/cache/", "cache/z", "gen/a.cs"] {
+        assert discardable(path, patterns)
+    }
+    for path in ["trunk/", "Build/", "x/trunk/Build/", "trunk/Build", "trunk/Builds/", "cache", "gen/a/b.cs", "gen/", "y.pak2", ".env"] {
+        assert !discardable(path, patterns)
+    }
+    assert !discardable("a", [])
+}

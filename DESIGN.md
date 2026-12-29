@@ -166,6 +166,7 @@ running `git gc` by hand while the server is stopped. A repository with a push r
 is left for later, SIGTERM kills the run, and one that fails or stays over a limit rests for an hour.
 
 ### Commands
+`gitd skill` prints `skill.blood`, the source of `skills/gitd/SKILL.md`; a test keeps the two the same.
 Each area has `cli_<area>.blood` (namespace `gitd.cli_<area>`) exporting
 `pub fn command(root: str, words: Vec<str>) -> u8 needs {...}`; `words` excludes the verb, keeps `--` and what
 follows, and `help` prints usage. `main.blood` only dispatches. `--json` prints one JSON value on stdout and
@@ -284,8 +285,63 @@ is localhost when `role = keeper`, else the first `peer` that answers for the re
 - Autosaves are a helper process (`gitd worker autosave`), not a thread; they upload the snapshot, never the branch.
 - A worker is the checkout holding the current directory, else `$GITD_WORKER`.
 - Results are `<commit>/<name>/<worker>.json` on `agent/<machine>/_results`; the machine comes from the branch.
+- `start --branch` creates the branch on the keeper first, with a lease on its absence: only the keeper can say whether
+  a name is free and may be pushed. From then on it is a worker on a shared branch, as after `open`.
+- `discard.<repo>` adds to what closing treats as build output. It is matched against what `git status` calls ignored,
+  so tracked and untracked files are never affected.
 - After a clean close the snapshot is deleted and the work lives only in its branch; if someone force-pushes or
   deletes that branch, the old tip is kept for 30 days like any other.
+
+### swarm
+Keeps N agents working through a list on one machine. It has no way of its own to run, save or recover: an attempt is
+`gitd worker start|resume --json … -- gitd swarm exec … -- cmd`, in its own session. Processes, outermost first:
+
+- The **supervisor** (`swarm_run`) only decides what runs next. One per swarm, held by a lock.
+- The **runner** is the ordinary `gitd worker`: autosave, secrets and their masking, save and close.
+- **exec** (`swarm_exec`) is the worker's command: time limit, log limit, check, `gitd result`, outcome.
+- The **agent** leads its own process group and has no stdin. When it ends, for whatever reason, the rest of its group
+  is ended too. A child that starts a session of its own escapes this.
+
+```
+<root>/swarm/<name>/
+    swarm.json                 repository, supervisor's process, why it is paused
+    swarm.lock, stop, stop-now
+    tasks/<n>.json             state of a task; written only by the supervisor
+    attempts/<n>.<a>.claim     exec's process and worker; made once, by a hard link
+    attempts/<n>.<a>.agent     the agent's process, written by the process that becomes it
+    attempts/<n>.<a>.outcome   how agent and check ended; written by exec
+    attempts/<n>.<a>.result    what `worker --json` printed: whether it closed, and why not
+    logs/<n>.<a>.log           first 16 MiB and last 256 KiB of output, masked by the runner
+```
+
+A task is its line in the list; its number stays the same when the list changes.
+
+| State | Meaning |
+|---|---|
+| queued | to be started, or resumed from its last worker after `not_before` |
+| running | an attempt was started; whether it still runs is read from its processes |
+| closing | the agent is done, the checkout could not be closed; only closing is tried again, five times |
+| done | agent exited 0, check passed, worker closed |
+| failed | more failures than `--retries`; a later run allowing more takes it up again |
+
+**Crash rules.** `tasks/<n>.json` says `running` before anything is spawned. An agent runs only under its exec's
+claim, and an attempt may be written off only by whoever holds its claim, so a supervisor that finds none takes it
+and a late exec then does nothing. That is what makes a second agent on one task impossible.
+
+- Supervisor killed: attempts go on to the end by themselves, limits and closing included. The next run waits for
+  those alive and reads the files of those that ended. `stop --now` works without a supervisor, as exec looks for the file.
+- Runner killed: the agent goes on; the supervisor closes the worker afterwards.
+- Exec killed: nobody can learn the agent's exit status, so the supervisor ends the agent, closes and resumes. What it
+  writes between that worker's last snapshot and its end is lost. With no supervisor either, it runs until the next `run`.
+- Attempts cut off like this, or by a reboot, cost no retry up to five times per task.
+- Ctrl-C and SIGTERM: the first starts nothing new, the second also ends the agents. SIGHUP is ignored.
+
+**Pause.** Three different tasks in a row failing within 10 seconds, or not starting at all, are taken for a broken
+setup. They get their retries back, and one task at a time is tried after `--wait`, doubling. An agent that outlives
+10 seconds or succeeds ends the pause; after six tries the run ends with exit status 3.
+
+**Disk.** Before each start `df` is asked for the space at the root (`--min-free`). State that cannot be written is
+kept in memory and tried again. A run told to stop does not wait for that, and the next one sees it as a crash.
 
 ### secret
 Named values handed to commands as environment variables, never written in the clear. `age` encrypts and

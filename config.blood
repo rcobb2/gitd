@@ -24,6 +24,12 @@ pub struct Protection {
     pub branches: Vec<str>,
 }
 
+/// Ignored paths of a repository that closing a worker may throw away.
+pub struct Discard {
+    pub repo: str,
+    pub paths: Vec<str>,
+}
+
 pub struct Config {
     /// Lowercased. `.None` means: use this machine's tailnet name.
     pub node: Option<str>,
@@ -38,6 +44,7 @@ pub struct Config {
     pub remote: Vec<Raw>,
     pub protect: Vec<Protection>,
     pub unsafe_push: Vec<str>,
+    pub discard: Vec<Discard>,
 }
 
 pub fn defaults() -> Config {
@@ -52,6 +59,7 @@ pub fn defaults() -> Config {
         remote: Vec.new(),
         protect: Vec.new(),
         unsafe_push: Vec.new(),
+        discard: Vec.new(),
     }
 }
 
@@ -170,6 +178,18 @@ priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error }
             branches.push(pattern.clone())
         }
         c.protect.push(Protection { repo, branches })
+    } else if key.starts_with("discard.") {
+        let repo = key[8..key.len()].clone()
+        if !gitd.repo.valid_name(repo) { fail bad(line, "invalid discard repository") }
+        let paths: Vec<str> = []
+        for entry in value.split(",") {
+            let path = entry.trim()
+            if !valid_discard(path) {
+                fail bad(line, "discard expects paths in the repository such as `out/Build/` or `*.o`")
+            }
+            paths.push(path)
+        }
+        c.discard.push(Discard { repo, paths })
     } else if key.starts_with("unsafe-push.") {
         let repo = key[12..key.len()].clone()
         if !gitd.repo.valid_name(repo) || value != "yes" {
@@ -179,6 +199,18 @@ priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error }
     } else {
         fail bad(line, "unknown key `$key`")
     }
+}
+
+// A pattern of nothing but `*` would throw away every ignored file, `.env` included.
+priv fn valid_discard(path: str) -> bool {
+    let named = false
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() && (i == 0 || i + 1 < parts.len()) { return false }
+        if parts[i] == "." || parts[i] == ".." { return false }
+        if !parts[i].replace("*", "").is_empty() { named = true }
+    }
+    named
 }
 
 priv fn port(value: str, line: u64) -> u16 fails { gitd.Error } {
