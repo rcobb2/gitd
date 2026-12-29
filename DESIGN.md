@@ -227,6 +227,13 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
 - Pushes and secret changes wake sync; periodic rounds still run every 30 seconds. A repository error
   backs off that repository on that peer. Push notifications bypass backoff. `sync status` includes
   `running`, `held`, and pending local captures (`blocked`).
+- Peer repository fetches (including repair) allow up to two hours and abort after five minutes
+  below one byte per second. The upload side queues and spools a pack before sending bytes; it
+  does not send keepalives during preparation. Advertisements, control calls, and secret fetches
+  keep their short limits. Other repositories and secrets from the same peer wait for its round
+  to advance; pushes, local capture, and other peers proceed independently. Shutdown and peer
+  removal or URL changes cancel an in-flight repository fetch. Configured peers are checked
+  once a second; discovered peers change on the next successful tailnet scan.
 
 ### publish (keepers)
 Sends chosen branches/tags to an external remote with the installed git, never forcing, only on an explicit command.

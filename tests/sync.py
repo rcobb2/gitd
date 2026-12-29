@@ -105,6 +105,7 @@ class Proxy(http.server.ThreadingHTTPServer):
         self.refused_repo = ""
         self.refused_count = 0
         self.entered = threading.Event()
+        self.disconnected = threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -181,6 +182,28 @@ class Forward(http.server.BaseHTTPRequestHandler):
                 self.send_header("X-Gitd-Keeper", keeper)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
+            if data.startswith(b"000dpackfile\n"):
+                if self.server.mode == "pack-stall":
+                    self.server.entered.set()
+                    self.connection.settimeout(0.1)
+                    while self.server.mode == "pack-stall":
+                        try:
+                            if not self.connection.recv(1):
+                                self.server.disconnected.set()
+                                break
+                        except TimeoutError:
+                            continue
+                        except ConnectionResetError:
+                            self.server.disconnected.set()
+                            break
+                    return
+                if self.server.mode == "pack-throttle" and len(data) > 100 * 1024:
+                    self.server.entered.set()
+                    chunk = max(1, (len(data) + 103) // 104)
+                    for offset in range(0, len(data), chunk):
+                        self.wfile.write(data[offset:offset + chunk])
+                        time.sleep(0.5)
+                    return
             self.wfile.write(data)
         except (OSError, http.client.HTTPException):
             self.close_connection = True

@@ -138,7 +138,14 @@ priv fn command(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64) -> std
 pub fn exec_interruptible(
     cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    supervise(command(cwd, args, env, timeout_ns), timeout_ns, limit, stop)?
+    exec_cancellable(cwd, args, env, timeout_ns, limit, stop, { => false })?
+}
+
+pub fn exec_cancellable(
+    cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    cancelled: () -> bool,
+) -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    supervise(command(cwd, args, env, timeout_ns), timeout_ns, limit, stop, cancelled)?
 }
 
 /// `exec_interruptible` for work nobody waits for: lowest CPU priority, and the idle disk class
@@ -155,16 +162,16 @@ pub fn exec_background(
     for a in cmd.args { lowered.push(a.clone()) }
     cmd.program = "nice"
     cmd.args = lowered
-    supervise(cmd, timeout_ns, limit, stop)?
+    supervise(cmd, timeout_ns, limit, stop, { => false })?
 }
 
-priv fn supervise(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+priv fn supervise(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.sync.Shared<std.sync.Atomic<u64>>, cancelled: () -> bool)
     -> Finished needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(cmd, .{
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
     child.close_stdin()
-    let captured = try read_until_exit(mut child, stop, limit, std.sys.Clock.now() + timeout_ns)
+    let captured = try read_until_exit(mut child, stop, limit, std.sys.Clock.now() + timeout_ns, cancelled)
     match move captured {
         .Ok(.Some((status, stdout, stderr))) => {
             let _ = child.close_exit()?
@@ -183,14 +190,15 @@ priv fn supervise(cmd: std.sys.Command, timeout_ns: u64, limit: u64, stop: std.s
 
 priv const CHECK_STOP_NS: u64 = 100_000_000
 
-priv fn read_until_exit(mut child: std.sys.IoChild, stop: std.sync.Shared<std.sync.Atomic<u64>>, limit: u64, deadline: u64)
+priv fn read_until_exit(mut child: std.sys.IoChild, stop: std.sync.Shared<std.sync.Atomic<u64>>, limit: u64, deadline: u64,
+    cancelled: () -> bool)
     -> Option<(std.sys.Exit, Vec<u8>, Vec<u8>)> needs { std.sys.Clock } fails { std.sys.IoError } {
     let stdout = std.bytes.Bytes.new()
     let stderr = std.bytes.Bytes.new()
     let out_done = false
     let err_done = false
     while !out_done || !err_done {
-        check_stop(stop, deadline)?
+        check_stop(stop, deadline, cancelled)?
         if !out_done {
             let n = child.read_stdout_within(mut stdout, CHECK_STOP_NS) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => 1,
@@ -208,15 +216,16 @@ priv fn read_until_exit(mut child: std.sys.IoChild, stop: std.sync.Shared<std.sy
         if stdout.len() > limit || stderr.len() > limit { return .None }
     }
     loop {
-        check_stop(stop, deadline)?
+        check_stop(stop, deadline, cancelled)?
         if child.wait_within(CHECK_STOP_NS)? is .Some(status) {
             return .Some((status, std.bytes.Bytes.into_vec(move stdout), std.bytes.Bytes.into_vec(move stderr)))
         }
     }
 }
 
-priv fn check_stop(stop: std.sync.Shared<std.sync.Atomic<u64>>, deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
-    if (stop.with { flag => std.sync.Atomic.load(flag, .Acquire) != 0 }) || std.sys.Clock.now() >= deadline {
+priv fn check_stop(stop: std.sync.Shared<std.sync.Atomic<u64>>, deadline: u64, cancelled: () -> bool)
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    if (stop.with { flag => std.sync.Atomic.load(flag, .Acquire) != 0 }) || cancelled() || std.sys.Clock.now() >= deadline {
         fail std.sys.io(.TimedOut, "keeper Git command")
     }
 }

@@ -930,6 +930,82 @@ def maintenance_reports_damage():
     assert b.ref("refs/heads/torn") == missing and b.ref("refs/heads/orphan") == orphan
 
 
+def long_fetch_keeps_moving():
+    a, b, c, base = pair("slow-fetch", 3)
+    links[c.name, a.name].enabled = False
+    links[a.name, c.name].enabled = False
+    link = links[b.name, a.name]
+    link.mode = "pack-throttle"
+    blob = git("hash-object", "-w", "--stdin", cwd=src, inp=os.urandom(128 * 1024))
+    big_tree = git("mktree", cwd=src, inp=f"100644 blob {blob}\tpayload\n".encode())
+    incoming = git("commit-tree", big_tree, "-p", base, "-m", "slow payload", cwd=src)
+    a.push(incoming, "refs/heads/slow")
+    captured(a, "refs/heads/slow", incoming)
+    b.now()
+    wait(link.entered.is_set, 8)
+    started = time.monotonic()
+    local = commit(base)
+    b.push(local, "refs/heads/local")
+    captured(b, "refs/heads/local", local)
+    wait(lambda: c.ref("refs/heads/local") == local, 10)
+    wait(lambda: b.ref("refs/heads/slow") == incoming, max(1, 60 - (time.monotonic() - started)))
+    assert time.monotonic() - started > 45
+
+
+def stalled_fetch_is_cancellable():
+    a, b, base = pair("stalled-fetch")
+    b.stop()
+    # libcurl's usual environment override keeps the stall test short.
+    b.extra["GIT_HTTP_LOW_SPEED_TIME"] = "3"
+    b.start()
+    link = links[b.name, a.name]
+    link.mode = "pack-stall"
+    incoming = commit(base)
+    a.push(incoming, "refs/heads/incoming")
+    captured(a, "refs/heads/incoming", incoming)
+    b.now()
+    wait(link.entered.is_set, 8)
+    wait(lambda: "Operation too slow" in b.status(a.name)["error"], 10)
+    assert link.disconnected.is_set()
+    link.mode = "normal"
+    b.now()
+    converged(incoming, "refs/heads/incoming")
+
+    b.stop()
+    del b.extra["GIT_HTTP_LOW_SPEED_TIME"]
+    b.start()
+    link.mode = "pack-stall"
+    link.entered.clear()
+    link.disconnected.clear()
+    next_tip = commit(incoming)
+    a.push(next_tip, "refs/heads/incoming")
+    captured(a, "refs/heads/incoming", next_tip)
+    b.now()
+    wait(link.entered.is_set, 8)
+    replacement = Proxy(a.tail)
+    links[b.name, "replacement"] = replacement
+    b.configure({a.name: replacement})
+    wait(link.disconnected.is_set, 8)
+    converged(next_tip, "refs/heads/incoming")
+
+    replacement.mode = "pack-stall"
+    last = commit(next_tip)
+    a.push(last, "refs/heads/incoming")
+    captured(a, "refs/heads/incoming", last)
+    b.now()
+    wait(replacement.entered.is_set, 8)
+    b.configure({})
+    wait(replacement.disconnected.is_set, 8)
+    replacement.entered.clear()
+    replacement.disconnected.clear()
+    b.configure({a.name: replacement})
+    wait(replacement.entered.is_set, 8)
+    t = time.monotonic()
+    b.stop()
+    assert time.monotonic() - t < 6
+    wait(replacement.disconnected.is_set, 4)
+
+
 SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git_locks,
              broken_repo_does_not_block_secrets, stuck_ref, stopped_keeper,
              one_round_per_peer, wake_skips_backoff, conflict_on_a_very_long_name,
@@ -940,7 +1016,8 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              contact_repairs_collision, ordinary_restore, torn_backup, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
              damaged_new_branch, damaged_moved_branch, damaged_history, damaged_empty_ref, damaged_tag,
              damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage,
-             replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage]
+             replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage,
+             long_fetch_keeps_moving, stalled_fetch_is_cancellable]
 
 ran = 0
 for test in SECTIONS:

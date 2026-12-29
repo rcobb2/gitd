@@ -13,7 +13,8 @@ priv const MAX_JOURNAL: u64 = 96 * 1024 * 1024
 priv const SECOND: u64 = 1_000_000_000
 priv const PERIOD: u64 = 30 * SECOND
 priv const DISCOVERY_PERIOD: u64 = 60 * SECOND
-priv const FETCH_TIMEOUT: u64 = 45 * SECOND
+priv const SHORT_GIT_TIMEOUT: u64 = 45 * SECOND
+priv const PACK_FETCH_TIMEOUT: u64 = 2 * 3600 * SECOND
 priv const ZERO: str = "0000000000000000000000000000000000000000"
 priv const HEAD_CONFLICT: str = "refs/heads/conflict/"
 priv const TAG_CONFLICT: str = "refs/tags/conflict/"
@@ -22,11 +23,15 @@ priv const HELD_FILE: str = "sync-held"
 
 pub shareable service Git {
     fn exec(cwd: str, args: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError }
+    fn fetch(cwd: str, args: Vec<str>, limit: u64, cancelled: () -> bool) -> gitd.gitcmd.Finished fails { std.sys.IoError }
 }
 
 pub layer GitProcess(env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>): Git needs { std.sys.Process, std.sys.Clock } {
     fn exec(cwd: str, args: Vec<str>, timeout: u64, limit: u64) -> gitd.gitcmd.Finished fails { std.sys.IoError } {
         gitd.gitcmd.exec_interruptible(cwd, args, env, timeout, limit, stop)?
+    }
+    fn fetch(cwd: str, args: Vec<str>, limit: u64, cancelled: () -> bool) -> gitd.gitcmd.Finished fails { std.sys.IoError } {
+        gitd.gitcmd.exec_cancellable(cwd, args, env, PACK_FETCH_TIMEOUT, limit, stop, cancelled)?
     }
 }
 
@@ -933,17 +938,32 @@ priv fn control(peer: gitd.config.Peer, path: str, body: Option<str>, include_he
     std.text.from_utf8_slice(got.stdout) catch { _ => fail refusal("invalid peer repository list") }
 }
 
-priv fn network(cwd: str, move args: Vec<str>, cap: u64) -> str
-    needs { Git } fails { gitd.Error, std.sys.IoError } {
+priv fn network_options(args: Vec<str>, pack: bool) -> Vec<str> {
     let options: Vec<str> = [
         "-c", "http.followRedirects=false", "-c", "protocol.allow=never",
         "-c", "protocol.http.allow=always", "-c", "protocol.https.allow=always",
         "-c", "fetch.fsckObjects=true", "-c", "core.fsync=objects,reference",
     ]
+    if pack {
+        // Upload-pack spools the response before sending it; allow time to queue and build it.
+        for arg in ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=300"] { options.push(arg.clone()) }
+    }
     for a in args { options.push(a.clone()) }
-    let got = Git.exec(cwd, options, FETCH_TIMEOUT, cap)?
+    options
+}
+
+priv fn network_reply(args: Vec<str>, got: gitd.gitcmd.Finished) -> str fails { gitd.Error } {
     if got.code != 0 || got.truncated { fail gitd.gitcmd.failure(args, got) }
     std.text.from_utf8_slice(got.stdout) catch { _ => fail refusal("invalid peer Git response") }
+}
+
+priv fn network(cwd: str, args: Vec<str>, cap: u64) -> str needs { Git } fails { gitd.Error, std.sys.IoError } {
+    network_reply(args, Git.exec(cwd, network_options(args, false), SHORT_GIT_TIMEOUT, cap)?)?
+}
+
+priv fn pack_fetch(cwd: str, args: Vec<str>, cancelled: () -> bool) -> str needs { Git } fails { gitd.Error, std.sys.IoError } {
+    if cancelled() { fail std.sys.io(.TimedOut, "keeper Git command") }
+    network_reply(args, Git.fetch(cwd, network_options(args, true), MAX_LIST, cancelled)?)?
 }
 
 priv fn advertised(root: str, url: str) -> str
@@ -1010,7 +1030,8 @@ priv fn clear_locks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv struct FetchScope { tip: Option<str> = .None, exclude: Vec<str> = [] }
 
-priv fn stage_peer(repo: git.Repo, prefix: str, url: str, present: bool, mut args: Vec<str>, scope: Option<FetchScope> = .None)
+priv fn stage_peer(repo: git.Repo, prefix: str, url: str, present: bool, cancelled: () -> bool, mut args: Vec<str>,
+    scope: Option<FetchScope> = .None)
     needs { std.sys.Fs, Git } fails { gitd.Error, std.sys.IoError } {
     clear_locks("${repo.common_dir}/$prefix")?
     // Not --atomic: one transaction cannot prune `a` and create `a/b`, so that fetch failed forever.
@@ -1030,7 +1051,7 @@ priv fn stage_peer(repo: git.Repo, prefix: str, url: str, present: bool, mut arg
     if scope is .Some(restricted) {
         for name in restricted.exclude { args.push("^$name") }
     }
-    let _ = network(repo.common_dir, args.clone(), MAX_LIST)?
+    let _ = pack_fetch(repo.common_dir, args, cancelled)?
 }
 
 // Git can update a tracking ref whose OID is missing, but not one it cannot
@@ -1053,7 +1074,7 @@ priv fn connectivity_failure(text: str) -> bool {
 // Request the closure of just the advertised tips we know are incomplete.
 // --refetch omits negotiation: a local commit header can otherwise convince
 // the sender that we already have all its parents and trees.
-priv fn repair_from_peer(repo: git.Repo, url: str, stamp: str, search_all: bool)
+priv fn repair_from_peer(repo: git.Repo, url: str, stamp: str, search_all: bool, cancelled: () -> bool)
     -> FetchScope needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let stamp_info: Option<std.sys.Stat> = try std.sys.Fs.stat(stamp)
     let resting = stamp_info is .Some(info) && std.sys.Clock.wall().ns - info.modified.ns < 3_600_000_000_000
@@ -1094,7 +1115,7 @@ priv fn repair_from_peer(repo: git.Repo, url: str, stamp: str, search_all: bool)
         let count = std.num.min(missing.len(), 128)
         for i in 0..count { args.push(missing[i].clone()) }
         std.sys.Fs.write_atomic(stamp, "")?
-        let result: Option<str> = try network(repo.common_dir, args, MAX_LIST)
+        let result: Option<str> = try pack_fetch(repo.common_dir, args, cancelled)
         if result.is_some() { missing = missing.slice(count, missing.len()) }
     }
     // A normal fetch that also requests the incomplete tips can still fail
@@ -1109,7 +1130,7 @@ priv fn repair_from_peer(repo: git.Repo, url: str, stamp: str, search_all: bool)
     FetchScope { tip, exclude: refs.filter { r => included(missing, r.oid) }.map { r => r.name.clone() } }
 }
 
-priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str)
+priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str, cancelled: () -> bool)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
     let url = peer_url(peer, name)
     let advert = advertised(root, url)?
@@ -1119,23 +1140,24 @@ priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str)
     let stamp = "${repo_lane(root, name)}-${peer.name}.refetch"
     let no_options: Vec<str> = []
     let tried_repair = false
-    try { stage_peer(repo, prefix, url, present, mut no_options)? } catch {
+    try { stage_peer(repo, prefix, url, present, cancelled, mut no_options)? } catch {
         e => {
+            if cancelled() { fail e }
             let scanned: Option<gitd.refs.FetchDamage> = try gitd.refs.fetch_damage(repo)
             let .Some(damage) = scanned else { fail e.clone() }
             let options = damage.options()
             prefix = retry_stage(prefix, damage.unreadable)?
             try {
                 if options.is_empty() { fail e.clone() }
-                stage_peer(repo, prefix, url, present, mut options)?
+                stage_peer(repo, prefix, url, present, cancelled, mut options)?
             } catch {
                 gitd.Error.Refused { msg } => {
                     if !connectivity_failure(msg) { fail refusal(msg) }
                     tried_repair = true
-                    let repaired: Option<FetchScope> = try repair_from_peer(repo, url, stamp, true)
+                    let repaired: Option<FetchScope> = try repair_from_peer(repo, url, stamp, true, cancelled)
                     let .Some(scope) = repaired else { fail refusal(msg) }
                     let hide: Vec<str> = ["-c", "fetch.hideRefs=refs/"]
-                    stage_peer(repo, prefix, url, present, mut hide, .Some(scope))?
+                    stage_peer(repo, prefix, url, present, cancelled, mut hide, .Some(scope))?
                 },
                 problem => fail problem,
             }
@@ -1144,9 +1166,9 @@ priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str)
     if !tried_repair {
         // A normal fetch can succeed while assuming a tip we have is complete.
         // Repair is best effort; the normal snapshot must still be applied.
-        let _: Option<FetchScope> = try repair_from_peer(repo, url, stamp, false)
+        let _: Option<FetchScope> = try repair_from_peer(repo, url, stamp, false, cancelled)
     }
-    if !present { return }
+    if cancelled() || !present { return }
     let .Some(text) = state_text(repo, "$prefix/state")? else { fail refusal("missing peer state") }
     let state = gitd.syncstate.decode(text)?
     reconcile(repo, repo_lane(root, name), .Some(state))?
@@ -1187,7 +1209,7 @@ priv fn round(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, slot
             continue
         }
         let fetched: Option<str> = try {
-            try { fetch_repo(root, peer, name)?; "" } catch {
+            try { fetch_repo(root, peer, name, { => !participating(peer, slots, slot, stop) })?; "" } catch {
                 gitd.Error.Refused { msg } | gitd.Error.Protocol { msg } | gitd.Error.Conflict { msg } => msg.clone(),
                 _ => ?,
             }
@@ -1481,14 +1503,27 @@ priv fn refresh_slots(slots: PeerSlots, wanted: Vec<gitd.config.Peer>) {
     }
 }
 
-priv fn discovery_loop(cfg: gitd.config.Config, node: gitd.syncstate.Node, slots: PeerSlots, stop: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { std.sys.Clock, std.sys.Process } {
+priv fn discovery_loop(root: str, initial: gitd.config.Config, node: gitd.syncstate.Node, slots: PeerSlots,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cfg = initial.clone()
+    let machines: Vec<gitd.tailnet.Machine> = []
     let next: u64 = 0
+    let next_config: u64 = 0
     while !stopping(stop) {
-        if std.sys.Clock.now() >= next {
+        let now = std.sys.Clock.now()
+        if now >= next_config {
+            let current: Option<gitd.config.Config> = try gitd.config.load(root)
+            if current is .Some(updated) { cfg = updated.clone() }
+            refresh_slots(slots, select_peers(cfg, node.name(), machines))
+            next_config = now + SECOND
+        }
+        if now >= next {
             // A temporary failure to read status is not a membership change.
             let listed: Option<Vec<gitd.tailnet.Machine>> = try gitd.tailnet.status()
-            if listed is .Some(machines) { refresh_slots(slots, select_peers(cfg, node.name(), machines)) }
+            if listed is .Some(current) {
+                machines = current.clone()
+                refresh_slots(slots, select_peers(cfg, node.name(), machines))
+            }
             next = std.sys.Clock.now() + DISCOVERY_PERIOD
         }
         wait_tick()
@@ -1540,7 +1575,7 @@ pub fn run(root: str, node: gitd.syncstate.Node, cfg: gitd.config.Config, stop: 
         match i {
             0 => local_loop(root, stop),
             1 => publish_loop(root, stop),
-            2 => discovery_loop(cfg, node, slots, stop),
+            2 => discovery_loop(root, cfg, node, slots, stop),
             _ => peer_slot(root, node, slots, i - 3, stop),
         }
     })
