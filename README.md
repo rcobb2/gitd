@@ -46,8 +46,9 @@ gitd worker start project --task 'fix the parser' -- your-agent --its-args
 ```
 
 The agent runs in its own checkout. Its work is saved at most every two minutes while files change, and again when
-it exits. If gitd itself is killed, `gitd worker reap` saves what is left in the checkout. An agent can branch off subagents, leave
-handoff notes, record test results on commits and watch for changes. `skills/gitd/SKILL.md` teaches an agent all of this.
+it exits. If gitd itself is killed, `gitd worker reap` saves what is left in the checkout. An agent can branch
+off subagents, leave handoff notes, record test results on commits and watch for changes. `skills/gitd/SKILL.md`
+teaches an agent all of this.
 
 ## Across a tailnet
 
@@ -69,8 +70,10 @@ ssh -N -L 19417:127.0.0.1:9417 -R 19417:127.0.0.1:9417 other-machine
 ```
 
 Then add `peer = <the other's name>=http://127.0.0.1:19417` to `~/.gitd/config` on both, and `node = <name>` if
-Tailscale does not name them. Whoever can reach a keeper's local port can do anything to its repos, so forward it
-only between machines you trust equally. `gitd sync status` shows whether each side hears the other.
+Tailscale does not name them. `gitd sync status` shows whether each side hears the other.
+
+gitd trusts every account on its own machine, and with this link **every account on either machine gets full
+access to the repos on both**. Do not use it on machines you share with people you would not give that to.
 
 ## Publishing
 

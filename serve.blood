@@ -263,6 +263,7 @@ priv fn notify(site: Site, who: gitd.tailnet.Caller, peer: bool, req: gitd.httpd
     }
     // At most two rounds a second. A notice that comes too soon waits its turn: dropping it left the second of
     // two quick pushes to the periodic round, 30 seconds later.
+    let woken = false
     for _ in 0..8 {
         let now = std.sys.Clock.now()
         let last_at = std.sync.Atomic.load(last, .Acquire)
@@ -270,9 +271,12 @@ priv fn notify(site: Site, who: gitd.tailnet.Caller, peer: bool, req: gitd.httpd
             std.sys.Clock.sleep(std.time.Duration { ns: (last_at + NOTICE_GAP - now).to_i64() })
         } else if std.sync.Atomic.compare_exchange(last, last_at, now, .AcqRel, .Acquire).1 {
             gitd.sync.wake(site.root, name, false)?
+            woken = true
             break()
         }
     }
+    // Beaten to it every time. Others' notices do not stand in for one about secrets.
+    if !woken { gitd.sync.wake(site.root, name, false)? }
     plain(200, "ok\n")?
 }
 

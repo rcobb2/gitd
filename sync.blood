@@ -1199,7 +1199,7 @@ priv fn repo_list_body(listed: str, own: str) -> Option<str> fails { gitd.Error 
         if header[identity.len()..header.len()].trim() == own { return .None }
     }
     // Without its name it will not send its sync state either, and nothing it holds would ever be applied.
-    if !named { fail refusal("the peer does not answer as a keeper: is it running gitd serve with role = keeper?") }
+    if !named { fail refusal("the peer does not answer as a keeper: is it running a current gitd serve with role = keeper?") }
     .Some(listed[boundary + 4..listed.len()].clone())
 }
 
