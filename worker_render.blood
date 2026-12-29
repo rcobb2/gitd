@@ -67,6 +67,7 @@ pub fn render_close_text(r: CloseResult) -> str {
         out.push("  $verb: ${printable(l)}\n")
     }
     for n in r.notes { out.push("  warning: ${printable(n)}\n") }
+    if !r.keeper.is_empty() { out.push("  ${printable(r.keeper)}\n") }
     out
 }
 

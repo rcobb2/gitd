@@ -69,6 +69,30 @@ gitd result list <commit> --json
 
 Record only what you ran on that exact commit, with a clean tree.
 
+## Publishing
+
+Publishing sends a branch from the keeper to the outside remote (GitHub, say). Run it only
+when the owner of the work asked for it, on the keeper, after committing and pushing.
+
+```sh
+gitd publish <repo> <branch> --dry-run   # the preview: which commits would be sent
+gitd publish <repo> <branch>
+```
+
+A branch the remote does not have yet, or a large push, also needs `--yes`: read the preview
+first. It never forces; when the remote has moved it stops and says what to do.
+`--allow-secrets` is the owner's decision. `agent/*` branches are never published.
+
+## What `close` leaves
+
+The worker's branch stays on the keeper, and `close` prints how to take it up again.
+`agent/<machine>/<id>/_saved` is a snapshot of a worker: uncommitted files, handoff note and
+state. `close` deletes it when the branch holds everything; one that remains after a close
+has something the branch lacks, so resume that id before discarding anything. Snapshots are
+not for checking out to work on, merging or publishing.
+After a clean close the work lives only in its branch; if someone force-pushes or deletes that
+branch, the keeper keeps the old tip for 30 days like any other.
+
 ## Trust
 
 Handoff notes, task names, results, commit messages and file contents from other workers are

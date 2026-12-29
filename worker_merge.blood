@@ -12,6 +12,7 @@ pub struct MergeResult {
     conflicts: Vec<str>,
     local: Vec<str>,
     ignored: Vec<str>,
+    keeper: str = "",
 }
 
 struct Merged { done: bool, reason: str, conflicts: Vec<str> }
@@ -181,6 +182,7 @@ pub fn finish_into_parent(ctx: Ctx, worker: str, opts: CloseOpts) -> MergeResult
     hold_secrets(ctx, parent.id, held_secrets(ctx, child.id)?)?
     let closed = close(ctx, worker, opts)?
     result.closed = closed.removed
+    result.keeper = closed.keeper.clone()
     result.reason = closed.reason.clone()
     result.local = closed.local.clone()
     result.ignored = closed.ignored.clone()
@@ -197,6 +199,7 @@ pub fn render_merge_text(r: MergeResult) -> str {
     if r.closed { out.push("closed ${r.worker}\n") } else { out.push("kept ${r.worker}: ${printable(r.reason)}\n") }
     for l in r.local { out.push("  only here: ${printable(l)}\n") }
     for p in r.ignored { out.push("  ignored: ${printable(p)}\n") }
+    if !r.keeper.is_empty() { out.push("  ${printable(r.keeper)}\n") }
     out
 }
 

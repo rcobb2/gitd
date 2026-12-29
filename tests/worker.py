@@ -293,7 +293,7 @@ def killed_git():
         (co / "c").write_text("c"); git("add", "c", cwd=co); git("commit", "-qm", "c", cwd=co); head = git("rev-parse", "HEAD", cwd=co)
         r = wk(A, "close", w["id"], code=code, env={"PATH": f"{shim}:{ENV['PATH']}", "SHIM_SIG": signame}); assert mark.exists(); mark.unlink()
         if code: assert co.exists() and "was killed" in r.out + r.err, (r.out, r.err); wk(A, "close", w["id"])
-        assert git("rev-parse", f"{saved(w)}^", cwd=REPO) == head, "the snapshot lost the commits"
+        assert on_keeper(w["branch"]) == head and not on_keeper(saved(w)), "the commits are not on the branch"
 
 def results():
     w = start(A, "--task", "checks")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
@@ -504,7 +504,94 @@ def close_together():
             out, err = p.communicate(timeout=180); assert p.returncode == 0, (out + err).decode()
     assert leftovers(root) == [] and ps(root) == []
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together]
+def checkout(w, root=A): return pathlib.Path(wk(root, "path", w["id"]).out.strip())
+def commit_in(co, name):
+    (co / name).write_text(name); git("add", name, cwd=co); git("commit", "-qm", name, cwd=co); return git("rev-parse", "HEAD", cwd=co)
+
+def saved_refs():
+    """A snapshot that holds nothing the branch lacks goes at close; any other stays."""
+    w = start(A, "--task", "Fix the parser: step 2")["worker"]; head = commit_in(checkout(w), "work")
+    r = wk(A, "close", w["id"])
+    assert on_keeper(w["branch"]) == head and not on_keeper(saved(w)), "a snapshot with nothing extra stayed"
+    assert f"on the keeper: {w['branch']}; take it up with `gitd worker resume proj {w['id']}`" in r.out, r.out
+    for source in (w["id"], w["branch"]):
+        again = js(wk(A, "resume", "proj", source, "--json"))["resumed"]["worker"]; co = checkout(again)
+        assert git("rev-parse", "HEAD", cwd=co) == head and (co / "work").read_text() == "work" and again["task"] == "fix-the-parser-step-2", again
+        c = js(wk(A, "close", again["id"], "--json")); assert c["removed"] and "resume proj" in c["keeper"] and not on_keeper(saved(again)), c
+    # A command that changes nothing, a finished subagent and a reaped worker leave no snapshot either.
+    r = wk(A, "start", "proj", "--", "true"); assert "on the keeper: agent/" in r.out + r.err and "snapshot" not in r.out + r.err, r.out + r.err
+    parent = start(A)["worker"]; child = start(A, "--from", parent["id"])["worker"]; commit_in(checkout(child), "sub")
+    r = wk(A, "finish", "--into-parent", cwd=checkout(child)); assert "on the keeper: " in r.out and not on_keeper(saved(child)), r.out
+    wk(A, "close", parent["id"])
+    probe = TMP / "reaped"
+    p = spawn(GITD, "--root", A, "worker", "start", "proj", "--autosave", "1", "--", "sh", "-c", f'printf %s "$GITD_WORKER" > {probe}; exec sleep 60')
+    wid = until("the command", lambda: probe.exists() and probe.read_text()); orphan = [x for x in ps(A) if x["id"] == wid][0]
+    os.killpg(p.pid, signal.SIGKILL); p.wait(10); until("the orphan", lambda: any(x["state"] == "orphan" for x in ps(A)), 10)
+    got = js(wk(A, "reap", "--json")); assert got[0]["removed"] and not on_keeper(saved(orphan)), got
+
+def saved_refs_kept():
+    git("push", "-q", "origin", "HEAD:refs/heads/other", cwd=TMP / "seed")
+    def staged(co):
+        (co / "f0").write_text("staged\n"); git("add", "f0", cwd=co); (co / "f0").write_text("0\n")
+    cases = [("uncommitted changes", (), lambda co: (co / "loose").write_text("x")), ("uncommitted changes", (), staged),
+             ("a handoff note", (), lambda co: wk(A, "note", "--set", "look here", cwd=co)),
+             ("HEAD is not on", (), lambda co: git("switch", "-q", "-c", "side-kept", cwd=co)),
+             ("its base branch other", ("--base", "other"), lambda co: None)]
+    for why, args, change in cases:
+        w = start(A, *args)["worker"]; co = checkout(w); change(co)
+        r = wk(A, "close", w["id"])
+        assert on_keeper(saved(w)) and f"and a snapshot ({why}" in r.out and f"resume proj {w['id']}" in r.out, (why, r.out)
+
+def saved_refs_open():
+    def snap(w): return f"refs/heads/agent/alpha/{w['id']}/_saved"
+    git("push", "-q", "origin", "HEAD:refs/heads/team/shared", cwd=TMP / "seed")
+    w = js(wk(A, "open", "proj", "team/shared", "--json"))["worker"]; head = commit_in(checkout(w), "shared-work")
+    wk(A, "save", w["id"]); assert on_keeper(snap(w)), "no snapshot to delete"
+    r = wk(A, "close", w["id"])
+    assert on_keeper("refs/heads/team/shared") == head and not on_keeper(snap(w)) and "`gitd worker open proj team/shared`" in r.out, r.out
+    r = wk(A, "resume", "proj", w["id"], code=1); assert "resumed by branch: `gitd worker open proj" in r.err, r.err
+    r = js(wk(A, "resume", "proj", "team/shared", "--json"))["resumed"]; again = r["worker"]
+    assert again["branch"] == "team/shared" and git("rev-parse", "HEAD", cwd=checkout(again)) == head and any("worker's id" in n for n in r["notes"]), r
+    (checkout(again) / "loose").write_text("x"); r = wk(A, "close", again["id"]); assert on_keeper(snap(again)) and f"resume proj {again['id']}" in r.out, r.out
+
+def saved_refs_interrupted():
+    """gitd killed around the deletion leaves the snapshot, or a branch that needs none."""
+    real, delete = shutil.which("git"), '*"--force-with-lease=refs/heads/agent/"*"/_saved:"*'
+    def shim(name, pattern, body):
+        d = TMP / name; d.mkdir(); (d / "git").write_text(f'#!/bin/sh\ncase "$*" in {pattern}) {body};; esac\nexec {real} "$@"\n'); (d / "git").chmod(0o755)
+        return {"PATH": f"{d}:{ENV['PATH']}"}
+    for name, pattern, body, kept, again in (
+            ("before-delete", delete, "kill -9 $PPID; exit 1", True, False),
+            ("after-delete", delete, f'{real} "$@"; kill -9 $PPID; exit 1', False, False),
+            ("before-removal", '*"worktree remove --force"*', "kill -9 $PPID; exit 1", False, True),
+            ("after-removal", '*"worktree remove --force"*', f'{real} "$@"; kill -9 $PPID; exit 1', True, True)):
+        w = start(A)["worker"]; head = commit_in(checkout(w), name)
+        wk(A, "close", w["id"], code=-9, env=shim(name, pattern, body))
+        assert on_keeper(w["branch"]) == head, name
+        if again: assert on_keeper(saved(w)), name; wk(A, "close", w["id"])
+        assert bool(on_keeper(saved(w))) == kept, name
+        r = js(wk(A, "resume", "proj", w["id"], "--json"))["resumed"]["worker"]; assert git("rev-parse", "HEAD", cwd=checkout(r)) == head, name
+        wk(A, "close", r["id"])
+    # A snapshot that changed after it was checked is not deleted.
+    w = start(A)["worker"]; commit_in(checkout(w), "moved"); other = on_keeper("refs/heads/main")
+    r = wk(A, "close", w["id"], env=shim("moved", delete, f"{real} -C {REPO} update-ref {saved(w)} {other}"))
+    assert on_keeper(saved(w)) == other and "it could not be deleted" in r.out, r.out
+
+def saved_refs_side_branch():
+    w = start(A, "--task", "topic")["worker"]; co = checkout(w); base = git("rev-parse", "HEAD", cwd=co); head = commit_in(co, "mywork")
+    side = f"agent/alpha/{w['id']}/zz-experiment"
+    git("push", "-q", "origin", "HEAD", f"{base}:refs/heads/{side}", cwd=co)
+    r = wk(A, "close", w["id"]); assert on_keeper(saved(w)) and "has other branches" in r.out, r.out
+    def taken(source):
+        y = js(wk(B, "resume", "proj", source, "--json"))["resumed"]["worker"]; at = git("rev-parse", "HEAD", cwd=checkout(y, B))
+        wk(B, "close", y["id"]); return y["branch"].split("/")[-1], at
+    for source, want in ((w["id"], ("topic", head)), (w["branch"], ("topic", head)), (side, ("zz-experiment", base))):
+        assert taken(source) == want, source
+    git("update-ref", "-d", saved(w), cwd=REPO)
+    r = wk(B, "resume", "proj", w["id"], code=1); assert w["branch"] in r.err and side in r.err, r.err
+    assert taken(w["branch"]) == ("topic", head) and taken(side) == ("zz-experiment", base)
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
 passed, failed, skipped = 0, [], []
 try:
     setup()

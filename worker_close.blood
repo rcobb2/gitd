@@ -146,6 +146,7 @@ fn delete_leftover(ctx: Ctx, rec: Record) -> CloseResult
     let result = kept(rec, "")
     result.removed = true
     result.notes.push("finished a removal that had been interrupted")
+    result.keeper = left_on_keeper(rec, "kept because the removal was interrupted")
     result
 }
 
@@ -158,6 +159,55 @@ fn upload_pending(ctx: Ctx, rec: Record) -> str
     if local.is_empty() || remote_oid(ls_remote(ctx, rec.repo, store)?, saved_ref(rec)) == local { return "" }
     let why = push(store, url_of(ctx, rec.repo), [], "+$local:${saved_ref(rec)}")?
     if why is .Some(text) { "could not upload the last snapshot: $text" } else { "" }
+}
+
+// What the snapshot holds or records that the keeper's branch alone would not give a later
+// resume; empty when nothing, and only then may the snapshot go.
+fn snapshot_extra(ctx: Ctx, rec: Record, snap: Snapshot) -> str
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    if snap.head.is_empty() { return "there is no commit yet" }
+    if snap.head_ref != "refs/heads/${rec.branch}" { return "HEAD is not on the worker's branch" }
+    if !snap.left.is_empty() { return "commits left on a detached HEAD" }
+    let store = store_of(ctx, rec.repo)
+    let tree = git(store, ["rev-parse", "${snap.head}^{tree}"])?
+    if snap.work_tree != tree || snap.index_tree != tree { return "uncommitted changes" }
+    if !rec.note.is_empty() { return "a handoff note" }
+    let remote = ls_remote(ctx, rec.repo, store)?
+    // Without a snapshot a resume takes the default branch for the base.
+    if rec.base != remote.default_branch { return "its base branch ${rec.base}" }
+    if remote_oid(remote, "refs/heads/${rec.branch}") != snap.head { return "the branch there is not at HEAD" }
+    // With several branches under the id, only the snapshot says which one is the worker's.
+    for r in remote.refs {
+        let p = r.name.split("/")
+        if p.len() >= 6 && p[2] == "agent" && p[4] == rec.id && r.name != saved_ref(rec)
+            && r.name != "refs/heads/${rec.branch}" {
+            return "this worker has other branches there"
+        }
+    }
+    ""
+}
+
+// Deletes the snapshot only while it is still the one that was checked.
+fn delete_snapshot(ctx: Ctx, rec: Record, saved: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let target = saved_ref(rec)
+    let pushed: Result<Option<str>, std.sys.IoError> = try {
+        push(store_of(ctx, rec.repo), url_of(ctx, rec.repo), ["--force-with-lease=$target:$saved"], ":$target")?
+    }
+    match pushed {
+        .Ok(refused_by) => if refused_by is .None { "" } else { "it could not be deleted" },
+        .Err(_) => "it could not be deleted",
+    }
+}
+
+fn left_on_keeper(rec: Record, extra: str) -> str {
+    let by_id = "`gitd worker resume ${rec.repo} ${rec.id}`"
+    if !extra.is_empty() {
+        return "on the keeper: ${rec.branch} and a snapshot ($extra); take it up with $by_id"
+    }
+    // A shared branch carries nothing of the worker that was on it.
+    let how = if owns_branch(rec) { by_id.clone() } else { "`gitd worker open ${rec.repo} ${rec.branch}`" }
+    "on the keeper: ${rec.branch}; take it up with $how"
 }
 
 // Lock order is always worker, then store.
@@ -221,6 +271,7 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
         let gone = kept(rec, "")
         gone.removed = true
         gone.notes.push("the checkout was already missing; its last snapshot and commits are on the keeper")
+        gone.keeper = left_on_keeper(rec, "kept because the checkout was already missing")
         return gone
     }
     // Autosaves wait for the other git; closing must not delete the checkout under it.
@@ -249,7 +300,8 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
         return result
     }
     let now = snapshot(co)?
-    if now.head != done.snap.head || now.index_tree != done.snap.index_tree || now.work_tree != done.snap.work_tree {
+    if now.head != done.snap.head || now.head_ref != done.snap.head_ref || now.index_tree != done.snap.index_tree
+        || now.work_tree != done.snap.work_tree {
         return kept(rec, "the checkout changed while it was being saved")
     }
     // Something still running here may have written one since the first look.
@@ -266,6 +318,7 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     for line in left.staying() { notes.push(line.clone()) }
     if !dropped.is_empty() { notes.push(build_note(co, dropped)) }
     drop_stashes(co, left)?
+    let extra = snapshot_extra(ctx, rec, done.snap)?
     // From here on the keeper is known to hold everything, so a removal cut short may be finished.
     rec.state = "closing"
     write_record(ctx, rec)?
@@ -284,6 +337,9 @@ fn close_checked(ctx: Ctx, mut rec: Record, opts: CloseOpts) -> CloseResult
     result.ignored = move ignored
     result.local = left.doomed()
     result.notes = move notes
+    // Last, so that a crash at any point leaves the snapshot or a branch that needs none.
+    if extra.is_empty() { extra = delete_snapshot(ctx, rec, done.result.saved) }
+    result.keeper = left_on_keeper(rec, extra)
     result
 }
 
