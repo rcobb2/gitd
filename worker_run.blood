@@ -65,14 +65,57 @@ pub fn worker_env(ctx: Ctx, rec: Record) -> Vec<str> {
     ]
 }
 
+/// The `cmd.exe` line that runs `argv` on Windows when its program is a batch file, as every
+/// agent installed by npm is; `.None` for a program that is started directly. `cmd.exe` reads
+/// that line, and the batch file hands it on, so what either could take for more than an
+/// argument is refused.
+pub fn batch_line(argv: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { gitd.Error } {
+    if !std.os.windows() || argv.is_empty() { return .None }
+    let name = argv[0].clone()
+    // A path relative to the command's directory is looked at only by the name it carries.
+    let relative = (name.contains("/") || name.contains("\\")) && !std.path.is_abs_in(.Windows, name)
+    let program = if relative { name.clone() } else { std.sys.which(name, .AllowScripts) ?? name.clone() }
+    if !std.sys.win_is_batch_extension(program) { return .None }
+    let words: Vec<str> = [std.text.join(program.split("/"), "\\")]
+    for i in 1..argv.len() { words.push(argv[i].clone()) }
+    let line = ""
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        let unsafe_bytes = if i == 0 { "%!\"" } else { "&|<>^%!\"" }
+        for at in 0..word.len() {
+            let c = word.byte(at)
+            if (c < 32u8 && c != '\t') || std.text.find_byte_in(unsafe_bytes, 0, unsafe_bytes.len(), c) < unsafe_bytes.len() {
+                fail refused("$name is a batch file, so cmd.exe starts it, and cmd.exe would not take ${printable(word)} as it is: leave out & | < > ^ % ! \" and line breaks, or give the agent the text in a file")
+            }
+        }
+        // Backslashes before the closing quote are doubled, as the program's own parser expects.
+        let quoted = word.clone()
+        let end = word.len()
+        while end > 0 && word.byte(end - 1) == '\\' {
+            quoted.push("\\")
+            end = end - 1
+        }
+        if i > 0 { line.push(" ") }
+        line.push("\"$quoted\"")
+    }
+    if line.len() > 8000 { fail refused("$name is a batch file, and cmd.exe takes no command line this long") }
+    .Some(line)
+}
+
 /// Starts `argv` in the checkout with the caller's stdio, forwards signals, and returns its
 /// exit status (128 + signal when killed).
 fn execute(ctx: Ctx, rec: Record, argv: Vec<str>, env: Vec<str>) -> u64
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let cmd = match batch_line(argv)? {
+        .Some(line) => std.sys.shell_command(line),
+        .None => {
+            let direct = std.sys.command(argv[0])
+            for i in 1..argv.len() { std.sys.arg(mut direct, argv[i]) }
+            direct
+        },
+    }
     cmd.cwd = checkout_path(ctx, rec)
     let extra: Vec<str> = env.clone()
     for e in move worker_env(ctx, rec) { extra.push(move e) }

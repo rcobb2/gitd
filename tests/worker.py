@@ -929,9 +929,31 @@ def names_the_file_system_merges():
                     wk(A, "close", pathlib.Path(r.out.strip().splitlines()[0]).name)
     print(f"     ({len(set(refused))} of {2 * len(pairs)} such commits cannot be checked out here)")
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges]
+def batch_agents():
+    """An agent that is a .cmd file, as npm installs them, runs with its arguments as they were
+    given; arguments that cmd.exe would read as commands are refused before anything is made."""
+    bin = TMP / "npm bin (x)"; bin.mkdir(); got = TMP / "args.json"
+    (bin / "args.py").write_text(f"import json, sys\nopen(r'{got}', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\nsys.exit(int(sys.argv[1] == 'fail') * 3)\n")
+    (bin / "agent.cmd").write_text(f'@ECHO off\n"{sys.executable}" "%~dp0args.py" %*\n', newline="\r\n")
+    (bin / "agent").write_text("#!/bin/sh\necho the wrong one\n")  # npm puts this beside it
+    env = {"PATH": str(bin).replace("/", "\\") + os.pathsep + ENV["PATH"]}
+    words = ["plain", "two words", "", "a(b)c", "(x) y", "trail\\", "sp ace\\", "k=v;w,z", "caf\u00e9 \u00fc", "--flag=1"]
+    for name in ("agent", "agent.cmd", bin / "agent.cmd"):
+        got.unlink(missing_ok=True)
+        wk(A, "start", "proj", "--", name, *words, env=env)
+        assert json.loads(got.read_text(encoding="utf-8")) == words, (name, got.read_text(encoding="utf-8"))
+    wk(A, "start", "proj", "--", "agent", "fail", env=env, code=3)
+    assert leftovers(A) == [] and ps(A) == []
+    for bad in ("a&whoami", "a|b", "<x", "x>y", "x^y", "%PATH%", "bang!", 'q"uote', "line\nbreak", 'x" & whoami & "'):
+        got.unlink(missing_ok=True)
+        for verb in (["start", "proj"], ["open", "proj", "main"]):
+            r = wk(A, *verb, "--", "agent", "ok", bad, env=env, code=1)
+            assert "cmd.exe" in r.err and not got.exists() and leftovers(A) == [] and ps(A) == [], (bad, verb, r.err)
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
+ONLY_ON_WINDOWS = {batch_agents}
 NOT_ON_WINDOWS = {
     secrets: "`secret` is refused on Windows", secret_ctrl_c: "`secret` is refused on Windows", secret_in_files: "`secret` is refused on Windows",
     killed_git: "shims `git` with a sh script and signals it", written_while_closing: "shims `git` with a sh script",
@@ -943,6 +965,7 @@ try:
     setup()
     for fn in CASES:
         if ONLY and fn.__name__ not in ONLY: continue
+        if not WINDOWS and fn in ONLY_ON_WINDOWS: continue
         if WINDOWS and fn in NOT_ON_WINDOWS: skipped.append(fn.__name__); print(f"skip {fn.__name__} ({NOT_ON_WINDOWS[fn]})"); continue
         if fn in (secrets, secret_ctrl_c) and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
         t = time.time()

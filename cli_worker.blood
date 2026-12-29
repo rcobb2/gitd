@@ -254,10 +254,12 @@ fn launch(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, how: Launch) 
     if result.status == 0 { kept } else { std.num.min<u64>(result.status, 255).to_u8() }
 }
 
-fn supported(w: Words) fails { gitd.Error } {
+fn supported(w: Words) needs { std.sys.Env, std.sys.Fs } fails { gitd.Error } {
     if std.os.windows() && !w.run.is_empty() && (w.has("--json") || !w.secrets.is_empty()) {
         fail gitd.Error.Refused { msg: "on Windows a command cannot be run with --secret or --json" }
     }
+    // Before any worker is made for it.
+    let _ = gitd.worker.batch_line(w.run)?
 }
 
 fn create(root: str, words: Vec<str>, opening: bool) -> u8
