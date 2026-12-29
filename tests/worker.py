@@ -986,7 +986,7 @@ def names_windows_cannot_hold():
 def set_record(w, **change):
     rec = A / "work" / "proj" / f"{w['id']}.json"
     rec.write_text(json.dumps({**json.loads(rec.read_text()), **change}))
-def interrupted(w, co, *save):
+def set_aside(w, co, *save):
     """`w` as a close that stopped after moving the checkout aside leaves it."""
     wk(A, "save", w["id"], *save); set_record(w, state="closing")
     aside = co.parent / f".{co.name}.removing"; os.rename(co, aside); return aside
@@ -1024,7 +1024,7 @@ def leftover_keeps_tracked():
         w = start(A)["worker"]; co = checkout(w)
         for f in ("build/run.sh", "dist/r", "gen/api.txt"): (co / f).parent.mkdir(); (co / f).write_text("orig\n")
         git("add", "-A", "-f", cwd=co); git("commit", "-qm", "built", cwd=co)
-        aside = interrupted(w, co)
+        aside = set_aside(w, co)
         for f in ("build/run.sh", "dist/r", "gen/api.txt", "build/notes.txt"): (aside / f).write_text("EDITED\n")
         refused_close(w, "build/run.sh", "dist/r", "gen/api.txt", "build/notes.txt")
         set_record(w, pid=999999, pid_start=1)
@@ -1033,7 +1033,7 @@ def leftover_keeps_tracked():
     finally: (A / "config").write_text(config)
 
 def leftover_unreadable():
-    w = start(A)["worker"]; co = checkout(w); aside = interrupted(w, co)
+    w = start(A)["worker"]; co = checkout(w); aside = set_aside(w, co)
     (aside / "priv").mkdir(); (aside / "priv" / "work").write_text("w"); (aside / "priv").chmod(0)
     try:
         if os.access(aside / "priv", os.R_OK): raise Skip("permissions do not stop this user")
@@ -1056,7 +1056,7 @@ def submodule_crlf():
     wk(A, "close", w["id"]); assert not co.exists() and leftovers(A) == []
 
 def leftover_commit():
-    w = start(A)["worker"]; co = checkout(w); aside = interrupted(w, co)
+    w = start(A)["worker"]; co = checkout(w); aside = set_aside(w, co)
     (aside / "t").write_text("t"); git("add", "t", cwd=aside); git("commit", "-qm", "after", cwd=aside)
     tip = git("rev-parse", "HEAD", cwd=aside)
     refused_close(w, f"commit {tip[:12]}")
@@ -1081,17 +1081,17 @@ def mount_inside():
 
 def interrupted_submodule_close():
     for partly in (False, True):
-        w = start(A)["worker"]; co = checkout(w); with_submodule(co); aside = interrupted(w, co)
+        w = start(A)["worker"]; co = checkout(w); with_submodule(co); aside = set_aside(w, co)
         if partly: (aside / "sm" / ".git").unlink()
         wk(A, "close", w["id"]); assert not aside.exists() and leftovers(A) == [], leftovers(A)
 
 def leftover_discard_ignored():
     w = start(A)["worker"]; co = checkout(w); (co / ".gitignore").write_text("*.o\n*.local\n"); (co / "x.local").write_text("x")
-    aside = interrupted(w, co); refused_close(w, "x.local")
+    aside = set_aside(w, co); refused_close(w, "x.local")
     wk(A, "close", w["id"], "--discard-ignored"); assert not aside.exists() and leftovers(A) == []
     # A removal that already took the `.gitignore`: the rules are the snapshot's.
     w = start(A)["worker"]; co = checkout(w); (co / ".gitignore").write_text("build/\n"); (co / "build").mkdir(); (co / "build" / "out").write_text("o")
-    aside = interrupted(w, co); (aside / ".gitignore").unlink()
+    aside = set_aside(w, co); (aside / ".gitignore").unlink()
     wk(A, "close", w["id"]); assert not aside.exists() and leftovers(A) == []
 
 def closing_state_after_save():
