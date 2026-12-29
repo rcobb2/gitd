@@ -375,6 +375,7 @@ priv fn change_locked(repo: git.Repo, u: Update, keep_old: bool, now: i64, root:
         if current is .Some(old) {
             if keep_old { record_kept(repo, old, now)? }
             delete_ref(repo, u.name)?
+            if gitd.shadow.public_ref(u.name) { gitd.shadow.record(root, repo.common_dir, u.name, old, "delete") }
         }
         return false
     }
@@ -386,6 +387,9 @@ priv fn change_locked(repo: git.Repo, u: Update, keep_old: bool, now: i64, root:
     }
     clear_empty_dirs(path, 0)?
     publish("$path.lock", path, "${u.new}\n")?
+    if current.is_none() && gitd.shadow.public_ref(u.name) {
+        gitd.shadow.record(root, repo.common_dir, u.name, u.new, "create")
+    }
     true
 }
 

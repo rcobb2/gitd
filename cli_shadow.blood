@@ -3,6 +3,8 @@ namespace gitd.cli_shadow
 priv const USAGE: str = """
 usage: gitd shadow init
        gitd shadow status
+       gitd shadow acknowledge
+       gitd shadow acknowledge <repo> <missing-checkpoint>
        gitd shadow check [repo]
        gitd shadow log <repo> [branch]
        gitd shadow restore [repo [branch]] [--at TIME] [--from PATH]
@@ -11,17 +13,20 @@ Stop the keeper before restoring. Use --from PATH to restore a lost root.
 TIME is a timestamp from shadow log, or Unix seconds.
 """
 
-priv struct RestoreArgs { names: Vec<str>, until: i64, source: Option<str> }
+priv struct RestoreArgs { names: Vec<str>, until: i64, token: str, source: Option<str> }
 
 priv fn arguments(words: Vec<str>) -> RestoreArgs fails { gitd.Error } {
-    let opts = RestoreArgs { names: [], until: gitd.shadow.LATEST, source: .None }
+    let opts = RestoreArgs { names: [], until: gitd.shadow.LATEST, token: "", source: .None }
     let i: u64 = 1
     while i < words.len() {
         let arg = words[i].clone()
         i += 1
         if arg == "--at" || arg == "--from" {
             if i >= words.len() { fail gitd.shadow.refusal(USAGE) }
-            if arg == "--at" { opts.until = gitd.shadow.before(words[i])? }
+            if arg == "--at" {
+                opts.until = gitd.shadow.before(words[i])?
+                opts.token = words[i].clone()
+            }
             else { opts.source = .Some(words[i].clone()) }
             i += 1
         } else {
@@ -42,43 +47,68 @@ priv fn env() -> Vec<str> needs { std.sys.Env } {
     gitd.gitcmd.environment(["GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_NO_REPLACE_OBJECTS=1"])
 }
 
+// Stock fsck labels object-format diagnostics separately from hash, link,
+// pack, and ref failures. The archive must retain objects the keeper accepted.
+priv fn format_errors_only(stderr: str) -> bool {
+    let structural: Vec<str> = ["hashMismatch:", "badObjectSha1:", "badTree:", "badTreeSha1:",
+        "badParentSha1:", "missingTree:", "missingObject:", "nullSha1:",
+        "gitattributesMissing:", "gitmodulesMissing:"]
+    let found = false
+    for line in stderr.split("\n") {
+        if line.is_empty() || line.starts_with("warning ") || line.starts_with("warning:") || line.starts_with("notice:") { continue }
+        let words = line.split(" ")
+        if words.len() < 5 || words[0] != "error" || words[1] != "in" ||
+            (words[2] != "commit" && words[2] != "tag" && words[2] != "tree" && words[2] != "blob") ||
+            !words[3].ends_with(":") || !gitd.shadow.object(words[3][0..words[3].len() - 1]) ||
+            !words[4].ends_with(":") || structural.contains(words[4]) {
+            return false
+        }
+        found = true
+    }
+    found
+}
+
 priv fn verify(root: str, archive: str, names: Vec<str>)
     -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let high_water = gitd.shadow.clock("$archive/clock")?
     let behind = !gitd.shadow.check_metadata(archive)?
+    if high_water == 0 && !behind { fail gitd.shadow.refusal("missing shadow clock") }
+    let inventory = gitd.shadow.catalog_names(archive)?
     for name in names {
-        let catalog = gitd.shadow.read_catalog(archive, name)?
         if !std.sys.Fs.exists("$archive/repos/$name.git")? {
-            if catalog is .Some(saved) && !saved.last.is_empty() { fail gitd.shadow.refusal("$name: archived repository is missing") }
+            if inventory.contains(name) { fail gitd.shadow.refusal("$name: archived repository is missing") }
             behind = true
             continue
         }
         let repo = gitd.repo.open(archive, name)?
         if std.sys.Fs.exists("${repo.common_dir}/objects/info/alternates")? { fail gitd.shadow.refusal("$name: shadow uses alternates") }
-        let args: Vec<str> = ["-c", "fsck.missingSpaceBeforeEmail=ignore", "fsck", "--full", "--no-reflogs", "--no-dangling"]
+        let args: Vec<str> = ["fsck", "--full", "--no-reflogs", "--no-dangling", "--no-progress"]
         let out = gitd.gitcmd.exec_with_environment(repo.common_dir, args, env(), 7_200_000_000_000, 1048576)?
-        if out.code != 0 || out.truncated {
+        if out.truncated || (out.code != 0 && (!format_errors_only(out.stderr) || !out.stdout.is_empty())) {
             fail gitd.shadow.refusal("$name: ${gitd.gitcmd.failure(args, out).message()}")
         }
         let pins = std.Set<str>.new()
-        for r in gitd.refs.merged(repo)? {
+        let refs = gitd.refs.merged(repo)?
+        gitd.shadow.check_history(repo, refs)?
+        for r in refs {
             if r.name.starts_with("refs/shadow/objects/") && r.target is .Direct { oid } &&
                 r.name == "refs/shadow/objects/${oid.to_hex()}" { let _ = pins.insert(oid.to_hex()) }
         }
         let dir = gitd.shadow.checkpoint_dir(repo)
-        if catalog is .Some(saved) && !saved.last.is_empty() && !std.sys.Fs.exists("$dir/${saved.last}")? {
-            fail gitd.shadow.refusal("$name: missing checkpoint ${saved.last}")
-        }
-        for e in gitd.shadow.entries(dir)? {
-            if !(e.kind is .File) || gitd.shadow.time_of(e.name).is_none() { continue }
-            let snap = gitd.shadow.read_checkpoint(dir, e.name)?
+        let latest: Option<gitd.shadow.Snapshot> = .None
+        for key in gitd.shadow.record_keys(dir, gitd.shadow.LATEST)? {
+            let snap = gitd.shadow.read_checkpoint(dir, key)?
+            if latest.is_none() { latest = .Some(snap.clone()) }
             for id in gitd.shadow.checkpoint_ids(snap) {
-                if !pins.contains(id) { fail gitd.shadow.refusal("$name: checkpoint ${e.name} has a missing object ref $id") }
+                if !pins.contains(id) { fail gitd.shadow.refusal("$name: checkpoint $key has a missing object ref $id") }
             }
+        }
+        if latest is .Some(saved) && !saved.refs.is_empty() && !(refs.any { r => r.name.starts_with("refs/shadow/history/") }) {
+            fail gitd.shadow.refusal("$name: missing shadow history")
         }
         if std.sys.Fs.exists("$root/repos/$name.git")? {
             let source = gitd.repo.open(root, name)?
             let current = gitd.shadow.current_tips(gitd.refs.merged(source)?)
-            let latest = gitd.shadow.snapshot(dir, gitd.shadow.LATEST)?
             if latest.is_none() || (latest is .Some(snap) && snap.refs != current) { behind = true }
         }
     }
@@ -163,7 +193,7 @@ pub fn command(root: str, words: Vec<str>) -> u8
             let archive = std.sys.Fs.resolve(path)?
             let name: Option<str> = if opts.names.is_empty() { .None } else { .Some(opts.names[0].clone()) }
             let branch: Option<str> = if opts.names.len() < 2 { .None } else { .Some(opts.names[1].clone()) }
-            let result = gitd.shadow.restore(archive, root, name, branch, opts.until, env())?
+            let result = gitd.shadow.restore(archive, root, name, branch, opts.until, opts.token, env())?
             std.sys.Stdio.write_out("${result.summary}\n")?
             if !name.is_some() { std.sys.Stdio.eprintln("restore the private identity and signing keys separately to use secrets") }
             for skipped in result.skipped { std.sys.Stdio.eprintln("skipped $skipped") }
@@ -179,6 +209,14 @@ pub fn command(root: str, words: Vec<str>) -> u8
             return 0
         }
         if verb == "status" && words.len() == 1 { return status(root, path)? }
+        if verb == "acknowledge" && words.len() == 1 {
+            try { std.sys.Fs.remove("$root/${gitd.shadow.CAPTURE_ERROR}")? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => {},
+                _ => ?,
+            }
+            gitd.shadow.sync_dir(root)?
+            return 0
+        }
         if verb == "_init" && words.len() == 1 { gitd.shadow.enroll(root, path)?; return 0 }
         if verb == "init" && words.len() == 1 {
             let cmd = std.sys.command(std.sys.Process.self_path()?)
@@ -195,6 +233,25 @@ pub fn command(root: str, words: Vec<str>) -> u8
         }
         let _ = gitd.shadow.open(root, path)?
         match verb {
+            "acknowledge" if words.len() == 3 => {
+                let repo = gitd.repo.open(path, words[1])?
+                let dir = gitd.shadow.checkpoint_dir(repo)
+                let key = words[2].clone()
+                let lane = std.sys.Fs.try_lock_path("$path/update")?
+                let .Some(held) = move lane else { fail gitd.shadow.refusal("another shadow update is running") }
+                defer std.sys.Fs.Lock.release(move held)
+                let keys = gitd.shadow.record_keys(dir, gitd.shadow.LATEST)?
+                if keys.is_empty() || keys[0] == key || !keys.contains(key) || std.sys.Fs.exists("$dir/$key")? {
+                    fail gitd.shadow.refusal("can only acknowledge a missing checkpoint with a newer replacement")
+                }
+                let _ = gitd.shadow.read_checkpoint(dir, keys[0])?
+                gitd.shadow.directory("$dir/.acknowledged")?
+                std.sys.Fs.rename("$dir/.hashes/$key", "$dir/.acknowledged/$key")?
+                gitd.shadow.sync_dir("$dir/.acknowledged")?
+                gitd.shadow.sync_dir("$dir/.hashes")?
+                std.sys.Stdio.write_out("acknowledged missing checkpoint $key; run shadow check to clear status\n")?
+                0
+            },
             "check" if words.len() <= 2 => {
                 let names: Vec<str> = if words.len() == 2 { [words[1].clone()] } else {
                     let all = gitd.repo.list(path)?
@@ -220,8 +277,7 @@ pub fn command(root: str, words: Vec<str>) -> u8
                 let repo = gitd.repo.open(path, words[1])?
                 for r in gitd.shadow.log(repo)? {
                     if words.len() == 2 || r.name == "refs/heads/${words[2]}" || r.name == "refs/tags/${words[2]}" || r.name == words[2] {
-                        let kind = if r.until { "until" } else { "seen" }
-                        std.sys.Stdio.write_out("${r.when}\t${r.oid}\t${r.name}\t$kind\n")?
+                        std.sys.Stdio.write_out("${r.when}\t${r.oid}\t${r.name}\t${r.kind}\n")?
                     }
                 }
                 0

@@ -3,7 +3,9 @@ import errno
 import hashlib
 import os
 import pathlib
+import random
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -373,6 +375,106 @@ def historical_interval():
     assert node.ref(restored) == b, (restored, entries(node, "work"))
 
 
+def timeline_model():
+    rng = random.Random(143)
+    node = provision("timeline")
+    live = {}
+    points = []
+    refs = ["refs/heads/work", "refs/heads/side", "refs/heads/never"]
+
+    def sample():
+        points.append((time.time_ns(), live.copy()))
+
+    def push(ref, oid):
+        node.push(oid or "", ref)
+        if oid:
+            live[ref] = oid
+        else:
+            live.pop(ref)
+        sample()
+
+    sample()
+    push(refs[0], commit())
+    checkpoint(node, live.copy())
+    hidden = node.archive.with_suffix(".offline")
+    for _ in range(4):
+        node.archive.rename(hidden)
+        for _ in range(9):
+            ref = rng.choice(refs[:2])
+            old = live.get(ref)
+            if old and rng.randrange(4) == 0:
+                push(ref, None)
+            else:
+                push(ref, commit(old) if old and rng.randrange(2) else commit())
+        # Sample the final push in the outage before the archive can observe it.
+        node.stop()
+        hidden.rename(node.archive)
+        update(node)
+        node.start()
+    node.stop()
+    for at, expected in rng.sample(points, len(points)):
+        for ref in refs:
+            result = cli(node, "shadow", "restore", "project", ref, "--at", str(at), ok=ref in expected)
+            if ref in expected:
+                assert node.ref(result.stdout.split()[-1]) == expected[ref], (at, ref, result.stdout)
+    until = next(line.split("\t") for line in cli(node, "shadow", "log", "project").stdout.splitlines()
+                 if line.endswith("\tuntil"))
+    result = cli(node, "shadow", "restore", "project", until[2], "--at", until[0])
+    assert node.ref(result.stdout.split()[-1]) == until[1]
+
+
+def damaged_archive_indexes():
+    node = provision("indexes")
+    tip = commit()
+    node.push(tip)
+    checkpoint(node, {"refs/heads/main": tip})
+    node.stop()
+    config = node.root / "config"
+    config.write_text(config.read_text() + "\n# second metadata version\n")
+    secret = node.root / "secret"
+    secret.mkdir(exist_ok=True, mode=0o700)
+    for name in ("trusted", "revoked", "versions"):
+        (secret / name).write_text("\n")
+    update(node)
+    newest = max((node.archive / "metadata").glob("[0-9]*"))
+    clock = node.archive / "clock"
+    clock.write_bytes(b"2" + clock.read_bytes()[1:])
+    assert "clock" in cli(node, "shadow", "check", ok=False).stderr
+    newest.write_bytes(b"x" + newest.read_bytes()[1:])
+    lost = Keeper("indexes-lost")
+    lost.root.rmdir()
+    restored = cli(lost, "shadow", "restore", "--from", node.archive, ok=None)
+    assert newest.name in restored.stderr and "skipped" in restored.stderr, restored
+    assert lost.ref() == tip
+    fixed = Keeper("indexes-with-trust")
+    fixed.root.rmdir()
+    clock.write_bytes(b"broken\n")
+    catalog = node.archive / "catalog" / hashlib.sha256(b"project").hexdigest()
+    catalog.write_bytes(b"broken\n")
+    update(node)
+    cli(fixed, "shadow", "restore", "--from", node.archive)
+    for name in ("trusted", "revoked", "versions"):
+        assert stat.S_IMODE((fixed.root / "secret" / name).stat().st_mode) == 0o600
+    assert not clock.exists() or clock.read_bytes() != b"broken\n"
+    assert all(row.read_bytes() != b"broken\n" for row in (node.archive / "catalog").iterdir() if row.is_file())
+
+
+def persistent_capture_warning():
+    node = provision("capture-warning")
+    tip = commit()
+    node.push(tip)
+    checkpoint(node, {"refs/heads/main": tip})
+    warning = node.root / "shadow-capture-error"
+    warning.write_text("a displaced tip could not be queued\n")
+    later = commit(tip)
+    node.push(later)
+    checkpoint(node, {"refs/heads/main": later})
+    assert warning.exists()
+    assert "could not be queued" in status(node).stderr
+    cli(node, "shadow", "acknowledge")
+    assert not warning.exists()
+
+
 def check_inventory_and_hashes():
     node = provision("inventory")
     tip = commit()
@@ -393,6 +495,9 @@ def check_inventory_and_hashes():
     refs.rename(bare / "hidden-refs")
     cli(node, "shadow", "check", ok=False)
     (bare / "hidden-refs").rename(refs)
+    (refs / "history").rename(bare / "hidden-history")
+    cli(node, "shadow", "check", ok=False)
+    (bare / "hidden-history").rename(refs / "history")
     bare.rename(node.archive / "hidden-repo")
     cli(node, "shadow", "check", ok=False)
     (node.archive / "hidden-repo").rename(bare)
@@ -413,12 +518,54 @@ def corrupt_checkpoint_fallback():
     node.stop()
     bare = node.archive / "repos/project.git"
     broken = max((bare / "gitd/shadow-checkpoints").glob("[0-9]*"))
-    broken.write_bytes(b"{invalid")
-    lost = Keeper("fallback-lost")
+    original = broken.read_bytes()
+    for damage in ("checksum", "missing", "objects"):
+        if damage == "checksum":
+            broken.write_bytes(b"{invalid")
+        elif damage == "missing":
+            broken.unlink()
+        else:
+            broken.write_bytes(original)
+            # Unrelated previous tip and required objects remain readable.
+            packs = bare / "objects/pack"
+            for pack in packs.glob("*.pack"):
+                if latest in git("verify-pack", "-v", pack.with_suffix(".idx"), cwd=bare):
+                    pack.rename(pack.with_suffix(".hidden"))
+                    break
+            else:
+                raise AssertionError("latest object was not found in archive packs")
+        lost = Keeper(f"fallback-{damage}")
+        lost.root.rmdir()
+        result = cli(lost, "shadow", "restore", "project", "--from", node.archive, ok=False)
+        assert broken.name in result.stderr and "skipped" in result.stderr, result
+        assert lost.ref() == older
+    pack.with_suffix(".hidden").rename(pack)
+    original = broken.read_bytes()
+    broken.unlink()
+    cli(node, "shadow", "check", ok=False)
+    update(node)
+    assert broken.read_bytes() == original
+    cli(node, "shadow", "check")
+    broken.unlink()
+    newer = commit(latest)
+    detached = node.archive.with_suffix(".offline")
+    node.archive.rename(detached)
+    node.start()
+    node.push(newer)
+    node.stop()
+    detached.rename(node.archive)
+    update(node)
+    cli(node, "shadow", "check", ok=False)
+    cli(node, "shadow", "acknowledge", "project", broken.name)
+    cli(node, "shadow", "check")
+    lost = Keeper("fallback-acknowledged")
     lost.root.rmdir()
-    cli(lost, "shadow", "restore", "project", "--from", node.archive)
+    result = cli(lost, "shadow", "restore", "project", "--from", node.archive, "--at", broken.name, ok=False)
+    assert broken.name in result.stderr and "skipped" in result.stderr, result
     assert lost.ref() == older
-    newest = commit(latest)
+    broken = max((bare / "gitd/shadow-checkpoints").glob("[0-9]*"))
+    broken.write_bytes(b"{invalid")
+    newest = commit(newer)
     node.start()
     node.push(newest)
     wait(lambda: any(r[1] == newest for r in entries(node)), 25)
@@ -430,10 +577,14 @@ def accepts_keeper_objects():
     base = commit()
     node.push(base)
     checkpoint(node, {"refs/heads/main": base})
-    data = f"tree {tree}\nparent {base}\nauthor fixture<fixture@example.invalid> 100 +0000\ncommitter fixture <fixture@example.invalid> 100 +0000\n\nodd\n"
-    odd = git("hash-object", "--literally", "-w", "-t", "commit", "--stdin", cwd=src, inp=data.encode())
-    node.push(odd)
-    checkpoint(node, {"refs/heads/main": odd})
+    for author in ("fixture<fixture@example.invalid> 100 +0000",
+                   "fixture <fixture@example.invalid> 100 0000",
+                   "fixture <fixture@example.invalid>100 +0000",
+                   "fixture <fixture@example.invalid> 0100 +0000"):
+        data = f"tree {tree}\nparent {base}\nauthor {author}\ncommitter fixture <fixture@example.invalid> 100 +0000\n\nodd\n"
+        base = git("hash-object", "--literally", "-w", "-t", "commit", "--stdin", cwd=src, inp=data.encode())
+        node.push(base)
+        checkpoint(node, {"refs/heads/main": base})
     cli(node, "shadow", "check")
 
 
@@ -455,6 +606,21 @@ def symlinked_repos():
     hidden.rename(node.archive)
     update(node)
     assert {e[1] for e in entries(node, "main")} >= {base, pending, newest}
+    node.bare().rename(actual / "hidden")
+    cli(node, "shadow", "restore", "project")
+    assert node.ref() == newest
+
+
+def unreadable_ref_no_duplicates():
+    node = provision("unreadable", start=False)
+    tip = commit()
+    git("-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--no-write-fetch-head", src, tip, cwd=node.bare())
+    git("update-ref", "refs/heads/main", tip, cwd=node.bare())
+    bad = node.bare() / "refs/heads/broken"
+    bad.write_text("broken\n")
+    for _ in range(3):
+        update(node, ok=False)
+    assert [r[1] for r in entries(node, "main")] == [tip]
 
 
 def bounded_queue_scan():
@@ -789,8 +955,9 @@ def cost():
 sections = ((tmpfs_child,) if wanted == ["tmpfs_child"] else (layout_cost,) if wanted == ["layout_cost"] else
             (basic_history, unavailable_shadow, damaged_shadow, full_shadow, interrupted_updates,
              interrupted_restore, storm, total_loss_and_peer_catchup, historical_interval,
-             check_inventory_and_hashes, corrupt_checkpoint_fallback, accepts_keeper_objects,
-             symlinked_repos, bounded_queue_scan, checkpoint_fanout, partial_root_restore,
+              timeline_model, damaged_archive_indexes, persistent_capture_warning,
+              check_inventory_and_hashes, corrupt_checkpoint_fallback, accepts_keeper_objects,
+              symlinked_repos, unreadable_ref_no_duplicates, bounded_queue_scan, checkpoint_fanout, partial_root_restore,
              clock_regression, stalled_status_and_shutdown, stalled_git_shutdown, destination_changed, cost))
 ran = 0
 for test in sections:

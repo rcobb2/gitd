@@ -20,19 +20,42 @@ pub fn event_at(time: i64) -> str needs { std.sys.Fs } {
 
 pub fn clock(path: str) -> i64 needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
     let .Some(value) = text(path, 128)? else { return 0 }
-    let .Some(time) = time_of(value.trim()) else { fail refusal("invalid shadow clock: $path") }
+    let fields = value.trim().split("\t")
+    if fields.is_empty() { fail refusal("invalid shadow clock: $path") }
+    let parsed: Option<i64> = try std.num.parse_i64(fields[0])
+    let .Some(time) = parsed else { fail refusal("invalid shadow clock: $path") }
+    if time < 0 || time == LATEST || fields[0] != "$time" ||
+        (fields.len() != 1 && (fields.len() != 2 || fields[1] != digest(fields[0]))) {
+        fail refusal("invalid shadow clock: $path")
+    }
     time
 }
 
+pub fn save_clock(path: str, time: i64) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    std.sys.Fs.write_durable(path, "$time\t${digest("$time")}\n", .Stable)?
+}
+
 pub fn next_time(root: str, floor: i64 = 0) -> i64
-    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError, git.Error } {
     let lock = std.sys.Fs.lock_path("$root/shadow-time")?
     defer std.sys.Fs.Lock.release(move lock)
     let path = "$root/shadow-clock"
-    let previous = std.num.max(clock(path)?, floor)
-    if previous == LATEST { fail refusal("shadow clock exhausted") }
+    let cached: Option<i64> = try clock(path)
+    let previous = std.num.max(cached ?? 0, floor)
+    if cached.is_none() || previous == 0 {
+        for name in gitd.repo.list(root)? {
+            let repo = gitd.repo.open(root, name)?
+            let unreadable: Vec<str> = []
+            for r in gitd.refs.shadow_queue(repo, mut unreadable)? {
+                let tail = r.name[PENDING.len()..r.name.len()]
+                let end = tail.find("/") ?? tail.len()
+                previous = std.num.max(previous, time_of(tail[0..end]) ?? 0)
+            }
+        }
+    }
+    if previous >= LATEST - 1 { fail refusal("shadow clock exhausted") }
     let time = std.num.max(std.sys.Clock.wall().ns, previous + 1)
-    std.sys.Fs.write_durable(path, "$time\n", .Stable)?
+    save_clock(path, time)?
     time
 }
 
@@ -52,7 +75,7 @@ priv fn primary(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.Io
     .None
 }
 
-pub fn record(root: str, dir: str, name: str, old: git.Oid) needs { std.sys.Fs, std.sys.Clock } {
+pub fn record(root: str, dir: str, name: str, id: git.Oid, boundary: str = "") needs { std.sys.Fs, std.sys.Clock } {
     let found: Option<Option<str>> = if root.is_empty() { try primary(dir) }
         else { .Some(.Some(root.clone())) }
     if (found ?? .None) is .Some(root) {
@@ -62,10 +85,11 @@ pub fn record(root: str, dir: str, name: str, old: git.Oid) needs { std.sys.Fs, 
         if cfg is .Some(active) && (active.shadow.is_none() || active.role != .Keeper) { return }
         let saved: Option<()> = try {
             let stamp = event_at(next_time(root)?)
-            put_ref(dir, "$PENDING$stamp/${name[5..name.len()]}", old.to_hex())?
+            let kind = if boundary.is_empty() { "" } else { "$boundary/" }
+            put_ref(dir, "$PENDING$stamp/$kind${name[5..name.len()]}", id.to_hex())?
         }
         if saved.is_none() {
-            let _ = try std.sys.Fs.write_durable("$root/$CAPTURE_ERROR", "a displaced tip could not be queued: $name\n", .Stable)
+            let _ = try std.sys.Fs.write_durable("$root/$CAPTURE_ERROR", "a shadow event could not be queued: $name\n", .Stable)
         }
     }
 }
