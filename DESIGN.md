@@ -119,7 +119,15 @@ commutative, associative, and idempotent. No rule depends on age, connectivity, 
 - Pass repo names without `.git`. Peer URLs use MagicDNS names, because serve routes by `Host`.
 - Answer a repo the caller may not read exactly like one that does not exist.
 
-### upload, receive, serve
+### Protected branches, land
+`receive.Policy.rejection` names why a ref may not change; `protect_default` guards the branch HEAD names against
+deletion and any update that does not descend from the old tip (`reach.descends_from`, in the quarantined store).
+`protect.<repo|*>` refuses every push to matching branches on both doors. `unsafe-push.<repo> = yes` lifts both, on
+the local door only. Sync, `publish` fetches and `land` do not go through `receive` and are not affected.
+
+`land` runs on the keeper: `merge-tree --write-tree` without a checkout, a connectivity check, then one
+compare-and-swap under the repo lane after checking that the source has not moved. It never forces.
+
 Fetch, push and HTTP routing. `serve.App(Site { root, capability, door }, gates, stop)` is one `httpd.Handler`
 per listener. At startup `serve` removes the ref locks a killed server left (only those with a gitd witness).
 `tests/e2e.py` drives the built binary with stock git; every change must keep it passing. `tests/server.py`

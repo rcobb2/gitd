@@ -48,6 +48,11 @@ A new checkout holds one commit, a resumed or opened one only the commits its ba
 `git log`, `blame`, `merge-base`, `describe` and merges of other branches can be incomplete
 or wrong. Run `gitd worker history` first to download the rest.
 
+## Getting work into `main`
+
+A push to `main` may be refused as protected. Do not look for a way around it: push your own branch and say it is
+ready. `gitd land <repo> <branch>` merges it on the keeper; run it only if you were asked to.
+
 ## Subagents
 
 ```sh

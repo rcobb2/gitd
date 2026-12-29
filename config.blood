@@ -19,6 +19,11 @@ pub struct Peer { pub name: str, pub url: str }
 @derive(Show, Eq)
 pub struct Raw { pub key: str, pub value: str, pub line: u64 }
 
+pub struct Protection {
+    pub repo: str,
+    pub branches: Vec<str>,
+}
+
 pub struct Config {
     /// Lowercased. `.None` means: use this machine's tailnet name.
     pub node: Option<str>,
@@ -31,6 +36,8 @@ pub struct Config {
     pub maintenance: bool,
     pub peers: Vec<Peer>,
     pub remote: Vec<Raw>,
+    pub protect: Vec<Protection>,
+    pub unsafe_push: Vec<str>,
 }
 
 pub fn defaults() -> Config {
@@ -43,6 +50,8 @@ pub fn defaults() -> Config {
         maintenance: true,
         peers: Vec.new(),
         remote: Vec.new(),
+        protect: Vec.new(),
+        unsafe_push: Vec.new(),
     }
 }
 
@@ -147,6 +156,26 @@ priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error }
         add_peer(mut c, value, line)?
     } else if key == "remote" || key.starts_with("remote.") {
         c.remote.push(Raw { key: key.clone(), value: value.clone(), line })
+    } else if key.starts_with("protect.") {
+        let repo = key[8..key.len()].clone()
+        if repo != "*" && !gitd.repo.valid_name(repo) { fail bad(line, "invalid protect repository") }
+        let branches: Vec<str> = []
+        for entry in value.split(",") {
+            let pattern = entry.trim()
+            let glob = pattern.ends_with("*")
+            let sample = if glob { "${pattern[0..pattern.len() - 1]}x" } else { pattern.clone() }
+            if !gitd.refs.valid_ref_name("refs/heads/$sample") {
+                fail bad(line, "protect expects branch names or prefixes ending in *")
+            }
+            branches.push(pattern.clone())
+        }
+        c.protect.push(Protection { repo, branches })
+    } else if key.starts_with("unsafe-push.") {
+        let repo = key[12..key.len()].clone()
+        if !gitd.repo.valid_name(repo) || value != "yes" {
+            fail bad(line, "expected unsafe-push.<repo> = yes")
+        }
+        c.unsafe_push.push(repo)
     } else {
         fail bad(line, "unknown key `$key`")
     }

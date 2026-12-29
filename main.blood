@@ -12,6 +12,7 @@ usage: gitd <command> [--root DIR]
   watch <repo>     print ref changes as they happen
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
+  land ...         fast-forward or merge a branch on the keeper
   publish ...      send finished branches to GitHub or another remote
 
 Run `gitd <command> help` for details.
@@ -60,6 +61,7 @@ pub fn main() -> u8 {
                     if json { say("${std.json.encode(names)}\n") } else { for r in names { say("${r}\n") } }
                 }
                 "publish" => return gitd.cli_publish.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "land" => return gitd.cli_land.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "setup" => {
                     let c = gitd.config.load(a.root)?
                     say("# 1. Merge this into your tailnet policy (admin console, Access controls):\n\n")

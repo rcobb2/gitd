@@ -39,6 +39,24 @@ gitd worker close         # saves uncommitted work too, then removes the checkou
 gitd worker resume project <worker>                       # pick it up again, here or on another machine
 ```
 
+## Finished work and `main`
+
+Nobody can delete a repo's default branch or force-push it, agents included. To take no direct pushes at all:
+
+```
+# ~/.gitd/config
+protect.project = main,release/*      # or protect.* for every repo
+```
+
+Finished branches then go in on purpose, as a fast-forward or a clean merge, never by force:
+
+```sh
+gitd land project agent/laptop/tidy-dingo-ce822b/fix-the-parser      # --onto BRANCH for another target
+```
+
+This prevents accidents, not malice: agents running as your own user can edit the config or the files. A real
+boundary needs a separate user or container for them. `unsafe-push.project = yes` lifts the rules on this machine.
+
 ## For agents
 
 ```sh

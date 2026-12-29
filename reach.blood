@@ -50,6 +50,28 @@ priv fn bounded(n: u64, max: u64) fails { gitd.Error } {
     if n >= max { fail gitd.Error.Refused { msg: "object walk limit exceeded" } }
 }
 
+/// A fast-forward must have a commit-parent path to the advertised old tip.
+/// Use the quarantined store and don't infer parentage from ref names.
+pub fn descends_from(mut store: gitd.objread.Store, old: git.Oid, new: git.Oid) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(walk_key()?)
+    // Breadth first: the old tip is normally close to the new one, while a merged side branch can lead
+    // through the whole history before it.
+    let pending: Vec<git.Oid> = [new]
+    let next: u64 = 0
+    while next < pending.len() {
+        let oid = pending[next]
+        next += 1
+        if oid == old { return true }
+        if seen.contains(Key { oid }) || store.is_shallow(oid) { continue }
+        if seen.len() >= MAX_OBJECTS { return false }
+        seen.insert(Key { oid }, true)
+        let links: Option<gitd.objread.Links> = try store.read_commit(oid)
+        if links is .Some(commit) { for parent in commit.parents { pending.push(parent) } }
+    }
+    false
+}
+
 @derive(Copy)
 priv struct Edge {
     oid: git.Oid
