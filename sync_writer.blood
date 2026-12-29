@@ -13,6 +13,7 @@ priv struct WriterMemory {
     generation: gitd.syncstate.Node
     offset: i64
     repos: std.BTreeMap<str, RepoWriter>
+    verified: std.BTreeMap<str, Vec<str>>
 }
 
 pub shareable service Writers {
@@ -20,6 +21,9 @@ pub shareable service Writers {
     fn retired(repo: str) -> Vec<(gitd.syncstate.Node, u64)>
     fn replace(repo: str, node: gitd.syncstate.Node)
     fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State)
+    /// Sorted ids whose whole history this process has walked in this repository.
+    fn verified(repo: str) -> Vec<str>
+    fn set_verified(repo: str, ids: Vec<str>)
 }
 
 pub fn clock_offset() -> i64 needs { std.sys.Clock } {
@@ -31,7 +35,7 @@ priv fn clock_jumped(previous: i64, now: i64) -> bool {
 }
 
 priv fn writer_memory(node: gitd.syncstate.Node, offset: i64) -> std.sync.Mutex<WriterMemory> {
-    std.sync.Mutex.new(WriterMemory { generation: node.clone(), offset, repos: std.BTreeMap.new() })
+    std.sync.Mutex.new(WriterMemory { generation: node.clone(), offset, repos: std.BTreeMap.new(), verified: std.BTreeMap.new() })
 }
 
 pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers needs { std.sys.Random } {
@@ -75,6 +79,12 @@ pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers 
             retire(mut entry, node, m.generation)
             m.repos.insert(repo.clone(), move entry)
         }
+    }
+
+    fn verified(repo: str) -> Vec<str> { memory.with { m => m.verified.get_cloned(repo) ?? [] } }
+
+    fn set_verified(repo: str, ids: Vec<str>) {
+        memory.with { mut m => m.verified.insert(repo.clone(), ids.clone()) }
     }
 
     fn recorded(repo: str, node: gitd.syncstate.Node, state: gitd.syncstate.State) {

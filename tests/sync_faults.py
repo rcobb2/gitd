@@ -589,6 +589,29 @@ def ordinary_restore():
         assert set(heads) == {f"main {base}", f"w {new}", f"later {later}"}, (node.name, heads)
 
 
+def idle_keeper_is_cheap():
+    """Rounds that find nothing new must not walk the whole history again (that took over 1000 ticks)."""
+    a, b, base = pair("idle")
+    count = 60000
+    stream = "".join(f"commit refs/heads/long\ncommitter t <t@example.com> {1700000000 + i} +0000\ndata 1\nx\n"
+                     f"M 644 inline n\ndata <<E\n{i}\nE\n\n" for i in range(count))
+    git("fast-import", "--quiet", "--force", cwd=src, inp=stream.encode())
+    tip = git("rev-parse", "refs/heads/long", cwd=src)
+    a.push(tip, "refs/heads/long")
+    converged(tip, "refs/heads/long", seconds=120)
+    time.sleep(3)
+
+    def ticks():
+        fields = pathlib.Path(f"/proc/{a.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+    before = ticks()
+    for _ in range(10):
+        a.now()
+        time.sleep(1)
+    used = ticks() - before
+    assert used < 750, f"{used} ticks for ten idle rounds"
+
+
 def duplicate_keeper_name():
     a, b, _ = pair("names")
     turn(False)
@@ -663,7 +686,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              projects_only_usable_versions, upgrades_local_v1, one_repo_backs_off, secret_mutation_wakes_sync,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
-             contact_repairs_collision, ordinary_restore, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails]
+             contact_repairs_collision, ordinary_restore, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails]
 
 ran = 0
 for test in SECTIONS:

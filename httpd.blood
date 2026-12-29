@@ -18,6 +18,8 @@ priv const CHUNK_LINE_LIMIT: u64 = 4096
 priv const DEFAULT_GZIP_LIMIT: u64 = 64 * 1024 * 1024
 priv const MAX_ACCEPTORS: u64 = 256
 priv const ACCEPT_WAIT: u64 = 250_000_000
+// An idle acceptor wakes only to look at `stop`; a connection wakes it at once. There are up to 192.
+priv const IDLE_WAIT: u64 = 1_000_000_000
 priv const ACCEPT_BACKOFF: i64 = 100_000_000
 priv const STOP_DRAIN: u64 = 2_000_000_000
 
@@ -874,7 +876,7 @@ priv fn accept_connections(listener: std.os.Fd, options: Options, stop: std.sync
         if stop_at(stop) != 0 { return }
         let fd = std.sys.Net.accept_nonblocking(listener) catch { e => {
             if e.kind is .WouldBlock {
-                let _ = std.sys.Poll.wait(mut poll, mut events, .Some(ACCEPT_WAIT))?
+                let _ = std.sys.Poll.wait(mut poll, mut events, .Some(IDLE_WAIT))?
             } else {
                 std.sys.Clock.sleep(std.time.Duration { ns: ACCEPT_BACKOFF })
             }

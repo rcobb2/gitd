@@ -218,30 +218,59 @@ priv fn state_text(repo: git.Repo, name: str) -> Option<str>
 
 // A missing object changes the view, never the causal state. Use a batch reachability
 // check on the ordinary path; only narrow down individual failures when necessary.
+/// Ids walked before and still anchored under TIP_PREFIX. The anchor has kept their objects from every
+/// repack since; a repository restored or recreated underneath us has lost it, and is walked again.
+priv fn known_complete(repo: git.Repo) -> Vec<str>
+    needs { std.sys.Fs, Writers } fails { git.Error, std.sys.IoError } {
+    let walked = Writers.verified(repo.common_dir)
+    let out: Vec<str> = []
+    if walked.is_empty() { return out }
+    for r in gitd.refs.merged(repo)? {
+        if !r.name.starts_with(TIP_PREFIX) { continue }
+        let .Direct { oid: id } = r.target else { continue }
+        let hex = id.to_hex()
+        if r.name == "$TIP_PREFIX$hex" && included(walked, hex) { out.push(hex) }
+    }
+    out.sort()
+    out
+}
+
+/// Which of the state's versions are here with their whole history. Only new ones are walked, and only
+/// down to known ones: walking everything on every round cost seconds of CPU on an idle keeper.
 priv fn complete_objects(repo: git.Repo, state: gitd.syncstate.State) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let store = gitd.objread.open(repo)?
-    defer gitd.objread.Store.close(move store)
+    needs { std.sys.Fs, std.sys.Random, Writers } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let known = known_complete(repo)?
+    let trusted: Vec<git.Oid> = []
+    for id in known { trusted.push(oid(id)?) }
     let ids: Vec<str> = []
     for name in state.names() {
         for e in state.siblings(name) { ids.push(e.oid.to_hex()) }
     }
     ids.sort()
     ids.dedup()
-    let complete: Vec<str> = []
+    let complete = ids.filter { id => included(known, id) }
+    ids = ids.filter { id => !included(known, id) }
+    if ids.is_empty() {
+        Writers.set_verified(repo.common_dir, complete)
+        return complete
+    }
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
     let at: u64 = 0
     while at < ids.len() {
         let end = std.num.min(at + 1024, ids.len())
         let tips: Vec<git.Oid> = []
         for i in at..end { tips.push(oid(ids[i])?) }
-        let connected: Option<bool> = try gitd.reach.connected(repo, mut store, tips, [])
+        let connected: Option<bool> = try gitd.reach.connected(repo, mut store, tips, trusted)
         for i in at..end {
             if connected == .Some(true) { complete.push(ids[i].clone()); continue }
-            let single: Option<bool> = try gitd.reach.connected(repo, mut store, [tips[i]], [])
+            let single: Option<bool> = try gitd.reach.connected(repo, mut store, [tips[i]], trusted)
             if single == .Some(true) { complete.push(ids[i].clone()) }
         }
         at = end
     }
+    complete.sort()
+    Writers.set_verified(repo.common_dir, complete)
     complete
 }
 
@@ -1286,7 +1315,7 @@ priv fn peer_slot(root: str, node: gitd.syncstate.Node, slots: PeerSlots, slot: 
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Git, Writers } {
     while !stopping(stop) {
         if assigned(slots, slot) is .Some(peer) { peer_loop(root, node, peer, stop, slots, slot) }
-        else { wait_tick() }
+        else { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
     }
 }
 
