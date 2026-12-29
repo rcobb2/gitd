@@ -586,7 +586,7 @@ pub fn import_repo(root: str, url: str, name: Option<str>, now: i64) -> Imported
     let opened = gitd.repo.open(root, repo)?
     let remote = Remote { repo: repo.clone(), url: url.clone(), name: DEFAULT_NAME.clone(), follow: .Keeper,
         branches: ["main", "master"], fetch_seconds: DEFAULT_FETCH_SECONDS }
-    let site = Site { remote, dir: opened.common_dir.clone(), repo: opened }
+    let site = Site { remote, dir: opened.common_dir.clone(), root: root.clone(), repo: opened }
     let got: Result<(u64, u64), gitd.Error> = try { import_flat(site, now)? }
     match got {
         .Ok((branches, tags)) => {

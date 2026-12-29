@@ -1,0 +1,718 @@
+namespace gitd.shadow
+
+const MARKER: str = ".gitd-shadow"
+const HISTORY: str = "refs/shadow/history/"
+const CHECKPOINTS: str = "gitd/shadow-checkpoints"
+const LIMIT: u64 = 96 * 1024 * 1024
+const BATCH: u64 = 128
+const TRANSFER: u64 = 2 * 3600 * 1_000_000_000
+const OUTPUT: u64 = 65536
+pub const LATEST: i64 = 9_223_372_036_854_775_807
+
+@derive(std.Json, Eq)
+pub struct Tip { pub name: str, pub oid: str }
+
+@derive(std.Json, Eq)
+pub struct Snapshot {
+    pub head: str,
+    pub refs: Vec<Tip>,
+    pub state: str,
+    pub view: str,
+    pub anchors: Vec<str>,
+}
+
+pub struct Entry { pub when: str, pub name: str, pub oid: str, pub kind: str }
+priv struct Pending { pending_ref: str, entry: Entry }
+@derive(std.Json)
+pub struct Catalog { pub name: str, pub last: str }
+
+pub fn refusal(msg: str) -> gitd.Error { gitd.Error.Refused { msg: msg.clone() } }
+
+pub fn text(path: str, limit: u64 = LIMIT) -> Option<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
+        _ => ?,
+    }
+    .Some(raw.to_str() catch { _ => fail refusal("invalid text in $path") })
+}
+
+pub fn entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        _ => ?,
+    }
+}
+
+pub fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn parent(path: str) -> str fails { gitd.Error } {
+    std.path.parent(path) catch { _ => fail refusal("cannot find parent of $path") }
+}
+
+pub fn directory(path: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    if path == "." || path == "/" { return }
+    let above = parent(path)?
+    directory(above)?
+    try {
+        if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail refusal("not a directory: $path") }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => {
+                    if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail refusal("not a directory: $path") }
+                },
+                _ => ?,
+            }
+            sync_dir(above)?
+        },
+        _ => ?,
+    }
+}
+
+pub fn put(path: str, data: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    directory(parent(path)?)?
+    std.sys.Fs.write_durable(path, data, .Stable)?
+}
+
+// Git fsck treats arbitrary files below refs/ as refs, even dot files. Keep
+// our write-durable staging files outside that tree until the atomic rename.
+pub fn put_ref(dir: str, name: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    let path = "$dir/$name"
+    let holder = parent(path)?
+    directory(holder)?
+    let stage = "$dir/gitd/shadow-ref-tmp/${event()}"
+    defer { let _ = try std.sys.Fs.remove(stage) }
+    put(stage, "$id\n")?
+    std.sys.Fs.rename(stage, path)?
+    sync_dir(holder)?
+}
+
+priv fn hex(s: str, len: u64) -> bool {
+    if s.len() != len { return false }
+    for c in s.chars() { if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9')) { return false } }
+    true
+}
+
+pub fn object(s: str) -> bool { hex(s, 40) && s != "0000000000000000000000000000000000000000" }
+
+pub fn owner(path: str) -> str needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let .Some(raw) = text("$path/$MARKER", 128)? else {
+        fail refusal("shadow missing, unmounted or not initialized: $path")
+    }
+    let parts = raw.trim().split(" ")
+    if parts.len() != 2 || parts[0] != "gitd-shadow-v1" || !hex(parts[1], 32) { fail refusal("invalid shadow owner marker") }
+    parts[1].clone()
+}
+
+pub fn configured(root: str) -> Option<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let cfg = gitd.config.load(root)?
+    if cfg.role != .Keeper { return .None }
+    cfg.shadow.clone()
+}
+
+pub fn separate(root: str, archive: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let left = std.sys.Fs.resolve(root)?
+    let right = std.sys.Fs.resolve(archive)?
+    if left == "/" || right == "/" || left == right || left.starts_with("$right/") || right.starts_with("$left/") {
+        fail refusal("the keeper and shadow must be separate directories")
+    }
+}
+
+pub fn open(root: str, path: str) -> str needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    separate(root, path)?
+    let id = owner(path)?
+    if text("$root/$OWNER", 128)? != .Some("$id\n") { fail refusal("shadow belongs to another keeper (owner marker mismatch)") }
+    id
+}
+
+pub fn enroll(root: str, path: str) needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, std.sys.IoError } {
+    separate(root, path)?
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail refusal("create an empty shadow directory first") }
+    if std.sys.Fs.stat(".")?.file_id() != std.sys.Fs.stat(path)?.file_id() { fail refusal("shadow destination changed before initialization") }
+    let lane = std.sys.Fs.lock_path("$root/shadow-init")?
+    defer std.sys.Fs.Lock.release(move lane)
+    if std.sys.Fs.exists("./$MARKER")? { let _ = open(root, path)?; return }
+    if !std.sys.Fs.list(".")?.is_empty() { fail refusal("shadow init requires an empty destination") }
+    let saved = text("$root/$OWNER", 128)?
+    let id = ""
+    if saved is .Some(value) { id = value.trim() }
+    else {
+        let raw = std.sys.Random.bytes(16) catch { _ => fail refusal("could not generate a shadow owner ID") }
+        let out = std.bytes.Bytes.new()
+        for byte in raw { out.push_hex(byte.to_u64(), 2, .Lower) }
+        id = out.to_str() ?? ""
+        put("$root/$OWNER", "$id\n")?
+    }
+    if !hex(id, 32) { fail refusal("invalid keeper shadow owner ID") }
+    put("./$MARKER", "gitd-shadow-v1 $id\n")?
+}
+
+pub fn time_of(token: str) -> Option<i64> {
+    if token.len() > 100 { return .None }
+    for ch in token.chars() { if ch != '-' && (ch < '0' || ch > '9') { return .None } }
+    let parts = token.split("-")
+    if parts.is_empty() || parts[0].is_empty() { return .None }
+    let n: Option<i64> = try std.num.parse_i64(parts[0])
+    n
+}
+
+pub fn before(token: str) -> i64 fails { gitd.Error } {
+    let .Some(n) = time_of(token) else { fail refusal("--at takes a time from shadow log or Unix seconds") }
+    if n < 9_000_000_000 && !token.contains("-") { n * 1_000_000_000 + 999_999_999 } else { n }
+}
+
+pub fn latest(dir: str, until: i64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let best = ""
+    let time: i64 = -1
+    for e in entries(dir)? {
+        if !(e.kind is .File) { continue }
+        let .Some(at) = time_of(e.name) else { continue }
+        if at <= until && (at > time || (at == time && std.text.cmp(e.name, best) is .Greater)) {
+            best = e.name.clone()
+            time = at
+        }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
+}
+
+priv fn history(tail: str, oid: str, kind: str) -> Option<Entry> {
+    let n = tail.find("/") ?? tail.len()
+    if n == tail.len() { return .None }
+    let when = tail[0..n].clone()
+    let rest = tail[n + 1..tail.len()].clone()
+    let kind = kind.clone()
+    let name = if kind == "until" && rest.starts_with("create/") {
+        kind = "create"
+        "refs/${rest[7..rest.len()]}"
+    } else if kind == "until" && rest.starts_with("delete/") {
+        kind = "delete"
+        "refs/${rest[7..rest.len()]}"
+    } else { "refs/$rest" }
+    if time_of(when).is_none() || !public_ref(name) || !gitd.refs.valid_ref_name(name) || !object(oid) { return .None }
+    .Some(Entry { when, name, oid: oid.clone(), kind })
+}
+
+pub fn log(repo: git.Repo) -> Vec<Entry> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for r in gitd.refs.merged(repo)? {
+        if r.name.starts_with(HISTORY) && r.target is .Direct { oid } {
+            let tail = r.name[HISTORY.len()..r.name.len()].clone()
+            let split = tail.find("/") ?? tail.len()
+            if split == tail.len() { continue }
+            let kind = tail[0..split].clone()
+            if kind != "seen" && kind != "until" && kind != "create" && kind != "delete" { continue }
+            if history(tail[split + 1..tail.len()].clone(), oid.to_hex(), kind) is .Some(e) { out.push(e) }
+        }
+    }
+    out.sort_by { a, b =>
+        match (time_of(b.when) ?? 0).cmp(time_of(a.when) ?? 0) {
+            .Equal => std.text.cmp(b.when, a.when),
+            order => order,
+        }
+    }
+    out
+}
+
+priv fn ref_put(repo: git.Repo, name: str, oid: str) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    if !gitd.refs.valid_ref_name(name) || !object(oid) { fail refusal("invalid shadow ref: $name") }
+    let path = "${repo.common_dir}/$name"
+    if text(path, 256)? is .Some(old) {
+        if old.trim() != oid { fail refusal("shadow ref already has another value: $name") }
+    } else { put_ref(repo.common_dir, name, oid)? }
+}
+
+priv fn archive(repo: git.Repo, e: Entry) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    let suffix = "${e.kind}/${e.when}/${e.name[5..e.name.len()]}"
+    ref_put(repo, "$HISTORY$suffix", e.oid)?
+    let proof = "${repo.common_dir}/gitd/shadow-history/$suffix"
+    if text(proof, 128)? != .Some("${e.oid}\n") { put(proof, "${e.oid}\n")? }
+    if e.kind == "seen" { put(observation(repo, e.name), "${e.when}\t${e.oid}\n")? }
+}
+
+priv fn observation(repo: git.Repo, name: str) -> str { "${repo.common_dir}/gitd/shadow-seen/${digest(name)}" }
+
+// Explicit wants, no destinations: Git installs independent objects before we
+// publish anything that points to them. Neither a local clone nor alternates.
+pub fn transfer(from: git.Repo, dest: git.Repo, wants: Vec<str>, env: Vec<str>, refetch: bool = false)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    if wants.is_empty() { return }
+    let ids = wants.clone()
+    ids.sort()
+    ids.dedup()
+    let source = std.sys.Fs.resolve(from.common_dir)?
+    let start: u64 = 0
+    while start < ids.len() {
+        let args: Vec<str> = ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+            "-c", "uploadpack.allowAnySHA1InWant=true", "-c", "core.fsync=objects,reference",
+            "-c", "fetch.fsckObjects=false", "-c", "transfer.fsckObjects=false"]
+        if refetch { for a in ["-c", "fetch.hideRefs=refs/"] { args.push(a.clone()) } }
+        for a in ["fetch", "--no-auto-gc", "--no-prune", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules"] {
+            args.push(a.clone())
+        }
+        if refetch { args.push("--refetch") }
+        args.push("--")
+        args.push(source.clone())
+        let end = std.num.min(start + BATCH, ids.len())
+        for i in start..end {
+            if !object(ids[i]) { fail refusal("invalid shadow object id") }
+            args.push(ids[i].clone())
+        }
+        let done = if env.contains("GITD_SHADOW_GROUP=1") {
+            gitd.gitcmd.fetch_in_group(dest.common_dir, args, env, TRANSFER, OUTPUT)?
+        } else { gitd.gitcmd.exec_with_environment(dest.common_dir, args, env, TRANSFER, OUTPUT)? }
+        if done.code != 0 || done.truncated { fail gitd.gitcmd.failure(args, done) }
+        start = end
+    }
+}
+
+priv fn pending(refs: Vec<git.refs.Ref>) -> Vec<Pending> {
+    let out: Vec<Pending> = []
+    for r in refs {
+        if r.name.starts_with(PENDING) && r.target is .Direct { oid } {
+            if history(r.name[PENDING.len()..r.name.len()].clone(), oid.to_hex(), "until") is .Some(entry) {
+                out.push(Pending { pending_ref: r.name.clone(), entry })
+            }
+        }
+    }
+    out
+}
+
+pub fn digest(payload: str) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, std.crypto.sha256(payload), 32)
+    out
+}
+
+priv fn finish_record(dir: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let intent = "$dir/.pending"
+    let .Some(previous) = text(intent, 128)? else { return }
+    let key = previous.trim()
+    if time_of(key).is_some() && !std.sys.Fs.exists("$dir/$key")? && std.sys.Fs.exists("$dir/.hashes/$key")? {
+        std.sys.Fs.remove("$dir/.hashes/$key")?
+        sync_dir("$dir/.hashes")?
+    }
+    std.sys.Fs.remove(intent)?
+    sync_dir(dir)?
+}
+
+pub fn put_verified(path: str, hash: str, payload: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let dir = parent(path)?
+    put("$dir/.pending", "${std.path.file_name(path) ?? ""}\n")?
+    put(hash, "${digest(payload)}\n")?
+    put(path, payload)?
+    finish_record(dir)?
+}
+
+pub fn verified(path: str, hash: str) -> str needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let .Some(saved) = text(path)? else { fail refusal("missing shadow record: $path") }
+    if text(hash, 128)? != .Some("${digest(saved)}\n") { fail refusal("shadow checksum mismatch: $path") }
+    saved
+}
+
+pub fn read_checkpoint(dir: str, key: str) -> Snapshot needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let saved = verified("$dir/$key", "$dir/.hashes/$key")?
+    let value = std.json.decode<Snapshot>(saved) catch { _ => fail refusal("invalid shadow checkpoint: $dir/$key") }
+    for r in value.refs {
+        if !public_ref(r.name) || !gitd.refs.valid_ref_name(r.name) || !object(r.oid) { fail refusal("invalid checkpoint ref") }
+    }
+    for id in value.anchors { if !object(id) { fail refusal("invalid checkpoint anchor") } }
+    if !value.state.is_empty() {
+        if !object(value.state) { fail refusal("invalid checkpoint state id") }
+        let view = std.json.decode<Vec<Tip>>(value.view) catch { _ => fail refusal("invalid checkpoint sync view") }
+        if view != value.refs { fail refusal("checkpoint refs do not agree with its sync view") }
+    }
+    value
+}
+
+pub fn record_keys(dir: str, until: i64, acknowledged: bool = false)
+    -> Vec<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let keys: Vec<str> = []
+    let paths: Vec<str> = [dir.clone(), "$dir/.hashes"]
+    if acknowledged { paths.push("$dir/.acknowledged") }
+    for path in paths {
+        for e in entries(path)? {
+            if e.kind is .File && time_of(e.name).is_some() && (time_of(e.name) ?? LATEST) <= until {
+                keys.push(e.name.clone())
+            }
+        }
+    }
+    let pending = (text("$dir/.pending", 128)? ?? "").trim()
+    if !pending.is_empty() && !std.sys.Fs.exists("$dir/$pending")? {
+        keys.retain { key => key != pending }
+    }
+    keys.sort_by { a, b =>
+        match (time_of(b) ?? 0).cmp(time_of(a) ?? 0) {
+            .Equal => std.text.cmp(b, a),
+            order => order,
+        }
+    }
+    keys.dedup()
+    keys
+}
+
+pub fn check_history(repo: git.Repo, refs: Vec<git.refs.Ref>) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let actual = std.BTreeMap<str, str>.new()
+    for r in refs {
+        if r.name.starts_with(HISTORY) && r.target is .Direct { oid } {
+            actual.insert(r.name[HISTORY.len()..r.name.len()].clone(), "${oid.to_hex()}\n")
+        }
+    }
+    let dir = "${repo.common_dir}/gitd/shadow-history"
+    check_history_dir(dir, "", actual)?
+}
+
+priv fn check_history_dir(dir: str, prefix: str, actual: std.BTreeMap<str, str>)
+    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    for e in entries(dir)? {
+        let key = "$prefix${e.name}"
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir { check_history_dir(path, "$key/", actual)? }
+        else if e.kind is .File {
+            let expected = text(path, 128)?
+            if expected.is_none() || actual.get_cloned(key) != expected { fail refusal("missing or damaged history ref $HISTORY$key") }
+        }
+    }
+}
+
+priv fn inventory_path(root: str, name: str) -> str { "$root/catalog/repos/$name.git" }
+
+priv fn inventory(dir: str, prefix: str, depth: u64, mut names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in entries(dir)? {
+        if e.kind is .File && e.name.ends_with(".git") {
+            let name = "$prefix${e.name[0..e.name.len() - 4]}"
+            if gitd.repo.valid_name(name) { names.push(name) }
+        } else if e.kind is .Dir && depth < 3 && gitd.repo.valid_name("$prefix${e.name}") {
+            inventory("$dir/${e.name}", "$prefix${e.name}/", depth + 1, mut names)?
+        }
+    }
+}
+
+pub fn catalog_names(root: str) -> Vec<str> needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let names: Vec<str> = []
+    inventory("$root/catalog/repos", "", 1, mut names)?
+    // Accept archives previously written with hashed JSON catalog rows.
+    for e in entries("$root/catalog")? {
+        if !hex(e.name, 64) { continue }
+        let raw: Option<str> = try { text("$root/catalog/${e.name}", 4096)? ?? "" }
+        let row: Option<Catalog> = try std.json.decode<Catalog>(raw ?? "")
+        if row is .Some(saved) && gitd.repo.valid_name(saved.name) && digest(saved.name) == e.name {
+            names.push(saved.name.clone())
+        }
+    }
+    names
+}
+
+pub fn archive_time(root: str) -> i64 needs { std.sys.Fs } fails { git.Error, gitd.Error, std.sys.IoError } {
+    let stored: Option<i64> = try clock("$root/clock")
+    if stored is .Some(time) && time > 0 { return time }
+    let high: i64 = 0
+    for key in record_keys("$root/metadata", LATEST)? { high = std.num.max(high, time_of(key) ?? 0) }
+    for name in gitd.repo.list(root)? {
+        let opened: Option<git.Repo> = try gitd.repo.open(root, name)
+        let .Some(repo) = opened else { continue }
+        for key in record_keys(checkpoint_dir(repo), LATEST)? { high = std.num.max(high, time_of(key) ?? 0) }
+        let rows: Option<Vec<Entry>> = try log(repo)
+        for r in rows ?? [] { high = std.num.max(high, time_of(r.when) ?? 0) }
+    }
+    high
+}
+
+pub fn checkpoint_dir(repo: git.Repo) -> str { "${repo.common_dir}/$CHECKPOINTS" }
+
+priv fn read_snapshot(repo: git.Repo, refs: Vec<git.refs.Ref>, before: str) -> Option<Snapshot>
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let head = git.refs.read_head(repo)?
+    let default = if head.target is .Symbolic { target } { target.clone() } else { "" }
+    let captured: Vec<Tip> = []
+    let anchors: Vec<str> = []
+    let state = ""
+    for r in refs {
+        if r.target is .Direct { oid } {
+            if public_ref(r.name) { captured.push(Tip { name: r.name.clone(), oid: oid.to_hex() }) }
+            if r.name == gitd.sync.STATE_REF { state = oid.to_hex() }
+            if r.name.starts_with(gitd.sync.TIP_PREFIX) { anchors.push(oid.to_hex()) }
+        }
+    }
+    let dir = "${repo.common_dir}/gitd"
+    if std.sys.Fs.exists("$dir/sync-journal")? { return .None }
+    let after = text("$dir/sync-view")? ?? ""
+    if before != after { return .None }
+    if state.is_empty() {
+        if !captured.is_empty() { return .None }
+    } else {
+        let current: Option<git.refs.Ref> = try git.refs.read_ref(repo, gitd.sync.STATE_REF)
+        let .Some(r) = current else { return .None }
+        let .Direct { oid: id } = r.target else { return .None }
+        if id.to_hex() != state || std.sys.Fs.exists("$dir/sync-journal")? { return .None }
+        let saved = std.json.decode<Vec<Tip>>(after) catch { _ => return .None }
+        if saved != captured { return .None }
+    }
+    .Some(Snapshot { head: default, refs: captured, state, view: after, anchors })
+}
+
+priv fn checkpoint(repo: git.Repo, when: str, value: Snapshot) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    let dir = checkpoint_dir(repo)
+    put_verified("$dir/$when", "$dir/.hashes/$when", std.json.encode(value))?
+}
+
+priv fn publish_batch(source: git.Repo, dest: git.Repo, rows: Vec<Pending>, packed: bool, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, std.sys.IoError } {
+    let deletions = ""
+    for r in rows {
+        archive(dest, r.entry)?
+        if !r.pending_ref.is_empty() {
+            if packed { deletions.push("delete ${r.pending_ref} ${r.entry.oid}\n") }
+            else { acknowledge(source, r)? }
+        }
+    }
+    if !deletions.is_empty() {
+        let path = "${dest.common_dir}/gitd/shadow-ref-tmp/${event()}"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        put(path, deletions)?
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", "exec git -C \"$1\" -c core.hooksPath=/dev/null update-ref --stdin < \"$2\"",
+            "shadow", source.common_dir.clone(), path.clone()]
+        cmd.env = .Some(env.clone())
+        let done = gitd.gitcmd.exec_in_group(cmd, 30_000_000_000, OUTPUT)?
+        if done.code != 0 || done.truncated { fail refusal("cannot retire packed shadow queue: ${done.stderr.trim()}") }
+    }
+}
+
+priv fn acknowledge(source: git.Repo, row: Pending) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let base = "${source.common_dir}/$PENDING"
+    let path = "${source.common_dir}/${row.pending_ref}"
+    // These names are immutable, never reused, and have no push writer or
+    // lease to acquire. If stock pack-refs raced us it can retain an extra pin.
+    if text(path, 256)? != .Some("${row.entry.oid}\n") { return }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    let dir = parent(path)?
+    while dir.starts_with(base) {
+        let removed: Option<()> = try std.sys.Fs.remove("$dir/")
+        if removed.is_none() { break }
+        dir = parent(dir)?
+    }
+}
+
+priv fn update_repo(root: str, name: str, env: Vec<str>, when: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let source = gitd.repo.open(root, name)?
+    let path = "./repos/$name.git"
+    let marker = inventory_path(".", name)
+    let legacy = "./catalog/${digest(name)}"
+    directory(parent(path)?)?
+    if !std.sys.Fs.exists(path)? {
+        if std.sys.Fs.exists(marker)? || std.sys.Fs.exists(legacy)? { fail refusal("$name: archived repository is missing") }
+        gitd.repo.init(".", name)?
+    }
+    if !std.sys.Fs.exists(marker)? { put(marker, "")? }
+    if std.sys.Fs.exists(legacy)? { std.sys.Fs.remove(legacy)?; sync_dir("./catalog")? }
+    directory("$path/objects/pack")?
+    if std.sys.Fs.exists("$path/commondir")? { fail refusal("shadow repository uses a shared directory: $name") }
+    // git.open_bare resolves to an absolute path, which would lose the cwd pin.
+    let dest = git.Repo { root: "", git_dir: path.clone(), common_dir: path.clone(), prefix: "", bare: true }
+    if std.sys.Fs.exists("$path/objects/info/alternates")? { fail refusal("shadow repository uses alternate objects: $name") }
+    // Only this worker writes these staging files; update() holds the archive lock.
+    directory("$path/gitd")?
+    std.sys.Fs.remove_tree("$path/gitd/shadow-ref-tmp")?
+    let before = text("${source.common_dir}/gitd/sync-view")? ?? ""
+    let unreadable: Vec<str> = []
+    let refs = gitd.refs.snapshot(source, mut unreadable)?
+    let dir = checkpoint_dir(dest)
+    finish_record(dir)?
+    let keys = record_keys(dir, LATEST)?
+    let latest_key = if keys.is_empty() { "" } else { keys[0].clone() }
+    let prior: Option<Snapshot> = if latest_key.is_empty() { .None } else { try read_checkpoint(dir, latest_key) }
+    let proposed = read_snapshot(source, refs, before)?
+    let broken_queue: Vec<str> = []
+    let rows = pending(gitd.refs.shadow_queue(source, mut broken_queue)?)
+    let packed_text = text("${source.common_dir}/packed-refs", 64 * 1024 * 1024)? ?? ""
+    let packed = packed_text.contains(" $PENDING")
+    let changed = std.BTreeMap<str, i64>.new()
+    let sampled_at = time_of(when) ?? 0
+    let raced = false
+    for row in rows {
+        let previous = changed.get_cloned(row.entry.name) ?? 0
+        let at = time_of(row.entry.when) ?? 0
+        changed.insert(row.entry.name.clone(), std.num.max(previous, at))
+        if at > sampled_at { raced = true }
+    }
+    // Preserve the need for a fresh observation even if the worker dies
+    // after acknowledging a displacement that returned to the same OID.
+    for (ref, time) in changed.entries_cloned() {
+        let path = "${observation(dest, ref)}.changed"
+        if (time_of((text(path, 128)? ?? "").trim()) ?? 0) < time { put(path, "$time\n")? }
+    }
+    for r in refs {
+        if public_ref(r.name) && r.target is .Direct { oid } {
+            let path = observation(dest, r.name)
+            let found = (text(path, 256)? ?? "").trim().split("\t")
+            let after = time_of((text("$path.changed", 128)? ?? "").trim()) ?? 0
+            // This value may have arrived after the pass took its timestamp.
+            if after > sampled_at { continue }
+            if found.len() == 2 && found[1] == oid.to_hex() && (time_of(found[0]) ?? 0) >= after { continue }
+            rows.push(Pending { pending_ref: "", entry: Entry { when: when.clone(), name: r.name.clone(), oid: oid.to_hex(), kind: "seen" } })
+        }
+    }
+    let bad = ""
+    for i in 0..rows.len() {
+        if i % BATCH != 0 { continue }
+        let chunk = rows.slice(i, std.num.min(rows.len(), i + BATCH))
+        let failure = try { transfer(source, dest, chunk.map { r => r.entry.oid.clone() }, env)?; "" } catch {
+            gitd.Error.Refused { msg } => msg.clone(),
+            _ => ?,
+        }
+        if failure.is_empty() { publish_batch(source, dest, chunk, packed, env)?; continue }
+        if failure.contains("No space left") || failure.contains("Read-only file system") || failure.contains("Permission denied") {
+            fail refusal("$name: $failure")
+        }
+        // A torn source may have one bad ref. Give all the other events a chance.
+        for row in chunk {
+            try {
+                transfer(source, dest, [row.entry.oid.clone()], env)?
+            } catch {
+                gitd.Error.Refused { msg } => { bad = "${row.entry.name}: $msg"; continue },
+                _ => ?,
+            }
+            publish_batch(source, dest, [row.clone()], packed, env)?
+        }
+    }
+    if !bad.is_empty() { fail refusal("$name: could not archive $bad") }
+    for ref in unreadable {
+        if public_ref(ref) { fail refusal("$name: unreadable ref $ref") }
+    }
+    if !broken_queue.is_empty() { fail refusal("$name: unreadable shadow queue entry") }
+    if !raced && proposed != prior && proposed is .Some(current) {
+        let ids = checkpoint_ids(current)
+        let wanted: Vec<str> = []
+        for id in ids {
+            if !std.sys.Fs.exists("$path/refs/shadow/objects/$id")? { wanted.push(id.clone()) }
+        }
+        transfer(source, dest, wanted, env)?
+        for id in wanted { ref_put(dest, "refs/shadow/objects/$id", id)? }
+        let encoded = std.json.encode(current)
+        if !latest_key.is_empty() && !std.sys.Fs.exists("$dir/$latest_key")? &&
+            text("$dir/.hashes/$latest_key", 128)? == .Some("${digest(encoded)}\n") {
+            // Reconstruct the missing manifest only if it is byte-for-byte identical.
+            put("$dir/$latest_key", encoded)?
+        } else {
+            checkpoint(dest, when, current)?
+            if !latest_key.is_empty() && prior.is_none() {
+                put("$root/shadow-check-error", "$name: damaged or missing checkpoint $latest_key; run shadow check\n")?
+            }
+        }
+        put(coverage_path(root, name), "${digest(std.json.encode(current.refs))}\n")?
+    }
+    if !std.sys.Fs.exists(coverage_path(root, name))? && prior is .Some(saved) {
+        put(coverage_path(root, name), "${digest(std.json.encode(saved.refs))}\n")?
+    }
+}
+
+pub fn checkpoint_ids(s: Snapshot) -> Vec<str> {
+    let ids = s.anchors.clone()
+    for r in s.refs { ids.push(r.oid.clone()) }
+    if !s.state.is_empty() { ids.push(s.state.clone()) }
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+pub fn coverage_path(root: str, name: str) -> str { "$root/shadow-coverage/${digest(name)}" }
+
+pub fn current_tips(refs: Vec<git.refs.Ref>) -> Vec<Tip> {
+    let out: Vec<Tip> = []
+    for r in refs {
+        if public_ref(r.name) && r.target is .Direct { oid } {
+            out.push(Tip { name: r.name.clone(), oid: oid.to_hex() })
+        }
+    }
+    out
+}
+
+// This process starts with the destination as its cwd. A lazy unmount or
+// replacement of the configured path cannot redirect its relative writes.
+pub fn update(root: str, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let .Some(path) = configured(root)? else { fail refusal("shadow is off") }
+    let id = open(root, path)?
+    if owner(".")? != id || std.sys.Fs.stat(".")?.file_id() != std.sys.Fs.stat(path)?.file_id() {
+        fail refusal("shadow destination changed before the update")
+    }
+    let lane = std.sys.Fs.try_lock_path("./update")?
+    let .Some(held) = move lane else { fail refusal("another shadow update is running") }
+    defer std.sys.Fs.Lock.release(move held)
+    put("./probe", "${std.sys.Clock.wall().ns}\n")?
+    let time = next_time(root, archive_time(".")?)?
+    save_clock("./clock", time)?
+    let when = event_at(time)
+    let problem = ""
+    try { finish_record("./metadata")?; save_metadata(root, when)? } catch {
+        gitd.Error.Refused { msg } => problem = msg.clone(),
+        std.sys.IoError { kind, path } => problem = "$path: $kind",
+        _ => problem = "could not save shadow metadata",
+    }
+    for name in gitd.repo.list(root)? {
+        try { update_repo(root, name, env, when)? } catch {
+            gitd.Error.Refused { msg } => problem = msg.clone(),
+            std.sys.IoError { kind, path } => problem = "$name: $path: $kind",
+            _ => problem = "$name: shadow update failed",
+        }
+    }
+    if !problem.is_empty() { fail refusal(problem) }
+}
+
+pub fn run(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let last = ""
+    while !stopping(stop) {
+        let started = std.sys.Clock.wall().ns
+        let _ = try std.sys.Fs.write_atomic("$root/shadow-start", "$started\n")
+        let status = try { run_pass(root, env, stop)?; "ok: shadow updated" } catch {
+            gitd.Error.Refused { msg } => "ERROR: $msg",
+            std.sys.IoError { kind, path } => "ERROR: $path: $kind",
+            _ => "ERROR: shadow update failed",
+        }
+        if stopping(stop) { return }
+        if !status.starts_with("ERROR:") {
+            let _ = try std.sys.Fs.write_atomic("$root/shadow-success", "${std.sys.Clock.wall().ns}\t$started\n")
+        }
+        let _ = try std.sys.Fs.write_atomic("$root/shadow-end", "$started\n")
+        if status != last {
+            if status.starts_with("ERROR:") { std.sys.Stdio.eprintln("gitd shadow: $status") }
+            let saved: Option<()> = try std.sys.Fs.write_durable("$root/shadow-status", "$status\n", .Stable)
+            if saved.is_some() { last = status.clone() }
+        }
+        for _ in 0..20 {
+            if stopping(stop) { return }
+            std.time.sleep(std.time.millis(250))
+        }
+    }
+}
+
+priv fn stopping(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    stop.with { flag => flag.load(.Acquire) != 0 }
+}
+
+priv fn run_pass(root: str, env: Vec<str>, stop: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, std.sys.IoError } {
+    let .Some(path) = configured(root)? else { fail refusal("shadow is off") }
+    let cmd = worker_command(root, path, "_update", env)?
+    let done = gitd.gitcmd.exec_low_priority(cmd, TRANSFER, OUTPUT, stop, true)?
+    if done.code != 0 || done.truncated { fail refusal("shadow update failed: ${done.stderr.trim()}") }
+}
+
+// Even chdir in a posix_spawn file action can stall its parent. Spawn only
+// from the local cwd, then pin the shadow directory in the exec'd child.
+pub fn worker_command(root: str, path: str, verb: str, env: Vec<str>) -> std.sys.Command
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = "/"
+    cmd.args = ["-c", "cd -- \"$1\" || { echo 'shadow missing, unmounted or inaccessible' >&2; exit 1; }; shift; exec \"$@\"", "shadow", path.clone(),
+        std.sys.Process.self_path()?, "--root", std.sys.Fs.resolve(root)?, "shadow", verb.clone()]
+    cmd.env = .Some(gitd.gitcmd.overlay(env, ["GITD_SHADOW_GROUP=1"]))
+    cmd
+}

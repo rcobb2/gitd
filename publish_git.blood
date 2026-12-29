@@ -45,6 +45,7 @@ pub struct Site {
     remote: Remote,
     repo: git.Repo,
     dir: str,
+    root: str,
 }
 
 pub fn open_site(root: str, repo: str) -> Site
@@ -56,7 +57,7 @@ pub fn open_site(root: str, repo: str) -> Site
         fail gitd.Error.NotFound { msg: "no remote for $repo: add `remote.$repo = <url>` to <root>/config" }
     }
     let opened = gitd.repo.open(root, repo)?
-    Site { remote: all[i].clone(), dir: opened.common_dir.clone(), repo: opened }
+    Site { remote: all[i].clone(), dir: opened.common_dir.clone(), root: root.clone(), repo: opened }
 }
 
 /// A config line may name a repository that has not been created yet.

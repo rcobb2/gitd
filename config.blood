@@ -40,6 +40,7 @@ pub struct Config {
     pub role: Role,
     /// `maintenance = auto` (the default) lets the server repack its repositories by itself.
     pub maintenance: bool,
+    pub shadow: Option<str>,
     pub peers: Vec<Peer>,
     pub remote: Vec<Raw>,
     pub protect: Vec<Protection>,
@@ -55,6 +56,7 @@ pub fn defaults() -> Config {
         capability: DEFAULT_CAPABILITY.clone(),
         role: Role.Worker,
         maintenance: true,
+        shadow: .None,
         peers: Vec.new(),
         remote: Vec.new(),
         protect: Vec.new(),
@@ -145,6 +147,9 @@ priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error }
         if value == "auto" { c.maintenance = true }
         else if value == "off" { c.maintenance = false }
         else { fail bad(line, "maintenance must be auto or off") }
+    } else if key == "shadow" {
+        if !value.starts_with("/") || value.contains("\0") { fail bad(line, "shadow must be an absolute path") }
+        c.shadow = .Some(value.clone())
     } else if key == "node" {
         let name = std.text.ascii_lower_str(value)
         if !valid_node_name(name) { fail bad(line, "invalid node name") }

@@ -1,0 +1,227 @@
+namespace gitd.shadow
+
+@derive(std.Json)
+priv struct Metadata { config: str, secrets: Vec<gitd.secret.ShadowFile> }
+
+pub fn save_metadata(root: str, when: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let config = text("$root/config", gitd.config.MAX_CONFIG_BYTES)? ?? ""
+    let encoded = std.json.encode(Metadata { config, secrets: gitd.secret.shadow_files(root)? })
+    if latest("./metadata", LATEST)? is .Some(key) {
+        let old: Option<str> = try verified("./metadata/$key", "./metadata/.hashes/$key")
+        if old == .Some(encoded.clone()) { return }
+    }
+    put_verified("./metadata/$when", "./metadata/.hashes/$when", encoded)?
+}
+
+priv fn read_metadata(archive: str, key: str) -> Metadata needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let saved = verified("$archive/metadata/$key", "$archive/metadata/.hashes/$key")?
+    let value = std.json.decode<Metadata>(saved) catch { _ => fail refusal("invalid shadow metadata") }
+    let _ = gitd.config.parse(value.config)?
+    for f in value.secrets {
+        if !gitd.secret.shadow_name(f.name) { fail refusal("invalid shadow secret file") }
+        let _ = std.enc.base64_decode_vec(std.bytes.of_str(f.base64), .Standard) catch {
+            _ => fail refusal("invalid encoded shadow secret file"),
+        }
+    }
+    value
+}
+
+pub fn check_metadata(archive: str) -> bool needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    let keys = record_keys("$archive/metadata", LATEST)?
+    for key in keys { let _ = read_metadata(archive, key)? }
+    !keys.is_empty()
+}
+
+priv fn restore_metadata(archive: str, stage: str, until: i64, mut skipped: Vec<str>)
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let saved: Option<Metadata> = .None
+    for key in record_keys("$archive/metadata", until)? {
+        saved = try read_metadata(archive, key)
+        if saved.is_some() { break }
+        skipped.push("metadata $key: missing or damaged")
+    }
+    let .Some(meta) = saved else { fail refusal("no valid saved keeper config at that time") }
+    put("$stage/config", meta.config)?
+    put("$stage/$OWNER", "${owner(archive)?}\n")?
+    save_clock("$stage/shadow-clock", archive_time(archive)?)?
+    for f in meta.secrets {
+        if !gitd.secret.shadow_name(f.name) { fail refusal("invalid shadow secret file") }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(f.base64), .Standard) catch {
+            _ => fail refusal("invalid encoded shadow secret file"),
+        }
+        let path = "$stage/secret/${f.name}"
+        directory(parent(path)?)?
+        gitd.secret.write_atomic(path, bytes, 384)?
+    }
+}
+
+priv fn restore_checkpoint(source: git.Repo, stage: str, name: str, until: i64, env: Vec<str>, mut skipped: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let dir = checkpoint_dir(source)
+    let keys = record_keys(dir, until, true)?
+    for key in keys {
+        let issue = try {
+            let saved = read_checkpoint(dir, key)?
+            restore_repo(source, stage, name, saved, env)?
+            ""
+        } catch {
+            gitd.Error.Refused { msg } => msg.clone(),
+            git.Error.ObjectNotFound => "missing checkpoint object",
+            _ => ?,
+        }
+        if issue.is_empty() { return }
+        std.sys.Fs.remove_tree("$stage/repos/$name.git")?
+        skipped.push("$name checkpoint $key: $issue")
+    }
+    let newest = if keys.is_empty() { "" } else { " (newest skipped checkpoint: ${keys[0]})" }
+    fail refusal("no restorable checkpoint for $name at that time$newest")
+}
+
+priv fn restore_repo(source: git.Repo, target: str, name: str, saved: Snapshot, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if !saved.state.is_empty() {
+        let view = std.json.decode<Vec<Tip>>(saved.view) catch { _ => fail refusal("invalid checkpoint sync view") }
+        if view != saved.refs { fail refusal("checkpoint refs do not agree with its sync view") }
+    }
+    let head: Option<str> = if saved.head.is_empty() { .None } else { .Some(saved.head.clone()) }
+    gitd.repo.init_head(target, name, head)?
+    let dest = gitd.repo.open(target, name)?
+    let ids = saved.refs.map { t => t.oid.clone() }
+    for id in saved.anchors { ids.push(id.clone()) }
+    if !saved.state.is_empty() { ids.push(saved.state.clone()) }
+    transfer(source, dest, ids, env)?
+    let dir = dest.common_dir.clone()
+    for r in saved.refs {
+        if !public_ref(r.name) || !gitd.refs.valid_ref_name(r.name) || !object(r.oid) { fail refusal("invalid checkpoint ref") }
+        put("$dir/${r.name}", "${r.oid}\n")?
+    }
+    for id in saved.anchors { put("$dir/${gitd.sync.TIP_PREFIX}$id", "$id\n")? }
+    if !saved.state.is_empty() {
+        put("$dir/${gitd.sync.STATE_REF}", "${saved.state}\n")?
+        put("$dir/gitd/sync-view", saved.view)?
+    }
+}
+
+priv fn restore_branch(archive: str, root: str, name: str, branch: str, until: i64, token: str, env: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let source = gitd.repo.open(archive, name)?
+    let dest = gitd.repo.open(root, name)?
+    let wanted = if public_ref(branch) { branch.clone() } else { "refs/heads/$branch" }
+    if !gitd.refs.valid_ref_name(wanted) { fail refusal("invalid restore branch") }
+    let rows = log(source)?
+    let selected = choose(rows, wanted, until, token)
+    if selected.is_none() && !public_ref(branch) { selected = choose(rows, "refs/tags/$branch", until, token) }
+    let .Some(row) = selected else { fail refusal("no saved version of $branch at that time") }
+    let tag = row.name.starts_with("refs/tags/")
+    let start = if tag { 10 } else { 11 }
+    let category = if tag { "tags" } else { "heads" }
+    let ref = "refs/$category/restored/${row.when}/${row.name[start..row.name.len()]}"
+    let current: Option<git.refs.Ref> = try git.refs.read_ref(dest, ref)
+    if current is .Some(existing) && existing.target is .Direct { oid } && oid.to_hex() == row.oid {
+        return "already restored $ref"
+    }
+    if current.is_some() { fail refusal("restore would overwrite $ref") }
+    transfer(source, dest, [row.oid.clone()], env, true)?
+    let applied = gitd.refs.apply(dest, [gitd.refs.Update { name: ref.clone(), old: git.Oid.zero(.Sha1),
+        new: git.Oid.parse(row.oid)? }], false, 0)?
+    if applied[0] is .Err(e) { fail e.clone() }
+    "restored $ref"
+}
+
+priv fn choose(rows: Vec<Entry>, name: str, at: i64, token: str) -> Option<Entry> {
+    let seen: Option<Entry> = .None
+    let next_seen: Option<Entry> = .None
+    let next_end: Option<Entry> = .None
+    let past_end: i64 = 0
+    for row in rows {
+        if row.name != name { continue }
+        if at == LATEST || row.when == token { return .Some(row.clone()) }
+        let time = time_of(row.when) ?? LATEST
+        if time > at {
+            match row.kind {
+                "seen" => next_seen = .Some(row.clone()),
+                "until" => next_end = .Some(row.clone()),
+                "create" => { next_end = .None; next_seen = .None },
+                _ => {},
+            }
+            continue
+        }
+        if row.kind == "until" { past_end = std.num.max(time, past_end); continue }
+        if row.kind == "delete" { return .None }
+        seen = .Some(row.clone())
+        break
+    }
+    if next_end.is_some() { return next_end }
+    if seen is .Some(row) && past_end > (time_of(row.when) ?? 0) { return next_seen }
+    seen
+}
+
+priv fn publish(from: str, to: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    if std.sys.Fs.exists(to)? { fail refusal("restore would overwrite $to") }
+    let above = parent(to)?
+    directory(above)?
+    std.sys.Fs.rename(from, to)?
+    sync_dir(above)?
+    sync_dir(parent(from)?)?
+}
+
+pub struct Restored { pub summary: str, pub skipped: Vec<str> }
+
+pub fn restore(archive: str, destination: str, name: Option<str>, branch: Option<str>, until: i64, token: str, env: Vec<str>) -> Restored
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
+    separate(destination, archive)?
+    let root = std.sys.Fs.resolve(destination)?
+    let exists = std.sys.Fs.exists(root)?
+    if exists {
+        let .Some(repo) = name else { fail refusal("whole-root restore requires an absent destination root") }
+        let _ = open(root, archive)?
+        let lane = std.sys.Fs.try_lock_path("$root/sync-daemon-lock")?
+        let .Some(held) = move lane else { fail refusal("stop the keeper before restoring") }
+        defer std.sys.Fs.Lock.release(move held)
+        if branch is .Some(wanted) { return Restored { summary: restore_branch(archive, root, repo, wanted, until, token, env)?, skipped: [] } }
+        let source = gitd.repo.open(archive, repo)?
+        let repos = std.sys.Fs.resolve("$root/repos")?
+        let target = "$repos/$repo.git"
+        if std.sys.Fs.exists(target)? { fail refusal("repository exists; specify a branch to recover") }
+        let holder = parent(target)?
+        directory(holder)?
+        let stage = "$holder/.shadow-restore-${event()}"
+        std.sys.Fs.create_dir_mode(stage, 448)?
+        defer { let _ = try std.sys.Fs.remove_tree(stage) }
+        let skipped: Vec<str> = []
+        restore_checkpoint(source, stage, repo, until, env, mut skipped)?
+        publish("$stage/repos/$repo.git", target)?
+        return Restored { summary: "restored $repo", skipped }
+    }
+    if branch.is_some() { fail refusal("restore the missing root before restoring a branch") }
+    let stage = "${parent(root)?}/.shadow-restore-${event()}"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let skipped: Vec<str> = []
+    restore_metadata(archive, stage, until, mut skipped)?
+    let names: Vec<str> = if name is .Some(repo) { [repo.clone()] } else {
+        let combined = gitd.repo.list(archive)?
+        for repo in catalog_names(archive)? { combined.push(repo.clone()) }
+        combined.sort()
+        combined.dedup()
+        combined
+    }
+    for repo in names {
+        let issue = try {
+            let source = gitd.repo.open(archive, repo)?
+            restore_checkpoint(source, stage, repo, until, env, mut skipped)?
+            ""
+        } catch {
+            gitd.Error.Refused { msg } | gitd.Error.NotFound { msg } => msg.clone(),
+            std.sys.IoError { kind, path } => "$path: $kind",
+            _ => "cannot restore repository",
+        }
+        if issue.is_empty() { continue }
+        if name.is_some() { fail refusal("$repo: $issue") }
+        // Only this restore owns the staging tree.
+        std.sys.Fs.remove_tree("$stage/repos/$repo.git")?
+        skipped.push("$repo: $issue")
+    }
+    publish(stage, root)?
+    Restored { summary: "restored $root", skipped }
+}

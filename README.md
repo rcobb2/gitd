@@ -159,3 +159,22 @@ Approve a machine with `gitd secret approve`, comparing the fingerprint shown on
 `./test.sh quick` runs the unit tests and the main end-to-end checks.
 
 MIT licensed.
+## Shadow backup
+
+Set `shadow = /path/to/backup` in a keeper's `config`. Use a dedicated empty directory on another
+disk or mounted share. Run `gitd --root <keeper-root> shadow init` while it is mounted, then
+restart `gitd serve`. `gitd shadow status` reports failures without stopping the keeper.
+`gitd shadow acknowledge` clears a reported capture loss after you've reviewed it.
+`gitd shadow check [repo]` checks the archives and reports when they are behind; `gitd shadow log
+<repo> [branch]` lists saved tips and time tokens. The bare repositories under `repos/` are readable with
+stock Git (`git show-ref` lists the `refs/shadow/` history). History grows without a retention limit.
+
+Stop the keeper before restoring. `gitd shadow restore <repo> <branch> [--at TIME]` creates a
+`restored/<time>/<branch>` branch or tag. `gitd shadow restore <repo>` recreates a missing repo; for a
+lost root use `gitd --root <missing-root> shadow restore --from <shadow-path>`. The destination
+root must not exist; name an unused path on the mounted disk. Exit 1 with `skipped` means the
+restore was partial. Edit `shadow =` in the restored config if the backup moved, then start `serve`.
+Changes not yet copied can be lost if the keeper's disk fails. The backup includes encrypted
+secret files but not `secret/identity` or `secret/signing`; keep encrypted offline copies of both
+private files. Restore them to the same paths with permissions `0600`. Without them the restored
+keeper cannot read its secrets or sign as that identity.

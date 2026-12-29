@@ -268,6 +268,59 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   removal or URL changes cancel an in-flight repository fetch. Configured peers are checked
   once a second; discovered peers change on the next successful tailnet scan.
 
+### shadow (optional, keepers)
+
+`shadow = /path` selects a dedicated directory, preferably on another filesystem. `shadow init`
+explicitly binds an empty destination to the keeper's persistent random ID. The updater never
+initializes or creates the destination. It checks the marker before writing and runs in that
+directory in its own process, so an unmount cannot redirect writes to the underlying filesystem.
+`shadow status` reports last success and pass start, checks the current binding, and warns about a
+shared filesystem. The server signals the update's process group on shutdown without waiting on
+an unresponsive destination.
+
+Ref changes through gitd put displaced branch and tag tips into local durable
+`refs/gitd/shadow-pending/` GC anchors before changing the ref. Gitd's serving ref scans skip
+that subtree; stock Git can still protect it during GC. An outage grows the queue; status warns
+when it gets large. The updater also retires copied anchors if stock Git packed them. Creation
+and deletion boundaries are recorded when those ref changes succeed.
+The low-priority updater, about every five seconds when idle, also observes current heads and tags.
+It copies objects with stock Git (no hardlinks, alternates, pruning, or updates on the source's
+public refs), appends `refs/shadow/history/<kind>/<time>/<heads-or-tags>/<name>`, then acknowledges pending
+anchors on the primary. Each ref is staged outside `refs/` and published after its objects,
+so a killed writer leaves no incomplete file for stock Git to treat as a ref. A checkpoint is published last,
+and includes the matching sync state, applied view, complete tip anchors and default branch.
+Checkpoints are checksummed manifests that share a single pin per referenced object. Capture does
+not enumerate archived history each pass. History times advance even if the wall clock goes back.
+`--at` with an exact log token selects that row. A wall-clock query selects the tip live in the
+recorded interval, including an outage's final change before the next observation.
+An interrupted update can leave extra objects or history but does not acknowledge an uncopied tip.
+Direct writes by stock Git are seen at the next scan; transient refs written and removed entirely
+between scans are outside this guarantee. Total loss of the primary before copying loses pending
+work; a failed or missing shadow does not reject a push.
+
+The shadow also saves the config and snapshots of the encrypted/signed secret data, trusted and
+revoked keys, version bookkeeping and optional tool settings. It never copies the private identity
+or signing key. Keep those two files in a separate, protected backup; without them the restored
+keeper cannot decrypt its secrets or sign as its old identity.
+
+`shadow check` verifies inventory, history receipts, metadata and checkpoint checksums, pinned
+objects, and the Git object store, including unreachable objects. It distinguishes behind from
+damaged. Restore reports skipped records and falls back to an earlier valid checkpoint or metadata
+snapshot. The updater repairs missing manifests when it can reproduce the exact contents. To accept
+the loss of a missing manifest after a newer one exists, use `shadow acknowledge <repo> <checkpoint>`
+and run `shadow check`. A lost capture remains visible until `shadow acknowledge`.
+Restore with the keeper stopped. A branch or tag restore creates
+`restored/<time>/<branch>`; a missing repository or root is prepared beside its destination and
+renamed into place. Whole-root restore lists skipped repos and exits nonzero after saving the
+others. A restored checkpoint carries its original sync state and view, so later
+observed deletions and edits on peers win as for an ordinary backup. Nothing on the shadow is
+removed by restore. There is no retention policy: unique Git objects, history refs and checkpoint
+metadata accumulate, including old ciphertext. To reclaim space, first stop shadow updates, make
+a separate copy, then remove unwanted history refs with their receipts under `gitd/shadow-history`,
+and old checkpoint manifests with their checksums.
+Keep the shared object pins needed by every retained checkpoint before running stock Git's garbage
+collector. Keep the latest complete checkpoint and the metadata snapshots you still need.
+
 ### publish (keepers)
 Sends chosen branches/tags to an external remote with the installed git, never forcing, only on an explicit command.
 Never sends `agent/*`, `conflict/*` or `refs/gitd/*`. Fetches the remote's branches back: fast-forward updates the
