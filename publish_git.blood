@@ -68,6 +68,10 @@ priv fn tracking(r: Remote) -> str { "refs/gitd/remote/${r.name}" }
 
 priv fn sent_prefix(r: Remote) -> str { "refs/gitd/sent/${r.name}" }
 
+/// What the remote last showed for a branch this keeper has: the tracking ref is pruned when the
+/// branch is deleted there, and this is what is left to compare with.
+priv fn seen_prefix(r: Remote) -> str { "refs/gitd/seen/${r.name}" }
+
 priv fn glob(prefix: str) -> str { "--glob=$prefix" }
 
 /// Git on this repository alone: no user configuration, no replace refs, no lazy fetches.

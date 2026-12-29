@@ -19,6 +19,37 @@ priv fn clear_stale_locks(dir: str, depth: u64) needs { std.sys.Fs } fails { std
     }
 }
 
+/// The refs under `prefix` as name, without the prefix, and object id.
+priv fn listed(dir: str, prefix: str) -> Vec<(str, str)> needs { Commands } fails { std.sys.IoError, gitd.Error } {
+    let out: Vec<(str, str)> = []
+    for line in local_text_cmd(dir, ["for-each-ref", "--format=%(refname) %(objectname)", prefix.clone()])?.lines() {
+        let parts = line.split(" ")
+        if parts.len() == 2 && parts[0].starts_with("$prefix/") {
+            out.push((parts[0][prefix.len() + 1..parts[0].len()].clone(), parts[1].clone()))
+        }
+    }
+    out
+}
+
+/// Copies the tracking refs of the keeper's branches to the seen refs. Runs before every pruning
+/// fetch, so a fetch that is killed half way loses nothing either.
+priv fn remember(site: Site) needs { Commands } fails { std.sys.IoError, gitd.Error } {
+    let r = site.remote
+    let ours = listed(site.dir, "refs/heads")?
+    let seen = listed(site.dir, seen_prefix(r))?
+    for (branch, oid) in seen {
+        if !ours.any({ e => e.0 == branch }) {
+            let _ = local_text_cmd(site.dir, ["update-ref", "-d", "${seen_prefix(r)}/$branch", oid.clone()])?
+        }
+    }
+    for (branch, oid) in listed(site.dir, "${tracking(r)}/heads")? {
+        if reserved(branch) || !ours.any({ e => e.0 == branch }) { continue }
+        if !seen.any({ e => e.0 == branch && e.1 == oid }) {
+            let _ = local_text_cmd(site.dir, ["update-ref", "${seen_prefix(r)}/$branch", oid.clone()])?
+        }
+    }
+}
+
 priv fn fetch_tracking(site: Site, timeout_ns: u64)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
     provide { InteractiveCommands(gitd.gitcmd.environment([])) } { fetch_tracking_cmd(site, timeout_ns)? }
@@ -30,6 +61,8 @@ priv fn fetch_tracking_cmd(site: Site, timeout_ns: u64)
     let r = site.remote
     clear_stale_locks("${site.dir}/${tracking(r)}", 0)?
     clear_stale_locks("${site.dir}/${sent_prefix(r)}", 0)?
+    clear_stale_locks("${site.dir}/${seen_prefix(r)}", 0)?
+    remember(site)?
     let args: Vec<str> = ["fetch", "--no-tags", "--prune", "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--quiet"]
     for a in far_side(r, "upload-pack", "git-upload-pack") { args.push(a.clone()) }
     for a in ["--end-of-options", r.url.clone(), "+refs/heads/*:${tracking(r)}/heads/*", "+refs/tags/*:${tracking(r)}/tags/*"] {
@@ -120,6 +153,30 @@ priv fn plan_branch(site: Site, all: Vec<git.refs.Ref>, branch: str, theirs: git
     if current != diverged { c.keeping.push(change(conflict, current, diverged)) }
 }
 
+/// The branch the keeper's HEAD names, which is never deleted.
+priv fn default_of(site: Site) -> str needs { Commands } fails { std.sys.IoError, gitd.Error } {
+    let head = local_text_cmd(site.dir, ["symbolic-ref", "HEAD"])?.trim()
+    if head.starts_with("refs/heads/") { head[11..head.len()].clone() } else { "" }
+}
+
+/// Whether deleting the branch is what following the remote means here: it matches `branches`, is
+/// gone there, and has nothing the remote did not have when last seen.
+priv fn deletable(site: Site, all: Vec<git.refs.Ref>, branch: str, ours: git.Oid) -> bool
+    needs { Commands } fails { std.sys.IoError, gitd.Error }
+{
+    let r = site.remote
+    let theirs = under(all, "${tracking(r)}/heads/")
+    // A remote with no branches at all is more likely broken or replaced than tidied.
+    if r.follow != .Remote || theirs.is_empty() || !r.allows(branch) { return false }
+    if theirs.any({ e => e.0 == branch }) || lookup(all, "${seen_prefix(r)}/$branch") != .Some(ours) { return false }
+    branch != default_of(site)?
+}
+
+/// Whether some commit of `tip` is on no branch of the keeper's own.
+priv fn unmerged(site: Site, tip: git.Oid) -> bool needs { Commands } fails { std.sys.IoError, gitd.Error } {
+    !local_text_cmd(site.dir, ["rev-list", "-n1", "$tip", "--not", "--exclude=conflict/*", "--exclude=agent/*", "--branches"])?.trim().is_empty()
+}
+
 /// Brings the keeper's branches and tags in line with the tracking refs, never losing a commit.
 priv struct Fetched { notes: Vec<str>, changed: bool }
 
@@ -136,8 +193,17 @@ priv fn integrate(site: Site, now: i64) -> Fetched
     }
     for (branch, oid) in under(all, "refs/heads/conflict/${r.name}/") {
         if !theirs.any({ e => e.0 == branch }) {
+            if r.follow == .Remote && (theirs.is_empty() || unmerged(site, oid)?) { continue }
             c.keeping.push(change("refs/heads/conflict/${r.name}/$branch", .Some(oid), .None))
         }
+    }
+    let gone: Vec<(str, git.Oid)> = []
+    for (branch, last) in under(all, "${seen_prefix(r)}/") {
+        let .Some(ours) = lookup(all, "refs/heads/$branch") else { continue }
+        if !deletable(site, all, branch, ours)? { continue }
+        c.keeping.push(change("refs/heads/$branch", .Some(ours), .None))
+        c.notes.push("deleted $branch, which is gone on ${r.name}; its tip $ours is kept")
+        gone.push((branch.clone(), last))
     }
     for (tag, oid) in under(all, "${tracking(r)}/tags/") {
         match lookup(all, "refs/tags/$tag") {
@@ -148,6 +214,13 @@ priv fn integrate(site: Site, now: i64) -> Fetched
     // Deletions first, so a removed conflict branch cannot block a new one with a clashing name.
     let keeping = apply_fetched(site, c.keeping, true, now, mut c.notes)?
     let plain = apply_fetched(site, c.plain, false, now, mut c.notes)?
+    // At once, so that a branch somebody restores is not deleted a second time.
+    let after = refs_of(site)?
+    let forget: Vec<gitd.refs.Update> = []
+    for (branch, last) in gone {
+        if lookup(after, "refs/heads/$branch") is .None { forget.push(change("${seen_prefix(r)}/$branch", .Some(last), .None)) }
+    }
+    apply(site, forget, false, now, mut c.notes)?
     Fetched { notes: c.notes.clone(), changed: keeping || plain }
 }
 

@@ -181,7 +181,13 @@ priv fn plan_locked(root: str, site: Site, words: Vec<str>, allow_secrets: bool)
         let there = if is_tag { "${tracking(r)}/tags/${name[10..name.len()]}" }
             else { "${tracking(r)}/heads/${name[11..name.len()]}" }
         let p = compare(site, name, ours, lookup(all, there))?
-        if p.status == "new" || p.status == "update" {
+        let dropped_there = !is_tag && provide { InteractiveCommands(gitd.gitcmd.environment([])) } {
+            deletable(site, all, name[11..name.len()].clone(), ours)?
+        }
+        if dropped_there {
+            p.status = "gone"
+            refusals.push("$name was deleted on ${r.name}, so it is not sent back there.\n  gitd publish fetch ${r.repo}    # removes it here too; the tip is kept")
+        } else if p.status == "new" || p.status == "update" {
             tips.push(p.new.clone())
             if is_tag && leaks(local_text(site.dir, ["cat-file", "-p", "$ours"])?) {
                 report.problems.push(Finding { commit: p.new.clone(), path: "(tag message)", kind: "secret", detail: "contains a private key or access token" })
@@ -404,7 +410,8 @@ pub fn send(move p: Plan, now: i64) -> Report
 @derive(std.Json)
 pub struct BranchStatus {
     name: str,
-    /// `same`, `ahead`, `behind`, `diverged`, `keeper-only` or `remote-only`.
+    /// `same`, `ahead`, `behind`, `diverged`, `remote-only`, `gone on remote` (seen there once) or
+    /// `not on remote` (never seen there, or deleted before gitd kept track).
     state: str,
     ahead: u64 = 0,
     behind: u64 = 0,
@@ -425,12 +432,12 @@ pub struct RepoStatus {
     moved_tags: Vec<str>,
 }
 
-priv fn branch_status(site: Site, name: str, ours: Option<git.Oid>, theirs: Option<git.Oid>) -> BranchStatus
+priv fn branch_status(site: Site, name: str, ours: Option<git.Oid>, theirs: Option<git.Oid>, was_there: bool) -> BranchStatus
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
     let out = BranchStatus { name: name.clone(), state: "same" }
     let .Some(a) = ours else { out.state = "remote-only"; return out }
-    let .Some(b) = theirs else { out.state = "keeper-only"; return out }
+    let .Some(b) = theirs else { out.state = if was_there { "gone on remote" } else { "not on remote" }; return out }
     if a == b { return out }
     let p = compare(site, "refs/heads/$name", a, .Some(b))?
     out.ahead = p.ahead
@@ -449,7 +456,8 @@ priv fn repo_status(site: Site) -> RepoStatus
     for (b, _) in under(all, "refs/heads/") { if r.allows(b) { names.push(b.clone()) } }
     let branches: Vec<BranchStatus> = []
     for b in sorted_unique(mut names) {
-        branches.push(branch_status(site, b, lookup(all, "refs/heads/$b"), lookup(all, "${tracking(r)}/heads/$b"))?)
+        let was_there = lookup(all, "${seen_prefix(r)}/$b") is .Some(_)
+        branches.push(branch_status(site, b, lookup(all, "refs/heads/$b"), lookup(all, "${tracking(r)}/heads/$b"), was_there)?)
     }
     let moved: Vec<str> = []
     for (t, oid) in under(all, "${tracking(r)}/tags/") {

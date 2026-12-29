@@ -4,7 +4,7 @@ usage: python3 -I tests/publish.py GITD_BINARY [TEST_NAME ...]
 
 Nothing here leaves this machine: remotes are file:// repositories, a loopback HTTP stub and a fake ssh.
 """
-import http.server, json, os, pathlib, pty, random, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time
+import http.client, http.server, json, os, pathlib, pty, random, select, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 
 GITD = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2:]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-publish-"))
@@ -248,7 +248,7 @@ def fetch_and_diverge():
     o2 = k.other(); theirs = k.commit("r5", "5\n", work=o2); git("push", "-q", "origin", "HEAD:main", cwd=o2); git("push", "-q", "origin", ":release/1", cwd=o2)
     r = k.publish("main", code=1); assert "nothing to send" in r.err, r.all
     k.fetch(); assert k.ref("main") == theirs and k.ref("release/1")
-    assert "keeper-only" in k.gitd("publish", "status").out
+    assert "release/1: gone on remote" in k.gitd("publish", "status").out
     # A git killed mid-update leaves a lock in the tracking refs.
     (k.bare / "refs/gitd/remote/origin/heads/main.lock").write_text(""); o3 = k.other(); theirs = k.commit("r6", "6\n", work=o3); git("push", "-q", "origin", "HEAD:main", cwd=o3)
     k.fetch(); assert k.ref("main") == theirs
@@ -387,6 +387,127 @@ def import_from_remote():
     k.gitd("publish", "import", "ext::sh", code=1); k.gitd("publish", "import", "https://u:p@example.invalid/z", code=1)
     assert not (k.root / "repos/z.git").exists()
 
+def states(k):
+    return {b["name"]: b["state"] for b in json.loads(k.gitd("publish", "status", "x", "--json").out)[0]["branches"]}
+def kept(k): return git("for-each-ref", "--format=%(objectname)", "refs/gitd/kept", cwd=k.bare)
+
+def with_branches(follow, *names, extra="x/*"):
+    """A keeper and remote that both hold these branches, each with a commit of its own, seen by a fetch."""
+    k = Keeper(options=[f"branches = main,{extra}", f"follow = {follow}"]); k.publish("main", "--yes")
+    tips = {}
+    for i, n in enumerate(names):
+        git("checkout", "-qB", "t", "main", cwd=k.work); tips[n] = k.commit(f"b{i}", "b\n"); k.push(f"HEAD:{n}"); k.publish(n, "--yes")
+    git("checkout", "-q", "main", cwd=k.work); k.fetch()
+    return k, tips
+def delete_there(k, *names): git("push", "-q", k.url, *[f":{n}" for n in names], cwd=k.work)
+
+def deleted_on_remote():
+    k, tips = with_branches("remote", "x/a", "x/own", "x/back")
+    git("checkout", "-qB", "t", tips["x/own"], cwd=k.work); own = k.commit("more", "m\n"); k.push("HEAD:x/own")
+    delete_there(k, "x/a", "x/own", "x/back")
+    r = k.fetch(); assert "deleted x/a" in r.out and not k.ref("x/a") and tips["x/a"] in kept(k), r.all
+    assert k.ref("x/own") == own and states(k)["x/own"] == "gone on remote" and "x/a" not in states(k), states(k)
+    k.fetch(); assert k.ref("x/own") == own and states(k)["x/own"] == "gone on remote", "forgotten after a second fetch"
+    # Restored by hand, it stays.
+    git("update-ref", "refs/heads/x/a", tips["x/a"], cwd=k.bare); k.fetch(); assert k.ref("x/a") == tips["x/a"] and states(k)["x/a"] == "not on remote"
+    # A name can turn into a directory of names.
+    git("push", "-q", k.url, f"{tips['x/a']}:refs/heads/x/dir", cwd=k.work); k.fetch()
+    delete_there(k, "x/dir"); git("push", "-q", k.url, f"{tips['x/a']}:refs/heads/x/dir/in", cwd=k.work)
+    r = k.fetch(); assert not k.ref("refs/heads/x/dir") and k.ref("x/dir/in"), r.all
+
+def deleted_on_remote_is_careful():
+    k, tips = with_branches("remote", "x/a", "other", extra="x/*,other")
+    git("symbolic-ref", "HEAD", "refs/heads/x/a", cwd=k.bare); k.config("branches = main,x/*", "follow = remote")
+    delete_there(k, "x/a", "other")
+    k.fetch(); assert k.ref("x/a") and k.ref("other"), "the default branch or an unlisted one was deleted"
+    git("symbolic-ref", "HEAD", "refs/heads/main", cwd=k.bare)
+    # A remote that fails, or lists nothing, deletes nothing.
+    k.config("branches = *", "follow = remote"); away = k.dir / "away"; k.remote.rename(away); k.fetch(code=1); assert k.ref("x/a") and k.ref("other"); away.rename(k.remote)
+    saved = git("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", cwd=k.remote).split("\n")
+    for line in saved: git("update-ref", "-d", line.split()[1], cwd=k.remote)
+    k.fetch(); assert k.ref("x/a") and k.ref("other") and k.ref("main") and states(k)["x/a"] == "gone on remote", states(k)
+    for line in saved: git("update-ref", *reversed(line.split()), cwd=k.remote)
+    # Now the remote is sound again; a publish does not send the deleted branch back.
+    r = k.publish("x/a", "--yes", code=1); assert "was deleted on origin" in r.err and not k.on_remote("x/a"), r.all
+    k.fetch(); assert not k.ref("x/a") and not k.ref("other") and k.ref("main")
+
+def deleted_on_remote_conflicts():
+    k, tips = with_branches("remote", "x/merged", "x/open")
+    theirs = {}
+    for n in ("x/merged", "x/open"):
+        o = k.other(); git("checkout", "-q", n, cwd=o); theirs[n] = k.commit("theirs-" + n[2:], "t\n", work=o); git("push", "-q", "origin", n, cwd=o)
+        git("checkout", "-qB", "t", tips[n], cwd=k.work); k.commit("ours-" + n[2:], "o\n"); k.push(f"HEAD:{n}")
+    k.fetch(); assert k.ref("conflict/origin/x/merged") == theirs["x/merged"] and k.ref("conflict/origin/x/open") == theirs["x/open"]
+    git("update-ref", "refs/heads/main", theirs["x/merged"], cwd=k.bare)
+    delete_there(k, "x/merged", "x/open"); k.fetch()
+    assert not k.ref("conflict/origin/x/merged") and k.ref("conflict/origin/x/open") == theirs["x/open"] and k.ref("x/open") and k.ref("x/merged")
+
+def deleted_on_remote_keeper_mode():
+    k, tips = with_branches("keeper", "x/a")
+    delete_there(k, "x/a"); k.fetch(); assert k.ref("x/a") == tips["x/a"] and states(k)["x/a"] == "gone on remote", states(k)
+    # Deleted before anything was remembered: it stays, and is only known to be missing.
+    git("update-ref", "-d", "refs/gitd/seen/origin/x/a", cwd=k.bare); k.config("branches = main,x/*", "follow = remote")
+    k.fetch(); assert k.ref("x/a") == tips["x/a"] and states(k)["x/a"] == "not on remote", states(k)
+
+class Tailnet(http.server.BaseHTTPRequestHandler):
+    """What `tailscale serve` does for a peer keeper: passes the request on with who sent it."""
+    def log_message(self, *a): pass
+    def do_GET(self):
+        headers = {n: v for n, v in self.headers.items() if n.lower() not in ("connection", "host")}
+        headers.update({"Host": "test.example.ts.net:9418", "X-Forwarded-For": "100.0.0.2",
+                        "Tailscale-App-Capabilities": '{"example.com/cap/gitd":[{"access":"keeper"}]}'})
+        c = http.client.HTTPConnection("127.0.0.1", self.server.upstream, timeout=30)
+        c.request(self.command, self.path, self.rfile.read(int(headers.get("Content-Length", "0"))), headers)
+        got = c.getresponse(); data = got.read(); self.send_response(got.status)
+        for n, v in got.getheaders():
+            if n.lower() == "content-type" or n.lower().startswith("x-gitd-"): self.send_header(n, v)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); c.close()
+    do_POST = do_GET
+
+def deleted_on_remote_two_keepers():
+    tools = TMP / "tailnet-tools"; tools.mkdir()
+    (tools / "tailscale").write_text("""#!/bin/sh
+echo '{"Self":{"DNSName":"test.example.ts.net.","TailscaleIPs":["100.0.0.1"]},"CurrentTailnet":{"MagicDNSSuffix":"example.ts.net"},"Peer":{"proxy":{"DNSName":"proxy.example.ts.net.","TailscaleIPs":["100.0.0.2"],"Tags":[]}}}'
+"""); (tools / "tailscale").chmod(0o755)
+    env = {**ENV, "PATH": f"{tools}:{ENV['PATH']}"}
+    def free():
+        with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+    options = ["branches = main,x/*", "follow = remote", "fetch_seconds = 0"]
+    k, tips = with_branches("remote", "x/a")
+    k.config(*options)
+    j = Keeper(remote=k.remote, options=options, seed=False)
+    proxies = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tailnet) for _ in range(2)]
+    ports = [(free(), free()) for _ in range(2)]
+    servers = []
+    try:
+        for i, (me, peer) in enumerate(((k, "j"), (j, "k"))):
+            proxies[i].upstream = ports[1 - i][1]; proxies[i].handle_error = lambda *a: None  # a server stopping mid-request
+            threading.Thread(target=proxies[i].serve_forever, daemon=True).start()
+            with (me.root / "config").open("a") as f:
+                f.write(f"role = keeper\nnode = {'kj'[i]}\nlocal_port = {ports[i][0]}\ntailnet_port = {ports[i][1]}\npeer = {peer}=http://127.0.0.1:{proxies[i].server_port}\n")
+            servers.append(subprocess.Popen([GITD, "serve", "--root", str(me.root)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        def sync(): 
+            for me in (k, j): run(GITD, "sync", "now", "--root", me.root, code=None, env=env)
+        def until(fn, what):
+            end = time.time() + 60
+            while time.time() < end:
+                sync()
+                if fn(): return
+                time.sleep(.3)
+            raise AssertionError("timed out: " + what + " ".join(m.gitd("sync", "peers", "--json", code=None, env=env).all for m in (k, j)))
+        until(lambda: j.ref("x/a") == tips["x/a"], "the branch to reach the second keeper")
+        j.fetch()
+        delete_there(k, "x/a"); k.fetch(); assert not k.ref("x/a")
+        # The second keeper has not fetched since: publishing does not send the branch back.
+        r = j.publish("x/a", "--yes", code=1); assert ("deleted on origin" in r.err or "no branch" in r.err) and not k.on_remote("x/a"), r.all
+        until(lambda: not j.ref("x/a"), "the deletion to replicate")
+        j.fetch(); k.fetch()
+        for _ in range(3): sync()
+        assert not j.ref("x/a") and not k.ref("x/a") and not k.on_remote("x/a"), "the branch came back"
+    finally:
+        for s in servers: s.terminate(); s.wait(20)
+        for p in proxies: p.shutdown()
+
 def gitd_as_remote():
     """The other end is a second gitd over loopback http: no atomic guarantees assumed, same outcomes."""
     there = TMP / "remote-gitd"; there.mkdir(); port = random.randint(20000, 40000)
@@ -409,7 +530,8 @@ def gitd_as_remote():
 TESTS = [gitd_as_remote, config_is_checked, first_publish_needs_yes, confirmation_at_a_terminal, policy_and_names, many_commits_need_yes, tags,
          secrets_are_refused, tokens_in_messages, large_files, fetch_and_diverge, squash_follow_keeper, squash_follow_remote,
          squash_follow_remote_keeps_unsent_work, rejected_by_the_remote, remote_without_atomic, two_keepers_race, no_prompts,
-         hanging_remote, import_from_remote]
+         hanging_remote, import_from_remote, deleted_on_remote, deleted_on_remote_is_careful,
+         deleted_on_remote_conflicts, deleted_on_remote_keeper_mode, deleted_on_remote_two_keepers]
 failed = []
 try:
     for f in TESTS:
