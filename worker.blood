@@ -29,6 +29,8 @@ pub struct Ctx {
     machine: str,
     /// Base Git URL of the keeper; a repo lives at `<keeper>/<repo>.git`.
     keeper: str,
+    /// Ignored paths closing may throw away besides build output, from `discard.<repo>`.
+    discard: Vec<gitd.config.Discard> = [],
 }
 
 pub struct StartOpts {

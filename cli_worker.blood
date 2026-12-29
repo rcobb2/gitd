@@ -107,6 +107,7 @@ pub fn with_keeper(root: str, repo: str) -> gitd.worker.Ctx
     let ctx = local(root)?
     let config = gitd.config.load(ctx.root)?
     ctx.keeper = gitd.worker.keeper_url(config, repo)?
+    ctx.discard = config.discard.clone()
     ctx
 }
 

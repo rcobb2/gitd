@@ -487,6 +487,27 @@ def build_note():
     line = [n for n in r["notes"] if n.startswith("discarded build output")]
     assert len(line) == 1 and "MiB" in line[0] and all(n in line[0] for n in ("build/", "node_modules/", "a.o")), r
 
+def discard_config():
+    """discard.<repo> lets close throw away ignored paths, and only ignored ones."""
+    seed = TMP / "seed"; git("checkout", "-q", "-B", "game", "origin/main", cwd=seed); (seed / "trunk").mkdir()
+    (seed / ".gitignore").write_text("Build/\n*.pak\n*.key\n"); git("add", "-A", cwd=seed); git("commit", "-qm", "game", cwd=seed); git("push", "-q", "origin", "game", cwd=seed); git("checkout", "-q", "main", cwd=seed)
+    def fresh():
+        w = start(A, "--base", "game", "--task", "game")["worker"]; co = checkout(w)
+        (co / "trunk" / "Build" / "deep").mkdir(parents=True); (co / "trunk" / "Build" / "deep" / "x.bin").write_bytes(b"x" * 2_000_000); (co / "assets.pak").write_text("p"); return w, co
+    w, co = fresh(); assert "trunk/Build/" in held(co, reason="ignored files")["ignored"]
+    config = (A / "config").read_text(); (A / "config").write_text(config + "discard.other = *.key\ndiscard.proj = trunk/Build/, *.pak\n")
+    try:
+        r = js(wk(A, "close", w["id"], "--json")); assert r["removed"] and "MiB" in r["notes"][0] and "trunk/Build/" in r["notes"][0] and "assets.pak" in r["notes"][0], r
+        w, co = fresh(); (co / "Build").mkdir(); (co / "Build" / "x").write_text("x"); (co / "a.key").write_text("k")
+        assert sorted(held(co, reason="ignored files")["ignored"]) == ["Build/", "a.key"]; shutil.rmtree(co / "Build"); (co / "a.key").unlink()
+        # Tracked and untracked files under a listed path are work like any other.
+        (co / "trunk" / "Build" / "tracked").write_text("t"); git("add", "-f", "trunk/Build/tracked", cwd=co); git("commit", "-qm", "tracked", cwd=co)
+        (co / "trunk" / "Build" / "tracked").write_text("changed"); (co / "trunk" / "new.txt").write_text("n")
+        r = js(wk(A, "close", w["id"], "--json")); assert r["removed"], r
+        assert show(saved(w), "trunk/Build/tracked") == "changed" and show(saved(w), "trunk/new.txt") == "n" and leftovers(A) == []
+        wk(A, "start", "proj", "--base", "game", "--", "sh", "-c", "mkdir -p trunk/Build && echo x > trunk/Build/x"); assert leftovers(A) == []
+    finally: (A / "config").write_text(config)
+
 def written_while_closing():
     w = start(A, "--task", "late")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
     (co / ".gitignore").write_text("*.o\n*.local\n"); git("commit", "-qam", "ignore local", cwd=co)
@@ -614,7 +635,7 @@ def saved_refs_side_branch():
     r = wk(B, "resume", "proj", w["id"], code=1); assert w["branch"] in r.err and side in r.err, r.err
     assert taken(w["branch"]) == ("topic", head) and taken(side) == ("zz-experiment", base)
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, named_branch, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, named_branch, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, discard_config, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch]
 passed, failed, skipped = 0, [], []
 try:
     setup()
