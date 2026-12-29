@@ -527,7 +527,10 @@ def gitd_as_remote():
     (there / "config").write_text(f"local_port = {port}\n"); run(GITD, "init", "r", "--root", there)
     server = subprocess.Popen([GITD, "serve", "--root", str(there)], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        time.sleep(.5); bare = there / "repos/r.git"
+        for _ in range(100):
+            try: socket.create_connection(("127.0.0.1", port), 1).close(); break
+            except OSError: time.sleep(0.1)
+        bare = there / "repos/r.git"
         k = Keeper(url=f"http://127.0.0.1:{port}/r.git", options=["branches = main,b"]); k.push("HEAD:main", "HEAD:b")
         git("tag", "-am", "v", "v1", cwd=k.work); k.push("refs/tags/v1")
         k.publish("main", "b", "v1", "--yes")

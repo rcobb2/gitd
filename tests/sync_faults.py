@@ -146,7 +146,8 @@ def broken_repo_does_not_block_secrets():
     (machines / a.name).write_bytes(signed)
     turn(True)
     wait(lambda: (b.root / "secret/data/machines" / a.name).exists())
-    assert "collision" in b.status(a.name)["error"]
+    # The secrets travel on their own and may well arrive first.
+    wait(lambda: "collision" in b.status(a.name)["error"])
 
 
 def stuck_ref():

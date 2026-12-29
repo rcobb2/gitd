@@ -2,7 +2,7 @@
 
 usage: python3 -I tests/e2e.py GITD_BINARY [REPO_TO_MIRROR ...]
 """
-import hashlib, http.client, os, pathlib, random, shutil, signal, subprocess, sys, tempfile, time, zlib
+import hashlib, http.client, os, pathlib, random, shutil, signal, socket, subprocess, sys, tempfile, time, zlib
 
 GITD = os.path.abspath(sys.argv[1]); MIRRORS = [os.path.abspath(p) for p in sys.argv[2:]]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-e2e-")); ROOT = TMP / "root"; ROOT.mkdir()
@@ -135,7 +135,9 @@ def mirror(src):
 
 server = subprocess.Popen([GITD, "serve"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if not os.environ.get("KEEP") else None) if (ROOT / "config").write_text(f"local_port = {PORT}\n") else None
 try:
-    time.sleep(0.5)
+    for _ in range(100):
+        try: socket.create_connection(("127.0.0.1", PORT), 1).close(); break
+        except OSError: time.sleep(0.1)
     for f in (basics, rewrite, shallow, big, many_haves, refused, races, interrupted, loose, repack_during_push, delta_loop, maintenance): check(f.__name__, f)
     for m in MIRRORS: check("mirror " + os.path.basename(m), mirror(m))
     assert server.poll() is None, "server died"; print("     peak memory", [l for l in open(f"/proc/{server.pid}/status") if "VmHWM" in l][0].split()[1:])
