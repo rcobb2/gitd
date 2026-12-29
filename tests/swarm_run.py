@@ -37,8 +37,33 @@ case $what in
   stubborn) step 1; if first; then trap '' TERM; while :; do sleep 1; done; fi; step 2 ;;
   unchecked) step 1; first || { echo "$GITD_LAST_ERROR" | grep -q "no ok file" || exit 96; echo ok > ok; git add ok; step 2; } ;;
   secret) echo "the value is $TOKEN"; step 1 ;;
+  edge) awk 'BEGIN { for (i = 0; i < 1100000; i++) print "key " ENVIRON["TOKEN"] }'; step 1 ;;
+  full) head -c 16777000 /dev/zero | tr '\0' x; echo; head -c 300 /dev/zero | tr '\0' y; echo; echo THE-END; step 1 ;;
   loud) head -c 40000000 /dev/zero | tr '\0' x; echo; echo THE-END; step 1 ;;
   precious) step 1; echo keep > notes.keep ;;
+  parent) kill $PPID; sleep 30 ;;
+  late) step 1; if first; then exec > /dev/null 2>&1; trap 'step 2; echo loose > loose; exit 0' TERM; while :; do sleep 0.1; done; fi
+    git log --format=%s | grep -qx "$name step 2" && [ -e loose ] || exit 98 ;;
+  conflict) # Dies in the middle of a rebase or merge that has a conflict, half of it resolved.
+    if first; then
+      echo base > both; echo base > two; git add both two; git commit -qm "$name step 1"
+      git checkout -qb other; echo other > both; echo other > two; git commit -qam "$name step 2"
+      git checkout -q "$GITD_BRANCH"; echo mine > both; echo mine > two; git commit -qam "$name step 3"
+      if [ "$name" = rebase ]; then git rebase other; else git merge other; fi
+      echo resolved > both; git add both; kill -9 $$
+    fi
+    [ "$(cat both)" = resolved ] && grep -q "<<<<" two || exit 99
+    echo resolved > two; git add two
+    if [ "$name" = rebase ]; then GIT_EDITOR=true git rebase --continue; else git commit -qm "merged"; fi || exit 92
+    git branch -qD other ;;
+  submodule) if first; then
+      git -c protocol.file.allow=always submodule --quiet add "$SUBREPO" sub && git commit -qm "$name step 1"
+      echo inside > sub/new; kill -9 $$
+    fi
+    [ "$(cat sub/new)" = inside ] || exit 99
+    git -C sub add new && git -C sub commit -qm inside && git -C sub push -q origin HEAD:refs/heads/from-task || exit 92
+    git add sub; git commit -qm "$name step 2" ;;
+  locked) step 1; first && { : > "$(git rev-parse --git-dir)/index.lock"; kill -9 $$; }; step 2 ;;
   fill) head -c 6000000 /dev/urandom > blob; step 1; step 2 ;;
   *) echo "unknown behaviour $what"; exit 97 ;;
 esac
@@ -114,6 +139,17 @@ class Swarm:
         self.list = world.tmp / f"{name}.txt"
         self.env = {"LEDGER": str(self.ledger)}
         self.write(tasks)
+
+    def attempts(self, kind):
+        """The process ids noted in the files of this kind, by "<task>.<attempt>"."""
+        found = {}
+        for p in (self.root / "swarm" / self.name / "attempts").glob(f"*.{kind}"):
+            found[p.name.rsplit(".", 1)[0]] = json.loads(p.read_text())["pid"]
+        return found
+
+    def runner(self, number):
+        path = self.root / "swarm" / self.name / "tasks" / f"{number:04}.json"
+        return json.loads(path.read_text())["runner"] if path.exists() else 0
 
     def write(self, tasks):
         self.list.write_text("# tasks\n\n" + "\n".join(tasks) + "\n")
@@ -204,7 +240,7 @@ def hundred(w):
     tasks = s.tasks()
     for i in range(100):
         s.steps(f"t{i}", 2 if i % 10 else 0, tasks[f"t{i}"]["branch"])
-    text = s.cmd("status", s.name).stdout
+    text = s.cmd("status", s.name, "--all").stdout
     assert text.count("no commits") == 10 and text.count("2 commits") == 90, text[:2000]
     s.clean()
     print(f"     100 tasks in {time.time() - began:.0f}s, at most {max(seen)} agents at work")
@@ -233,7 +269,7 @@ def failures(w):
     before = len(s.starts())
     s.run("--timeout", "3", code=1)
     assert len(s.starts()) == before, "a failed task was started again unasked"
-    s.run("--timeout", "3", "--retries", "3", code=1)
+    s.run("--timeout", "3", "--retry-failed", code=1)
     assert len(s.starts()) == before + 2 and s.tasks()["c"]["attempt"] == 4
     for bad in (["--agents", "0"], ["--timeout", "2d"], ["--agents", "x"]):
         assert w.run(*s.argv(*bad), code=None).returncode in (1, 2), bad
@@ -384,6 +420,187 @@ def adoption(w):
     s.clean()
 
 
+def late_shell(w):
+    """An attempt is given up while the shell that is to become its agent is still coming up."""
+    s = Swarm(w, "lateshell", ["s long"])
+    fake = w.tmp / "slow-sh"
+    fake.mkdir()
+    real = shutil.which("sh")
+    (fake / "sh").write_text(f"""#!{real}
+case "$*" in *gitd-agent*) if mkdir {fake}/once 2>/dev/null; then sleep 3; : > {fake}/late; exec > /dev/null 2>&1; fi ;; esac
+exec {real} "$@"
+""")
+    (fake / "sh").chmod(0o755)
+    s.env["PATH"] = f"{fake}:{w.env['PATH']}"
+    p = s.start()
+    until("the slow shell", lambda: (fake / "once").exists())
+    os.kill(s.attempts("claim")["0001.1"], signal.SIGKILL)
+    assert p.wait(60) == 0, s.out()
+    until("the late shell", lambda: (fake / "late").exists())
+    time.sleep(0.5)
+    assert [a for _, a, _ in s.starts()] == ["2"], (s.starts(), s.out())
+    s.steps("s", 2)
+    s.clean()
+
+
+def self_kill(w):
+    """An agent that ends what runs it is not started for ever."""
+    s = Swarm(w, "selfkill", ["k parent", "l work"])
+    p, began = s.start("--retries", "0", "--wait", "1"), time.time()
+    try:
+        until("the end", lambda: p.poll() is not None, 60)
+    finally:
+        p.kill()
+    assert p.returncode == 1 and s.tasks()["k"]["state"] == "failed" and s.tasks()["l"]["state"] == "done", s.out()
+    assert len(s.starts()) == 7 and time.time() - began > 10, (len(s.starts()), s.out())
+    s.clean()
+
+
+def lists(w):
+    s = Swarm(w, "lists", ["#412 work", "#", "# a comment", "b work", "b work", "@missing.md", "c work"])
+    r = s.run(code=1)
+    assert "skipped 3 comments, 1 duplicate" in r.stdout, r.stdout
+    assert {n: t["state"] for n, t in s.tasks().items()} == {"#412": "done", "b": "done", "@missing.md": "failed", "c": "done"}
+    assert "missing.md" in s.cmd("status", s.name).stdout.split("last", 1)[1]
+    (w.tmp / "missing.md").write_text("m work\n")
+    s.run()
+    assert s.states() == {"done": 4} and len(s.starts()) == 4
+    text = s.cmd("status", s.name).stdout
+    assert "4 done" in text and "--all" in text and "#412" not in text, text
+    assert "#412" in s.cmd("status", s.name, "--all").stdout
+    # Two lists of one name are two swarms.
+    (w.tmp / "one").mkdir()
+    (w.tmp / "two").mkdir()
+    for d in ("one", "two"):
+        (w.tmp / d / "same.txt").write_text(f"{d} work\n")
+    argv = lambda d, *name: [a for a in (w.binary, "--root", w.root, "swarm", "run", "proj", w.tmp / d / "same.txt", *name,
+                                         "--agents", "2", "--min-free", "1M", "--wait", "0", "--", w.agent, "{task}")]
+    w.run(*argv("one"), env=s.env)
+    r = w.run(*argv("two"), env=s.env, code=1)
+    assert "one/same.txt" in r.stderr and "--name" in r.stderr, r.stderr
+    w.run(*argv("two", "--name", "other"), env=s.env)
+    s.clean()
+
+
+def not_starting(w):
+    """A keeper that is away is waited for, at no cost to the task."""
+    lost = w.tmp / "lost"
+    lost.mkdir()
+    (lost / "config").write_text(f"node = lost\npeer = k=http://localhost:{free_port()}\n")
+    never = Swarm(w, "never", ["n work"], root=lost)
+    n = never.start("--retries", "0")
+    s = Swarm(w, "waiting", ["a work"])
+    w.stop_serving()
+    try:
+        p = s.start("--retries", "0")
+        time.sleep(8)
+    finally:
+        w.serve()
+    assert p.wait(60) == 0, s.out()
+    assert s.states() == {"done": 1} and "could not start" in s.out(), s.out()
+    s.clean()
+    assert n.wait(240) == 1, never.out()
+    assert "giving up" in never.out() and "could not start" in never.cmd("status", "never").stdout, never.out()
+    assert never.states() == {"failed": 1} and never.starts() == []
+
+
+def retrying(w):
+    s = Swarm(w, "retrying", ["c always", "d work"])
+    r = s.run("--retries", "0", code=1)
+    assert "--retry-failed" in r.stdout, r.stdout
+    r = s.run("--retries", "0", code=1)
+    assert len(s.starts()) == 2, "a failed task was started again unasked"
+    s.run("--retries", "0", "--retry-failed", code=1)
+    assert [a for n, a, _ in s.starts() if n == "c"] == ["1", "2"], s.starts()
+
+
+def last_words(w):
+    """With exec dead the agent still works: its checkout stays until it has ended and been saved."""
+    s = Swarm(w, "lastwords", ["w late"])
+    p = s.start()
+    until("the agent", lambda: (s.ledger / "live" / "w" / "pid").exists())
+    checkout = w.root / "work" / "proj" / s.starts()[0][2]
+    until("step 1", lambda: "w step 1" in w.git("log", "--format=%s", cwd=checkout))
+    p.kill()
+    p.wait()
+    runner = s.runner(1)
+    os.kill(s.attempts("claim")["0001.1"], signal.SIGKILL)
+    until("the runner's end", lambda: not alive(runner))
+    assert s.live() and checkout.exists(), "the checkout was deleted under its agent"
+    (checkout / "after").write_text("written after exec was killed")
+    s.run()
+    s.steps("w", 2)
+    t = s.tasks()["w"]
+    assert t["attempt"] == 2
+    saved = [r for r in w.git("for-each-ref", "--format=%(refname)", "refs/heads/agent", cwd=w.bare).splitlines()
+             if r.endswith("/_saved") and t["worker"] in r or r.endswith(f"{s.starts()[0][2]}/_saved")]
+    assert any("after" in w.git("ls-tree", "-r", "--name-only", r, cwd=w.bare).splitlines() for r in saved), saved
+    s.clean()
+
+
+def runner_killed(w):
+    """The runner is dead, its command is not: the attempt goes on."""
+    s = Swarm(w, "norunner", ["r long"])
+    p = s.start()
+    until("the agent", lambda: len(s.live()) == 1)
+    os.kill(s.runner(1), signal.SIGKILL)
+    assert p.wait(60) == 0, s.out()
+    assert len(s.starts()) == 1 and s.tasks()["r"]["attempt"] == 1, (s.starts(), s.out())
+    s.steps("r", 2)
+    s.clean()
+
+
+def strays(w):
+    """The runner dies between making its worker and starting the command."""
+    root = w.tmp / "strays"
+    root.mkdir()
+    (root / "config").write_text((w.root / "config").read_text())
+    records, hit = root / "work" / "proj", 0
+    for n in range(12):
+        s = Swarm(w, f"stray{n}", [f"y{n} work"], root=root)
+        p = s.start()
+        end = time.time() + 20
+        while time.time() < end and p.poll() is None:
+            names = [f for f in os.listdir(records) if f.endswith(".json")] if records.exists() else []
+            if not names:
+                continue
+            runner = next((r for r in [s.runner(1)] if r), 0)
+            if runner:
+                os.kill(runner, signal.SIGSTOP)
+                try:
+                    waiting = json.loads((records / names[0]).read_text())["pid"] == 0
+                except (OSError, ValueError):
+                    waiting = False
+                os.kill(runner, signal.SIGKILL if waiting else signal.SIGCONT)
+                hit += waiting
+            break
+        assert p.wait(60) == 0, s.out()
+        s.steps(f"y{n}", 2)
+        s.clean()
+        if hit >= 2:
+            return
+    assert hit, "never caught a runner in between"
+
+
+def unfinished(w):
+    """Killed in the middle of a conflict or with work in a submodule, which no snapshot can hold."""
+    sub = w.tmp / "subrepo"
+    w.git("init", "-q", "-b", "main", sub)
+    w.git("commit", "-q", "--allow-empty", "-m", "sub", cwd=sub)
+    s = Swarm(w, "unfinished", ["rebase conflict", "merge conflict", "sub submodule", "lock locked"])
+    s.env["SUBREPO"] = str(sub)
+    s.env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"})
+    s.run(agents=2)
+    assert s.states() == {"done": 4} and all(t["attempt"] == 2 for t in s.tasks().values()), s.tasks()
+    tasks = s.tasks()
+    for name in ("rebase", "merge"):
+        assert w.git("show", f"{tasks[name]['branch']}:both", cwd=w.bare) == w.git("show", f"{tasks[name]['branch']}:two", cwd=w.bare) == "resolved"
+        s.steps(name, 3)
+    s.steps("sub", 2)
+    s.steps("lock", 2)
+    s.clean()
+
+
 def on_terminal(s, *options, agents):
     """Runs the swarm as a shell would: with a terminal whose Ctrl-C goes to its whole group."""
     pid, fd = pty.fork()
@@ -507,21 +724,28 @@ def output(w):
     s = Swarm(w, "loud", ["l loud"])
     s.run()
     log = s.cmd("log", s.name, "1").stdout
-    assert len(log) < 18_000_000 and "bytes left out here" in log and "THE-END" in log
+    assert len(log) < 18_100_000 and "bytes left out here" in log and "THE-END" in log
+    s = Swarm(w, "full", ["f full"])
+    s.run()
+    log = s.cmd("log", s.name, "1").stdout
+    assert "bytes left out here" not in log and "y" * 300 + "\nTHE-END" in log, "nothing was left out"
     if not (shutil.which("age") and shutil.which("age-keygen")):
         return "no age"
     value = "s3cr3t-" + os.urandom(12).hex()
     w.gitd("--root", w.root, "secret", "init")
     w.gitd("--root", w.root, "secret", "set", "TOKEN", "--repo", "proj", inp=value)
-    s = Swarm(w, "masked", ["m secret"])
+    s = Swarm(w, "masked", ["m secret", "e edge"])
     s.run("--secret", "TOKEN")
     assert "the value is ***" in s.cmd("log", s.name, "1").stdout
+    odd = {line for line in s.cmd("log", s.name, "2").stdout.splitlines() if line.startswith("key") or "s3cr" in line}
+    assert odd == {"key ***"}, f"the log was cut inside a secret: {odd}"
     for p in (w.root / "swarm" / "masked").rglob("*"):
         assert not p.is_file() or value not in p.read_text(errors="replace"), p
     s.clean()
 
 
-CASES = [hundred, failures, checks, closing, pausing, adoption, crashes, ctrl_c, stop_command, low_disk, full_disk, output]
+CASES = [hundred, failures, checks, closing, pausing, adoption, late_shell, self_kill, lists, not_starting, retrying, last_words,
+         runner_killed, strays, unfinished, crashes, ctrl_c, stop_command, low_disk, full_disk, output]
 
 
 def main():
