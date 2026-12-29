@@ -1,17 +1,25 @@
 # gitd
 
-A decentralized Git server for a small crew of machines and coding agents, written in
+**Agents die. Their work doesn't.**
+
+A Git server for running a swarm of coding agents on one machine, written in
 [Blood](https://github.com/anomalyco/blood). It speaks ordinary Git over HTTP, so stock `git` works against it.
 
-- **Workers** do the work. Each gets a small checkout of one branch instead of a clone with twenty worktrees.
-- **Keepers** hold every repo and sync with each other. There is no main server; any keeper can be offline.
-- **Your remote** (GitHub, for example) only receives the finished branches you choose to publish.
+- **A keeper** is the server: one process and a folder of plain bare repos.
+- **Workers** are agents, or you. Each gets a small checkout of one branch, and what it does is saved as it goes. When
+  one is killed, the next goes on from there.
+- **`gitd swarm`** keeps N agents busy with a list of tasks. **`gitd land`** merges what you like. `main` cannot be
+  rewritten or deleted by a push.
 
 ```
- workers  ──push──▶  keepers  ──publish──▶  GitHub
- (agents,            (sync with
-  machines)           each other)
+ agent ─┐
+ agent ─┼──push──▶  keeper  ──land──▶  main  ──publish──▶  GitHub
+ agent ─┘             │                                    (if you want)
+                      └──▶ shadow copy on another disk
 ```
+
+One machine is all it needs. You can add more: workers on other machines, or a second keeper that syncs with the first,
+where either can be offline.
 
 > **Status: young.** It has a large test suite but little real use: so far two machines and a few repos. Blood
 > itself is pre-alpha.
@@ -98,9 +106,9 @@ guide that teaches an agent all of this (the same text as `skills/gitd/SKILL.md`
 - Closing deletes the checkout, so it refuses when ignored files other than common build output would go with it.
   List what may go in `~/.gitd/config`: `discard.project = trunk/Build/,*.pak`.
 
-## Across a tailnet
+## More machines
 
-Machines find each other and prove who they are through [Tailscale](https://tailscale.com); gitd has no accounts
+All of this is optional. Machines find each other and prove who they are through [Tailscale](https://tailscale.com); gitd has no accounts
 or passwords. Tag keepers `tag:gitd-keeper` and workers `tag:gitd`. `gitd setup` prints the policy to add and the
 one command each keeper runs. gitd never changes your Tailscale settings itself.
 
