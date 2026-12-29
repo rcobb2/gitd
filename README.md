@@ -123,5 +123,6 @@ Stop the keeper before restoring. `gitd shadow restore <repo> <branch> [--at TIM
 lost root use `gitd --root <missing-root> shadow restore --from <shadow-path>` after stopping the
 original keeper.
 Changes not yet copied can be lost if the keeper's disk fails. The backup includes encrypted
-secret files but not `secret/identity` or `secret/signing`; keep separate protected copies of both
-private files. Without them the restored keeper cannot read its secrets or sign as that identity.
+secret files but not `secret/identity` or `secret/signing`; keep encrypted offline copies of both
+private files. Restore them to the same paths with permissions `0600`. Without them the restored
+keeper cannot read its secrets or sign as that identity.

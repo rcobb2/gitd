@@ -267,7 +267,8 @@ Ref changes through gitd put displaced branch and tag tips into local durable
 The low-priority updater, about every five seconds when idle, also observes current heads and tags.
 It copies objects with stock Git (no hardlinks, alternates, pruning, or updates on the source's
 public refs), appends `refs/shadow/history/<time>/<heads-or-tags>/<name>`, then acknowledges pending
-anchors on the primary. Each ref is published after its objects. A checkpoint is published last,
+anchors on the primary. Each ref is staged outside `refs/` and published after its objects,
+so a killed writer leaves no incomplete file for stock Git to treat as a ref. A checkpoint is published last,
 and includes the matching sync state, applied view, complete tip anchors and default branch.
 An interrupted update can leave extra objects or history but does not acknowledge an uncopied tip.
 Direct writes by stock Git are seen at the next scan; transient refs written and removed entirely

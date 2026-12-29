@@ -74,6 +74,19 @@ pub fn put(path: str, data: str) needs { std.sys.Fs } fails { gitd.Error, std.sy
     std.sys.Fs.write_durable(path, data, .Stable)?
 }
 
+// Git fsck treats arbitrary files below refs/ as refs, even dot files. Keep
+// our write-durable staging files outside that tree until the atomic rename.
+pub fn put_ref(dir: str, name: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
+    let path = "$dir/$name"
+    let holder = parent(path)?
+    directory(holder)?
+    let stage = "$dir/gitd/shadow-ref-tmp/${event()}"
+    defer { let _ = try std.sys.Fs.remove(stage) }
+    put(stage, "$id\n")?
+    std.sys.Fs.rename(stage, path)?
+    sync_dir(holder)?
+}
+
 priv fn hex(s: str, len: u64) -> bool {
     if s.len() != len { return false }
     for c in s.chars() { if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9')) { return false } }
@@ -182,24 +195,24 @@ pub fn log(repo: git.Repo) -> Vec<Entry> needs { std.sys.Fs } fails { git.Error,
     out
 }
 
-priv fn ref_put(repo: git.Repo, name: str, oid: str) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+priv fn ref_put(repo: git.Repo, name: str, oid: str) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
     if !gitd.refs.valid_ref_name(name) || !object(oid) { fail refusal("invalid shadow ref: $name") }
     let path = "${repo.common_dir}/$name"
     if text(path, 256)? is .Some(old) {
         if old.trim() != oid { fail refusal("shadow ref already has another value: $name") }
-    } else { put(path, "$oid\n")? }
+    } else { put_ref(repo.common_dir, name, oid)? }
 }
 
-priv fn archive(repo: git.Repo, e: Entry) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+priv fn archive(repo: git.Repo, e: Entry) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
     ref_put(repo, "$HISTORY${e.when}/${e.name[5..e.name.len()]}", e.oid)?
 }
 
 // Explicit wants, no destinations: Git installs independent objects before we
 // publish anything that points to them. Neither a local clone nor alternates.
-pub fn transfer(from: git.Repo, dest: git.Repo, ids: Vec<str>, env: Vec<str>, refetch: bool = false)
-    needs { std.sys.Fs, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
-    if ids.is_empty() { return }
-    let ids = ids.clone()
+pub fn transfer(from: git.Repo, dest: git.Repo, wants: Vec<str>, env: Vec<str>, refetch: bool = false)
+    needs { std.sys.Fs, std.sys.Process } fails { gitd.Error, std.sys.IoError } {
+    if wants.is_empty() { return }
+    let ids = wants.clone()
     ids.sort()
     ids.dedup()
     let source = std.sys.Fs.resolve(from.common_dir)?
@@ -277,7 +290,7 @@ priv fn read_snapshot(repo: git.Repo, refs: Vec<git.refs.Ref>, before: str) -> O
     .Some(Snapshot { head: default, refs: captured, state, view: after, anchors })
 }
 
-priv fn checkpoint(repo: git.Repo, when: str, value: Snapshot) needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+priv fn checkpoint(repo: git.Repo, when: str, value: Snapshot) needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
     let prefix = "refs/shadow/checkpoints/$when"
     if !value.state.is_empty() { ref_put(repo, "$prefix/state", value.state)? }
     for id in value.anchors { ref_put(repo, "$prefix/tips/$id", id)? }
@@ -285,7 +298,7 @@ priv fn checkpoint(repo: git.Repo, when: str, value: Snapshot) needs { std.sys.F
 }
 
 priv fn publish_batch(source: git.Repo, dest: git.Repo, rows: Vec<Pending>)
-    needs { std.sys.Fs } fails { gitd.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, std.sys.IoError } {
     for r in rows {
         archive(dest, r.entry)?
         if !r.pending_ref.is_empty() {
@@ -323,6 +336,9 @@ priv fn update_repo(root: str, name: str, env: Vec<str>)
     // git.open_bare resolves to an absolute path, which would lose the cwd pin.
     let dest = git.Repo { root: "", git_dir: path.clone(), common_dir: path.clone(), prefix: "", bare: true }
     if std.sys.Fs.exists("$path/objects/info/alternates")? { fail refusal("shadow repository uses alternate objects: $name") }
+    // Only this worker writes these staging files; update() holds the archive lock.
+    directory("$path/gitd")?
+    std.sys.Fs.remove_tree("$path/gitd/shadow-ref-tmp")?
     let before = text("${source.common_dir}/gitd/sync-view")? ?? ""
     let unreadable: Vec<str> = []
     let refs = gitd.refs.snapshot(source, mut unreadable)?

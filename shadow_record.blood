@@ -34,10 +34,8 @@ pub fn record(dir: str, name: str, old: git.Oid) needs { std.sys.Fs, std.sys.Clo
     if (found ?? .None) is .Some(root) {
         let cfg: Option<gitd.config.Config> = try gitd.config.load(root)
         if cfg is .Some(active) && (active.shadow.is_none() || active.role != .Keeper) { return }
-        let path = "$dir/$PENDING${event()}/${name[5..name.len()]}"
-        let saved: Option<()> = try {
-            put(path, "$old\n")?
-        }
+        let ref = "$PENDING${event()}/${name[5..name.len()]}"
+        let saved: Option<()> = try put_ref(dir, ref, old.to_hex())
         if saved.is_none() {
             let _ = try std.sys.Fs.write_durable("$root/$CAPTURE_ERROR", "a displaced tip could not be queued: $name\n", .Stable)
         }

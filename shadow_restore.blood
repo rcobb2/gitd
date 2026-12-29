@@ -75,10 +75,10 @@ priv fn publish(from: str, to: str) needs { std.sys.Fs } fails { gitd.Error, std
     sync_dir(parent(from)?)?
 }
 
-pub fn restore(archive: str, root: str, name: Option<str>, branch: Option<str>, until: i64, env: Vec<str>) -> str
+pub fn restore(archive: str, destination: str, name: Option<str>, branch: Option<str>, until: i64, env: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
-    separate(root, archive)?
-    let root = std.sys.Fs.resolve(root)?
+    separate(destination, archive)?
+    let root = std.sys.Fs.resolve(destination)?
     let exists = std.sys.Fs.exists(root)?
     if exists {
         let _ = open(root, archive)?
