@@ -274,6 +274,20 @@ def ctrl_c(extra=(), probe_name="pty"):
     assert show(f"{branch.rsplit('/', 1)[0]}/_saved", "half") == "half"
     assert on_keeper(f"{branch.rsplit('/', 1)[0]}/_saved:late") == ""
 
+# Every process as (pid, command line with NULs between words, environment).
+def processes():
+    if sys.platform == "darwin":
+        # `ps` prints both as one line, the environment only with -E: ask twice and compare.
+        def listed(flags): return dict(l.strip().split(b" ", 1) for l in run("ps", flags, "-o", "pid=,command=").stdout.splitlines())
+        bare, full = listed("-axww"), listed("-axEww")
+        for pid, cmd in bare.items():
+            if pid in full: yield pid.decode(), cmd.replace(b" ", b"\0"), full[pid][len(cmd):]
+        return
+    for proc in pathlib.Path("/proc").glob("[0-9]*"):
+        try: cmd, env = (proc / "cmdline").read_bytes(), (proc / "environ").read_bytes()
+        except OSError: continue
+        yield proc.name, cmd, env
+
 def secrets():
     value = "s3cr3t-" + os.urandom(12).hex()
     run(GITD, "--root", A, "secret", "init"); run(GITD, "--root", A, "secret", "set", "TOKEN", "--repo", "proj", inp=value.encode())
@@ -286,13 +300,12 @@ def secrets():
     assert ps(A)[0]["state"] == "running", ps(A)
     until("an automatic save", lambda: on_keeper(ref))
     helpers = []
-    for proc in pathlib.Path("/proc").glob("[0-9]*"):
-        try: cmd, env = (proc / "cmdline").read_bytes(), (proc / "environ").read_bytes()
-        except OSError: continue
+    for pid, cmd, env in processes():
         if str(A).encode() not in cmd: continue
         assert value.encode() not in cmd, "a secret is in a command line"
         if b"autosave\0" in cmd or cmd.startswith(str(GITD).encode() + b"\0--root"):
-            helpers.append(proc.name); assert value.encode() not in env, f"a secret reached {cmd!r}"
+            assert b"GITD_UNTESTED_SERVE=1" in env, f"cannot see the environment of {cmd!r}"
+            helpers.append(pid); assert value.encode() not in env, f"a secret reached {cmd!r}"
     assert len(helpers) >= 2, helpers
     go.write_text(""); out, err = p.communicate(timeout=60)
     assert p.returncode == 0, err.decode()

@@ -111,8 +111,7 @@ A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Li
 `node = NAME` in `<root>/config` unless `tailscale` is on `PATH`; `<root>` is `~/.gitd`, or `%USERPROFILE%\.gitd`.
 Tested with git 2.39.5 on a Mac and 2.49 on Windows.
 
-- **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too, but its tests have
-  not been run there for lack of `age`.
+- **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too.
 - **Refused:** `serve`, `sync`, `publish` and `setup`. On Windows also `secret`, and running a command with
   `--secret` or `--json`.
 - **Names differing only in case:** `start`, `open` and `resume` make no checkout of a commit that has both.

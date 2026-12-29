@@ -65,7 +65,8 @@ class Term:
             assert time.time() < end, f"still running: {self.seen!r}"
             self.read()
         for _ in range(5): self.read(0.02)
-        lflag = termios.tcgetattr(self.s)[3]
+        try: lflag = termios.tcgetattr(self.s)[3]
+        except termios.error: lflag = termios.tcgetattr(self.m)[3]  # macOS revokes the slave when its session ends
         assert lflag & termios.ECHO and lflag & termios.ICANON, "the terminal was left raw"
         os.close(self.m); os.close(self.s)
         text = self.seen.decode(errors="replace"); LOG.append(text)
@@ -173,7 +174,8 @@ def running():
     assert "no secret called ABSENT" in g(A, "run", "-s", "ABSENT", "--", "echo", "ran", code=1)[1]
     g(A, "run", "-s", "TOKEN", "--", "/nonexistent/program", code=1)
     # Neither gitd's arguments nor the command's carry a value while it runs.
-    out, _ = sh(A, "cat /proc/$PPID/cmdline /proc/$$/cmdline | tr '\\0' ' '", "TOKEN", "TYPED")
+    words = "ps -ww -o command= -p $PPID; ps -ww -o command= -p $$" if sys.platform == "darwin" else "cat /proc/$PPID/cmdline /proc/$$/cmdline | tr '\\0' ' '"
+    out, _ = sh(A, words, "TOKEN", "TYPED")
     assert "run" in out and "***" not in out and not any(s in out for s in SECRETS), out
 
 def signals():
@@ -203,7 +205,9 @@ def signals():
         t.expect("ready"); t.send("\x03")
         assert "count=1" in t.close(5)
     # A signal sent to gitd alone is passed on when the command has left the foreground group.
-    t = Term(A, "run", "-s", "TOKEN", "--", "setsid", "sh", "-c", 'trap "echo caught; exit 9" INT; echo ready; while :; do sleep 0.05; done')
+    # macOS has no `setsid`; a process group of its own is what matters.
+    leave = ["setsid"] if shutil.which("setsid") else [sys.executable, "-c", "import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])"]
+    t = Term(A, "run", "-s", "TOKEN", "--", *leave, "sh", "-c", 'trap "echo caught; exit 9" INT; echo ready; while :; do sleep 0.05; done')
     t.expect("ready"); t.p.send_signal(signal.SIGINT)
     assert "caught" in t.close(9)
     t = Term(A, "run", "--no-mask", "-s", "TOKEN", "--", "sh", "-c", "test -t 0 && test -t 1 && echo tty")
