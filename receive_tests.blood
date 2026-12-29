@@ -1,12 +1,12 @@
 namespace gitd.receive
 
 priv layer DenyAll: Policy {
-    fn rejection(name: str, is_delete: bool) -> Option<str> { .Some("not allowed for this machine") }
+    fn rejection(name: str, is_delete: bool, first: bool) -> Option<str> { .Some("not allowed for this machine") }
     fn protect_default() -> bool { true }
 }
 
 priv layer AllowAll: Policy {
-    fn rejection(name: str, is_delete: bool) -> Option<str> { .None }
+    fn rejection(name: str, is_delete: bool, first: bool) -> Option<str> { .None }
     fn protect_default() -> bool { true }
 }
 

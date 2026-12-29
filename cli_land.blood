@@ -62,6 +62,17 @@ priv fn merge(dir: str, base: git.Oid, source: git.Oid, branch: str, onto: str) 
     git.Oid.from_hex(std.bytes.of_str(hex).view_of())?
 }
 
+priv fn advance(repo: git.Repo, path: str, source_ref: str, source: git.Oid, target_ref: str, base: git.Oid, next: git.Oid)
+    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let lane = gitd.sync.settled_lane(repo, path)?
+    defer std.sys.Fs.Lock.release(move lane)
+    if gitd.sync.journal_pending(repo)? { fail refused("keeper is recovering this repository; run gitd land again") }
+    if tip(repo, source_ref)? != source { fail refused("source branch moved; run gitd land again") }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let done = gitd.refs.apply(repo, [gitd.refs.Update { name: target_ref.clone(), old: base, new: next }], false, now)?
+    if done[0] is .Err(e) { fail e.clone() }
+}
+
 priv fn land(root: str, name: str, branch: str, onto: str, create: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { gitd.Error, git.Error, std.sys.IoError } {
@@ -98,13 +109,7 @@ priv fn land(root: str, name: str, branch: str, onto: str, create: bool) -> str
         fail refused("cannot land a branch with incomplete history")
     }
     std.sys.Fs.make_dir_all("$root/sync-status")?
-    std.sys.Fs.with_lock(gitd.sync.repo_lane(root, name), std.os.FlockMode.Exclusive) {
-        if gitd.sync.journal_pending(repo)? { fail refused("keeper is recovering this repository; run gitd land again") }
-        if tip(repo, source_ref)? != source { fail refused("source branch moved; run gitd land again") }
-        let now = std.sys.Clock.wall().ns / 1_000_000_000
-        let done = gitd.refs.apply(repo, [gitd.refs.Update { name: target_ref, old: base, new: next }], false, now)?
-        if done[0] is .Err(e) { fail e.clone() }
-    }?
+    advance(repo, gitd.sync.repo_lane(root, name), source_ref, source, target_ref, base, next)?
     let _ = try gitd.sync.wake(root, name, true)
     target
 }

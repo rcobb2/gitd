@@ -42,7 +42,7 @@ class Trial:
                                f"tailnet_port = {tail}\nmaintenance = off\n")
         if protection:
             with self.config.open("a") as config:
-                config.write("protect.project = release/*,agent/*\nprotect.* = locked\n")
+                config.write("protect.project = release/*,agent/*\nprotect.guarded = main\nprotect.* = locked\n")
         self.gitd("init", "project")
         self.seed = directory / "seed"
         self.git("init", "-q", "-b", "main", self.seed)
@@ -131,6 +131,12 @@ class Trial:
             assert self.git("rev-parse", "main", cwd=self.bare) == base
             return
         self.git("push", self.url, "HEAD:release/new", cwd=seed, error="gitd land")
+        # The first push makes a protected default branch. The next one is refused.
+        guarded = self.url.removesuffix("project") + "guarded"
+        self.gitd("init", "guarded")
+        self.git("push", "-q", guarded, f"{base}:refs/heads/main", cwd=seed)
+        ahead = self.git("commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "ahead", cwd=seed)
+        self.git("push", guarded, f"{ahead}:main", cwd=seed, error="protected branch")
         self.git("push", self.url, "HEAD:locked", cwd=seed, error="gitd land")
         self.git("push", "-q", self.url, "HEAD:topic", cwd=seed)
         self.gitd("land", "project", "topic", "--onto", "release/new", error="there is no branch")

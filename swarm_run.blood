@@ -697,6 +697,22 @@ pub fn run(ctx: gitd.worker.Ctx, name: str, list: List, plan: Plan) -> u8
     fails { std.sys.IoError, gitd.Error }
 {
     if list.lines.len() > MAX_TASKS { fail refused("more than $MAX_TASKS tasks") }
+    // Agents that start from nothing build on nothing. A keeper that does not answer is waited for later.
+    let remote: Option<gitd.worker.Remote> = try { .Some(gitd.worker.ls_remote(ctx, plan.repo, ctx.root)?) } catch {
+        gitd.Error.Refused { msg } => {
+            if msg.contains("repository not found") {
+                fail refused("the keeper has no repository ${plan.repo}, or this machine may not see it")
+            }
+            .None
+        },
+        _ => .None,
+    }
+    if remote is .Some(r) {
+        let base = if r.default_branch.is_empty() { "main" } else { r.default_branch.clone() }
+        if gitd.worker.remote_oid(r, "refs/heads/$base").is_empty() {
+            fail refused("${plan.repo} has no branch $base yet; push a first commit to it before starting a swarm")
+        }
+    }
     let dir = swarm_dir(ctx.root, name)
     for sub in ["tasks", "attempts", "logs"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
     let held = std.sys.Fs.lock_path_within("$dir/swarm", std.time.Duration { ns: 0 }) catch {

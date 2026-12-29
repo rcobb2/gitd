@@ -115,6 +115,13 @@ priv fn verify(root: str, archive: str, names: Vec<str>)
     behind
 }
 
+priv fn ago(now: i64, then: i64) -> str {
+    if then == 0 { return "never" }
+    let s = std.num.max(now - then, 0) / 1_000_000_000
+    if s < 120 { "$s seconds ago" } else if s < 7200 { "${s / 60} minutes ago" } else if s < 172_800 { "${s / 3600} hours ago" }
+    else { "${s / 86_400} days ago" }
+}
+
 priv fn status(root: str, path: str) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio }
     fails { gitd.Error, git.Error, std.sys.IoError } {
@@ -133,8 +140,8 @@ priv fn status(root: str, path: str) -> u8
         running = false
     }
     std.sys.Stdio.write_out(if running && start == end { record.clone() } else { "last result: $record" })?
-    std.sys.Stdio.write_out("last success: ${if completed == 0 { "never" } else { "$completed" }}\n")?
-    std.sys.Stdio.write_out("last pass started: ${if start.is_empty() { "never" } else { start.trim() }}\n")?
+    std.sys.Stdio.write_out("last success: ${ago(now, completed)}\n")?
+    std.sys.Stdio.write_out("last pass started: ${ago(now, gitd.shadow.time_of(start.trim()) ?? 0)}\n")?
     if !running { std.sys.Stdio.write_out("keeper stopped; shadow updates are not running\n")? }
     if running && start != end {
         std.sys.Stdio.write_out("shadow pass running\n")?

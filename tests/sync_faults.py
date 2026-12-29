@@ -877,10 +877,19 @@ def push_refused_while_recovery_fails():
     refused = subprocess.run(args, cwd=src, env=env, capture_output=True, timeout=30)
     assert refused.returncode != 0 and not a.ref("refs/heads/two")
     assert b"recovering this repository" in refused.stderr, refused.stderr
+    # A recovery that comes through meanwhile is waited for, by a push and by `gitd land`.
+    two = commit(base)
+    args = [["git", "push", "-q", a.url(), f"{two}:refs/heads/two"],
+            [str(binary), "--root", str(a.root), "land", "project", "one", "--onto", "landed", "--create"]]
+    waiting = [subprocess.Popen(x, cwd=src, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for x in args]
+    time.sleep(1)
+    assert all(p.poll() is None for p in waiting)
     lock.unlink()
     a.now()
+    for p in waiting:
+        assert p.wait(timeout=20) == 0, p.communicate()
+    assert a.ref("refs/heads/two") == two and a.ref("refs/heads/landed")
     wait(lambda: not journal.exists(), 45)
-    a.push(commit(base), "refs/heads/two")
 
 
 def replay_damaged_deletion():
