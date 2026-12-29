@@ -175,7 +175,7 @@ A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Li
 Tested with git 2.39.5 and 2.50.1 on Macs and 2.49 on Windows.
 
 - **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too.
-- **Refused:** `serve`, `sync`, `publish` and `setup`. On Windows also `secret`, `swarm`, and running a command with
+- **Refused:** `serve`, `sync`, `publish`, `setup` and `shadow`. On Windows also `secret`, `swarm`, and running a command with
   `--secret` or `--json`.
 - **Names:** `start`, `open` and `resume` make no checkout that would not come out as committed: two names that the
   file system takes for one (case, two Unicode forms of a letter, `ß` and `SS`), a name Windows cannot hold such as

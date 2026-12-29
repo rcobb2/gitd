@@ -32,7 +32,7 @@ priv fn unsupported(verb: str) -> bool needs { std.sys.Env } {
     if std.os.linux() { return false }
     match verb {
         "serve" => std.sys.Env.var("GITD_UNTESTED_SERVE") != .Some("1"),
-        "sync" | "publish" | "setup" => true,
+        "sync" | "publish" | "setup" | "shadow" => true,
         "secret" | "swarm" => std.os.windows(),
         _ => false,
     }
