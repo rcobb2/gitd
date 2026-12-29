@@ -61,17 +61,18 @@ case $what in
   late) step 1; if first; then exec > /dev/null 2>&1; trap 'step 2; echo loose > loose; exit 0' TERM; while :; do sleep 0.1; done; fi
     git log --format=%s | grep -qx "$name step 2" && [ -e loose ] || exit 98 ;;
   conflict) # Dies in the middle of a rebase or merge that has a conflict, half of it resolved.
+    # Workers of one repository share their branch names, so this one has the task in it.
     if first; then
       echo base > both; echo base > two; git add both two; git commit -qm "$name step 1"
-      git checkout -qb other; echo other > both; echo other > two; git commit -qam "$name step 2"
+      git checkout -qb "$name-side"; echo other > both; echo other > two; git commit -qam "$name step 2"
       git checkout -q "$GITD_BRANCH"; echo mine > both; echo mine > two; git commit -qam "$name step 3"
-      if [ "$name" = rebase ]; then git rebase other; else git merge other; fi
+      if [ "$name" = rebase ]; then git rebase "$name-side"; else git merge "$name-side"; fi
       echo resolved > both; git add both; kill -9 $$
     fi
     [ "$(cat both)" = resolved ] && grep -q "<<<<" two || exit 99
     echo resolved > two; git add two
     if [ "$name" = rebase ]; then GIT_EDITOR=true git rebase --continue; else git commit -qm "merged"; fi || exit 92
-    git branch -qD other ;;
+    git branch -qD "$name-side" ;;
   submodule) if first; then
       git -c protocol.file.allow=always submodule --quiet add "$SUBREPO" sub && git commit -qm "$name step 1"
       echo inside > sub/new; kill -9 $$
