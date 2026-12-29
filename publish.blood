@@ -512,7 +512,12 @@ pub fn name_from_url(url: str) -> Option<str> {
 priv fn default_branch(site: Site) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let done = network(site.dir, ["ls-remote", "--symref", "--end-of-options", site.remote.url.clone(), "HEAD"], net_ns())?
     if done.code != 0 { return .None }
-    for line in std.sys.decode_utf8_lossy(done.stdout).lines() {
+    symref_branch(std.sys.decode_utf8_lossy(done.stdout))
+}
+
+/// The branch HEAD names in the output of `ls-remote --symref`.
+priv fn symref_branch(listed: str) -> Option<str> {
+    for line in listed.lines() {
         if line.starts_with("ref: refs/heads/") && line.ends_with("\tHEAD") {
             return .Some(line[16..line.len() - 5].clone())
         }

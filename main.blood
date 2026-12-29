@@ -3,15 +3,19 @@ namespace gitd
 priv const USAGE: str = """
 usage: gitd <command> [--root DIR]
 
+  default <repo> [branch]  show or set the branch a clone checks out
   init <repo>      create an empty repository
   repos [--json]   list repositories
   serve            run the server on this machine
   setup            print the Tailscale policy and command a keeper needs (changes nothing)
+  swarm ...        keep a number of agents working through a list of tasks
   worker ...       start, resume and close workers and their checkouts
+  skill            print the guide for coding agents
   result ...       record and read check results for a commit
   watch <repo>     print ref changes as they happen
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
+  land ...         fast-forward or merge a branch on the keeper
   publish ...      send finished branches to GitHub or another remote
 
 Run `gitd <command> help` for details.
@@ -70,6 +74,14 @@ pub fn main() -> u8 {
                     gitd.repo.init(a.root, a.words[1])?
                     say("created ${a.words[1]}\n")
                 }
+                "default" => {
+                    let n = a.words.len()
+                    if n < 2 || n > 3 || a.words[n - 1].starts_with("-") { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    let repo = gitd.repo.open(a.root, a.words[1])?
+                    if n == 3 { gitd.repo.set_head(repo, "refs/heads/${a.words[2]}")? }
+                    let head = gitd.repo.head_of(repo)?
+                    say("${if head.starts_with("refs/heads/") { head[11..head.len()].clone() } else { "(detached)" }}\n")
+                }
                 "repos" => {
                     let json = a.words.len() == 2 && a.words[1] == "--json"
                     if a.words.len() > 1 && !json { std.sys.Stdio.eprintln(USAGE); return 2 }
@@ -77,6 +89,7 @@ pub fn main() -> u8 {
                     if json { say("${std.json.encode(names)}\n") } else { for r in names { say("${r}\n") } }
                 }
                 "publish" => return gitd.cli_publish.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "land" => return gitd.cli_land.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "setup" => {
                     let c = gitd.config.load(a.root)?
                     say("# 1. Merge this into your tailnet policy (admin console, Access controls):\n\n")
@@ -93,6 +106,8 @@ pub fn main() -> u8 {
                 }
                 "sync" => return gitd.cli_sync.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
+                "skill" => say(gitd.skill.TEXT),
+                "swarm" => return gitd.cli_swarm.command(a.root, a.words.slice(1, a.words.len())),
                 "worker" => return gitd.cli_worker.command(a.root, a.words.slice(1, a.words.len())),
                 "result" => return gitd.cli_result.command(a.root, a.words.slice(1, a.words.len())),
                 "watch" => return gitd.cli_watch.command(a.root, a.words.slice(1, a.words.len())),

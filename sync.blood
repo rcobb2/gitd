@@ -1182,6 +1182,8 @@ priv fn fetch_repo(root: str, peer: gitd.config.Peer, name: str, cancelled: () -
     let .Some(text) = state_text(repo, "$prefix/state")? else { fail refusal("missing peer state") }
     let state = gitd.syncstate.decode(text)?
     reconcile(repo, repo_lane(root, name), .Some(state))?
+    // The peer may have had no default branch yet when this repository was created from it.
+    gitd.repo.adopt_head(repo, default_branch(advert) ?? "")?
 }
 
 priv struct RepoRetry { repo: str, error: str, failures: u64, until: u64 }
@@ -1377,7 +1379,12 @@ priv fn local_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
                     let repo = gitd.repo.open(root, name)?
                     reconcile(repo, repo_lane(root, name), .None)?
                     if now >= expire { gitd.refs.expire_kept(repo, unix_now())? }
-                } catch { _ => { std.sys.Stdio.eprintln("gitd: cannot capture $name") } }
+                } catch {
+                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("gitd: cannot capture $name: $path: $kind") },
+                    gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.Corrupt { msg } =>
+                        { std.sys.Stdio.eprintln("gitd: cannot capture $name: $msg") },
+                    _ => { std.sys.Stdio.eprintln("gitd: cannot capture $name: unreadable refs or objects") },
+                }
             }
             if now >= expire { expire = now + 86_400 * SECOND }
         }

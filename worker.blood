@@ -29,6 +29,8 @@ pub struct Ctx {
     machine: str,
     /// Base Git URL of the keeper; a repo lives at `<keeper>/<repo>.git`.
     keeper: str,
+    /// Ignored paths closing may throw away besides build output, from `discard.<repo>`.
+    discard: Vec<gitd.config.Discard> = [],
 }
 
 pub struct StartOpts {
@@ -38,6 +40,8 @@ pub struct StartOpts {
     name: str = "",
     /// An existing branch to work on, instead of a new one.
     open: str = "",
+    /// The exact name of the new branch, instead of one under `agent/`.
+    branch: str = "",
     /// Commits of the base branch to download; 0 means all.
     history: u64 = 1,
 }
@@ -569,10 +573,25 @@ fn ensure_store(ctx: Ctx, repo: str) -> str
         let _ = git(dir, ["init", "--quiet", "--bare", "--object-format=sha1", tmp.clone()])?
         let _ = git(tmp, ["config", "core.logAllRefUpdates", "true"])?
         let _ = git(tmp, ["config", "push.default", "current"])?
+        configure_maintenance(tmp)?
         std.sys.Fs.rename(tmp, store)?
+    } else {
+        configure_maintenance(store)?
     }
     let _ = git(store, ["config", "remote.origin.url", url_of(ctx, repo)])?
     store
+}
+
+// The common config applies to Git run by agents in all linked checkouts, not just gitd.
+// `worker sweep` is the explicit maintenance path; don't start detached jobs during commits.
+fn configure_maintenance(store: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    for (key, value) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+        if gitd.gitcmd.probe(store, ["config", "--local", "--get", key.clone()])? != .Some(value.clone()) {
+            let _ = git(store, ["config", "--local", key.clone(), value.clone()])?
+        }
+    }
 }
 
 fn add_refspec(store: str, spec: str)

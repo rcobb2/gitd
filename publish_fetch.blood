@@ -286,7 +286,15 @@ priv fn fetch_locked(site: Site, now: i64, timeout_ns: u64) -> Fetched
     fails { gitd.Error, git.Error, std.sys.IoError }
 {
     fetch_tracking_cmd(site, timeout_ns)?
-    integrate(site, now)?
+    let done = integrate(site, now)?
+    // A repository made with `init` learns its default branch from the remote it follows.
+    let head = gitd.repo.head_of(site.repo)?
+    if lookup(refs_of(site)?, head).is_none() {
+        let listed = network_cmd(site.dir, ["ls-remote", "--symref", "--end-of-options", site.remote.url.clone(), "HEAD"], timeout_ns)?
+        let branch = if listed.code == 0 { symref_branch(std.sys.decode_utf8_lossy(listed.stdout)) ?? "" } else { "" }
+        gitd.repo.adopt_head(site.repo, "refs/heads/$branch")?
+    }
+    done
 }
 
 /// `fetch_locked` with every failure turned into one kind, so that it can be recorded.

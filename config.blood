@@ -19,6 +19,17 @@ pub struct Peer { pub name: str, pub url: str }
 @derive(Show, Eq)
 pub struct Raw { pub key: str, pub value: str, pub line: u64 }
 
+pub struct Protection {
+    pub repo: str,
+    pub branches: Vec<str>,
+}
+
+/// Ignored paths of a repository that closing a worker may throw away.
+pub struct Discard {
+    pub repo: str,
+    pub paths: Vec<str>,
+}
+
 pub struct Config {
     /// Lowercased. `.None` means: use this machine's tailnet name.
     pub node: Option<str>,
@@ -31,6 +42,9 @@ pub struct Config {
     pub maintenance: bool,
     pub peers: Vec<Peer>,
     pub remote: Vec<Raw>,
+    pub protect: Vec<Protection>,
+    pub unsafe_push: Vec<str>,
+    pub discard: Vec<Discard>,
 }
 
 pub fn defaults() -> Config {
@@ -43,6 +57,9 @@ pub fn defaults() -> Config {
         maintenance: true,
         peers: Vec.new(),
         remote: Vec.new(),
+        protect: Vec.new(),
+        unsafe_push: Vec.new(),
+        discard: Vec.new(),
     }
 }
 
@@ -147,9 +164,53 @@ priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error }
         add_peer(mut c, value, line)?
     } else if key == "remote" || key.starts_with("remote.") {
         c.remote.push(Raw { key: key.clone(), value: value.clone(), line })
+    } else if key.starts_with("protect.") {
+        let repo = key[8..key.len()].clone()
+        if repo != "*" && !gitd.repo.valid_name(repo) { fail bad(line, "invalid protect repository") }
+        let branches: Vec<str> = []
+        for entry in value.split(",") {
+            let pattern = entry.trim()
+            let glob = pattern.ends_with("*")
+            let sample = if glob { "${pattern[0..pattern.len() - 1]}x" } else { pattern.clone() }
+            if !gitd.refs.valid_ref_name("refs/heads/$sample") {
+                fail bad(line, "protect expects branch names or prefixes ending in *")
+            }
+            branches.push(pattern.clone())
+        }
+        c.protect.push(Protection { repo, branches })
+    } else if key.starts_with("discard.") {
+        let repo = key[8..key.len()].clone()
+        if !gitd.repo.valid_name(repo) { fail bad(line, "invalid discard repository") }
+        let paths: Vec<str> = []
+        for entry in value.split(",") {
+            let path = entry.trim()
+            if !valid_discard(path) {
+                fail bad(line, "discard expects paths in the repository such as `out/Build/` or `*.o`")
+            }
+            paths.push(path)
+        }
+        c.discard.push(Discard { repo, paths })
+    } else if key.starts_with("unsafe-push.") {
+        let repo = key[12..key.len()].clone()
+        if !gitd.repo.valid_name(repo) || value != "yes" {
+            fail bad(line, "expected unsafe-push.<repo> = yes")
+        }
+        c.unsafe_push.push(repo)
     } else {
         fail bad(line, "unknown key `$key`")
     }
+}
+
+// A pattern of nothing but `*` would throw away every ignored file, `.env` included.
+priv fn valid_discard(path: str) -> bool {
+    let named = false
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() && (i == 0 || i + 1 < parts.len()) { return false }
+        if parts[i] == "." || parts[i] == ".." { return false }
+        if !parts[i].replace("*", "").is_empty() { named = true }
+    }
+    named
 }
 
 priv fn port(value: str, line: u64) -> u16 fails { gitd.Error } {

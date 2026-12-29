@@ -12,6 +12,17 @@ to the keeper, so work survives this machine. Every command takes `--json`.
 If `GITD_WORKER` is set you are already in a worker: just work, commit and push. It is saved
 and closed when your command ends.
 
+## In a swarm
+
+If `GITD_ATTEMPT` is set, `gitd swarm` started you on one task of a list, with others working on the rest.
+
+- The task is in `GITD_TASK`. Nobody answers questions: decide, and write open points in the commit message.
+- Commit your work on the branch you are on. Exit 0 only if the task is done; any other status means try again.
+- When `GITD_ATTEMPT` is over 1 the checkout holds what the last attempt left, uncommitted files too.
+  `GITD_LAST_ERROR` says why it ended. Read `git status` and `git log` first and go on from there.
+- Leave nothing running: whatever you started is ended with you.
+- Do not merge, land, publish or start another swarm. A person reviews the branch.
+
 ## Start
 
 ```sh
@@ -21,7 +32,7 @@ gitd worker open <repo> <branch>                             # an existing branc
 gitd worker resume <repo> <worker-or-branch>                 # take over saved work
 ```
 
-Options: `--base BRANCH`, `--name N`, `--secret NAME` (repeatable, only with `--`; the value
+Options: `--base BRANCH`, `--name N`, `--branch NAME` (exactly this new branch, where a team has naming rules), `--secret NAME` (repeatable, only with `--`; the value
 reaches that command alone), `--autosave SECS` (default 120, 0 = off).
 
 ## While working
@@ -47,6 +58,11 @@ and `--allow-secrets` are decisions for the person who owns the work.
 A new checkout holds one commit, a resumed or opened one only the commits its base lacks.
 `git log`, `blame`, `merge-base`, `describe` and merges of other branches can be incomplete
 or wrong. Run `gitd worker history` first to download the rest.
+
+## Getting work into `main`
+
+A push to `main` may be refused as protected. Do not look for a way around it: push your own branch and say it is
+ready. `gitd land <repo> <branch>` merges it on the keeper; run it only if you were asked to.
 
 ## Subagents
 

@@ -140,6 +140,42 @@ pub fn init_head(root: str, name: str, head: Option<str>)
     sync_entries(root, name)?
 }
 
+/// The branch HEAD names, whether or not it exists.
+pub fn head_of(repo: git.Repo) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match git.refs.read_head(repo)?.target { .Symbolic { target } => target.clone(), _ => "" }
+}
+
+priv fn exists(repo: git.Repo, name: str) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try { let _ = git.refs.read_ref(repo, name)?; true } catch { git.Error.RefNotFound => false, _ => ? }
+}
+
+/// Points HEAD at an existing branch. It decides what a clone checks out and which branch is protected.
+pub fn set_head(repo: git.Repo, target: str) needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    if !target.starts_with("refs/heads/") || !gitd.refs.valid_ref_name(target) {
+        fail gitd.Error.Refused { msg: "invalid default branch" }
+    }
+    if !exists(repo, target)? {
+        fail gitd.Error.NotFound { msg: "no such branch: ${target[11..target.len()]}" }
+    }
+    std.sys.Fs.write_atomic("${repo.common_dir}/HEAD", "ref: $target\n")?
+}
+
+/// A new repository says `main` until something is in it. When the branch HEAD names is missing, takes `wanted`
+/// if that exists, else main, master or the only branch there is. With several others it stays as it was.
+pub fn adopt_head(repo: git.Repo, wanted: str) needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let head = head_of(repo)?
+    if head.is_empty() || exists(repo, head)? { return }
+    let found: Vec<str> = []
+    for r in gitd.refs.list(repo, false)? {
+        if r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/heads/agent/") &&
+            !r.name.starts_with("refs/heads/conflict/") { found.push(r.name.clone()) }
+    }
+    for name in [wanted.clone(), "refs/heads/main", "refs/heads/master"] {
+        if found.contains(name) { set_head(repo, name)?; return }
+    }
+    if found.len() == 1 { set_head(repo, found[0])? }
+}
+
 /// Makes the new directory entries durable, from the repository's holder up to the root (the
 /// group directories may be new too).
 priv fn sync_entries(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {

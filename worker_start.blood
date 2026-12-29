@@ -156,12 +156,11 @@ fn discard_checkout(store: str, path: str, branch: str, keep_branch: bool) needs
     let _ = try gitd.gitcmd.probe(store, ["branch", "--quiet", "-D", "--end-of-options", branch.clone()])
 }
 
-fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
+fn start_locked(ctx: Ctx, repo: str, opts: StartOpts, remote: Remote) -> Record
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
 {
     let store = ensure_store(ctx, repo)?
-    let remote = ls_remote(ctx, repo, store)?
     let id = new_id(ctx, repo, opts.name, remote)?
     let opened = !opts.open.is_empty()
     let origin = if opened {
@@ -171,13 +170,16 @@ fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
     }
     let topic_of = if opts.name.is_empty() { slug(opts.task, 32) } else { slug(opts.name, 32) }
     let topic = if topic_of.is_empty() { "work" } else { topic_of }
-    let branch = if opened { opts.open.clone() } else { "agent/${machine_name(ctx)}/$id/$topic" }
+    let named = !opts.branch.is_empty()
+    if named { reserve(ctx, repo, opts.branch, origin.oid, remote)? }
+    let branch = if opened { opts.open.clone() } else if named { opts.branch.clone() } else { "agent/${machine_name(ctx)}/$id/$topic" }
+    errdefer { if named { release(ctx, repo, opts.branch, origin.oid) } }
     let now = now_secs()
     let rec = Record {
         id, repo: repo.clone(), branch, base: origin.base.clone(), base_oid: origin.oid.clone(),
         task: clip(opts.task, MAX_TASK), parent: origin.parent.clone(), pid: 0, pid_start: 0,
-        host: machine_name(ctx), created: now, last_active: now, last_saved: "", pushed: "",
-        note: "", state: "saved", last_state: "",
+        host: machine_name(ctx), created: now, last_active: now, last_saved: "",
+        pushed: if named { origin.oid.clone() } else { "" }, note: "", state: "saved", last_state: "",
     }
     if opened { check_branch_apart(ctx, repo, rec.branch, remote)? }
     check_names_apart(ctx, repo, [origin.oid.clone()])?
@@ -191,13 +193,45 @@ fn start_locked(ctx: Ctx, repo: str, opts: StartOpts) -> Record
         rec.secrets = read_record(record_path(ctx, repo, opts.from_worker))?.secrets.clone()
     }
     configure_branch(ctx, rec, origin.fetch_base)?
-    if opened {
+    if opened || named {
         let b = rec.branch.clone()
         add_refspec(store, "+refs/heads/$b:refs/remotes/origin/$b")?
         track(store, rec, origin.oid)?
     }
     write_record(ctx, rec)?
     rec
+}
+
+/// Takes a branch name for a new worker by creating it on the keeper, which is the only one that
+/// can say whether it is free and whether we may push it. An empty repository has no commit to
+/// create it with, so there the first push decides.
+fn reserve(ctx: Ctx, repo: str, branch: str, oid: str, remote: Remote)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+{
+    let store = store_of(ctx, repo)
+    let parts = branch.split("/")
+    // These belong to gitd: their names say who made them.
+    let ours = parts[0] == "agent" || parts[0] == "conflict" || parts[parts.len() - 1].starts_with("_")
+    if ours || branch == "HEAD" || !valid_branch(store, branch)? { fail refused("invalid name for a new branch: $branch") }
+    let target = "refs/heads/$branch"
+    if !remote_oid(remote, target).is_empty() {
+        fail gitd.Error.Conflict { msg: "the keeper already has a branch $branch; work on it with `gitd worker open $repo $branch`" }
+    }
+    if !rev(store, target)?.is_empty() {
+        fail gitd.Error.Conflict { msg: "a branch $branch already exists in the local store" }
+    }
+    if oid.is_empty() { return }
+    // The lease makes the keeper refuse a name taken since we looked.
+    if push(store, url_of(ctx, repo), ["--force-with-lease=$target:"], "$oid:$target")? is .Some(why) {
+        fail refused("could not create the branch $branch on the keeper: $why")
+    }
+}
+
+fn release(ctx: Ctx, repo: str, branch: str, oid: str) needs { std.sys.Env, std.sys.Process } {
+    if oid.is_empty() { return }
+    let target = "refs/heads/$branch"
+    // Already failing: the first error is the one worth reporting.
+    let _ = try push(store_of(ctx, repo), url_of(ctx, repo), ["--force-with-lease=$target:$oid"], ":$target")
 }
 
 // A branch left in the store moves up to the keeper's tip unless it holds commits of its own.
@@ -243,8 +277,14 @@ pub fn start(ctx: Ctx, repo: str, opts: StartOpts) -> Record
 {
     if !std.path.is_abs_in(std.path.host_flavor(), ctx.root) { fail refused("the gitd root must be an absolute path") }
     let name = repo_name(repo)?
-    std.sys.Fs.make_dir_all(repo_dir(ctx, name))?
-    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { start_locked(ctx, name, opts)? }?
+    let dir = repo_dir(ctx, name)
+    std.sys.Fs.make_dir_all(dir)?
+    let store = store_of(ctx, name)
+    let at = if std.sys.Fs.exists("$store/HEAD")? { store } else { dir }
+    // Discovery doesn't change the store. Keep shallow fetches, id allocation and
+    // worktree/config changes under the same lock as resume, close and sweep.
+    let remote = ls_remote(ctx, name, at)?
+    std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { start_locked(ctx, name, opts, remote)? }?
 }
 
 fn clip(text: str, max: u64) -> str {
