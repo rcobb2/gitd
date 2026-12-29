@@ -13,8 +13,8 @@ A decentralized Git server for a small crew of machines and coding agents, writt
   machines)           each other)
 ```
 
-> **Status: young.** It has a large test suite but little real use, has not run across real machines yet, and
-> Blood itself is pre-alpha.
+> **Status: young.** It has a large test suite but little real use: so far two machines and a few repos. Blood
+> itself is pre-alpha.
 > Keep another copy of anything you care about.
 
 ## Try it
@@ -46,8 +46,8 @@ gitd worker start project --task 'fix the parser' -- your-agent --its-args
 ```
 
 The agent runs in its own checkout. Its work is saved at most every two minutes while files change, and again when
-it exits. If gitd itself is killed, `gitd worker reap` saves what is left in the checkout. An agent can branch off subagents, leave handoff notes, record test results on commits and
-watch for changes. `skills/gitd/SKILL.md` teaches an agent all of this.
+it exits. If gitd itself is killed, `gitd worker reap` saves what is left in the checkout. An agent can branch off subagents, leave
+handoff notes, record test results on commits and watch for changes. `skills/gitd/SKILL.md` teaches an agent all of this.
 
 ## Across a tailnet
 
@@ -59,6 +59,18 @@ A worker can read the repos you grant it, but push only to `agent/<its machine>/
 
 When two keepers change the same branch while apart, neither wins silently. Each keeps its own version and shows
 the other as `conflict/<keeper>/<branch>` until you merge it. Overwritten and deleted tips are kept for 30 days.
+
+### Without changing your tailnet policy
+
+Two keepers can also meet over SSH. Forward each one's local port to the other from either side:
+
+```sh
+ssh -N -L 19417:127.0.0.1:9417 -R 19417:127.0.0.1:9417 other-machine
+```
+
+Then add `peer = <the other's name>=http://127.0.0.1:19417` to `~/.gitd/config` on both, and `node = <name>` if
+Tailscale does not name them. Whoever can reach a keeper's local port can do anything to its repos, so forward it
+only between machines you trust equally. `gitd sync status` shows whether each side hears the other.
 
 ## Publishing
 
