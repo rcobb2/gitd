@@ -30,6 +30,7 @@ fn forward(watcher: std.sys.SignalWatcher, pid: u64)
     needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
 {
     while std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+        if std.os.windows() { continue }
         // A terminal already delivers Ctrl-C and Ctrl-\ to the whole foreground group.
         if (sig is .Int | .Quit) && std.sys.Stdio.is_tty(0) { continue }
         // The child may have exited between the signal and here.

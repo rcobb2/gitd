@@ -6,6 +6,7 @@ pub const LOCAL_TIMEOUT_NS: u64 = 600_000_000_000u64
 pub const NETWORK_TIMEOUT_NS: u64 = 1_800_000_000_000u64
 const MAX_STDERR: u64 = 2000
 const SIGNAL_RETRIES: u64 = 8
+const CONFIG_RETRIES: u64 = 20
 
 // Variables that would point git somewhere other than the directory the caller named, or
 // inject configuration into it.
@@ -54,7 +55,8 @@ pub fn overlay(inherited: Vec<str>, extra: Vec<str>) -> Vec<str> {
 
 fn key_of(entry: str) -> str {
     let parts = entry.split("=")
-    if parts.len() == 0 { "" } else { parts[0].clone() }
+    let key = if parts.len() == 0 { "" } else { parts[0].clone() }
+    if std.os.windows() { std.text.ascii_upper_str(key) } else { key }
 }
 
 fn scrubbed(entry: str) -> bool {
@@ -84,6 +86,11 @@ fn base_args() -> Vec<str> {
     ] {
         args.push("-c")
         args.push(setting.clone())
+    }
+    // A checkout under the profile easily passes 260 characters.
+    if std.os.windows() {
+        args.push("-c")
+        args.push("core.longpaths=true")
     }
     args
 }
@@ -115,6 +122,14 @@ pub fn exec_with_environment(cwd: str, args: Vec<str>, env: Vec<str>, timeout_ns
     let ran = std.sys.run_bytes(command(cwd, args, env, timeout_ns), limit)?
     for _ in 0..SIGNAL_RETRIES {
         if !keyboard_killed(ran.status) { break }
+        ran = std.sys.run_bytes(command(cwd, args, env, timeout_ns), limit)?
+    }
+    // On Windows a config file cannot be opened while another git is replacing it. git has done
+    // nothing when it says so, so it is run again.
+    for _ in 0..(if std.os.windows() { CONFIG_RETRIES } else { 0 }) {
+        if !std.sys.decode_utf8_lossy(ran.stderr).contains("unknown error occurred while reading the configuration files") {
+            break
+        }
         ran = std.sys.run_bytes(command(cwd, args, env, timeout_ns), limit)?
     }
     let truncated = ran.truncated

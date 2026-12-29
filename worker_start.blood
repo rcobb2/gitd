@@ -241,7 +241,7 @@ pub fn start(ctx: Ctx, repo: str, opts: StartOpts) -> Record
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, gitd.Error }
 {
-    if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
+    if !std.path.is_abs_in(std.path.host_flavor(), ctx.root) { fail refused("the gitd root must be an absolute path") }
     let name = repo_name(repo)?
     std.sys.Fs.make_dir_all(repo_dir(ctx, name))?
     std.sys.Fs.with_lock(store_lock(ctx, name), std.os.FlockMode.Exclusive) { start_locked(ctx, name, opts)? }?
@@ -257,7 +257,7 @@ fn clip(text: str, max: u64) -> str {
 pub fn prepare_store(ctx: Ctx, repo: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
 {
-    if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
+    if !std.path.is_abs_in(std.path.host_flavor(), ctx.root) { fail refused("the gitd root must be an absolute path") }
     std.sys.Fs.make_dir_all(repo_dir(ctx, repo))?
     std.sys.Fs.with_lock(store_lock(ctx, repo), std.os.FlockMode.Exclusive) { ensure_store(ctx, repo)? }?
 }

@@ -3,10 +3,27 @@
 usage: python3 -I tests/worker.py GITD_BINARY [CASE ...]
 The secrets case needs age and age-keygen on PATH, and is reported as skipped without them.
 """
-import json, os, pathlib, pty, random, select, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import json, os, pathlib, random, select, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
-GITD = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2:]
-TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-workers-")); BIN = TMP / "bin"; BIN.mkdir(); (BIN / "gitd").symlink_to(GITD)
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    # Forward slashes, so that the paths can go into the `sh` scripts run as workers' commands.
+    class Path(type(pathlib.Path())):
+        def __str__(self): return super().__str__().replace("\\", "/")
+        # Files as the scripts here expect them, without Python turning \n into \r\n.
+        def write_text(self, data, encoding=None, errors=None, newline="\n"): return super().write_text(data, encoding, errors, newline)
+    pathlib.Path = Path
+else: import pty
+
+GITD = os.path.abspath(sys.argv[1]).replace(os.sep, "/"); ONLY = sys.argv[2:]
+TMP = pathlib.Path(tempfile.mkdtemp(prefix="gitd-workers-")); BIN = TMP / "bin"; BIN.mkdir()
+if WINDOWS:
+    shutil.copy(GITD, BIN / "gitd.exe")
+    # Git's own `sh` and tools, which the commands run here are written for.
+    SH_DIR = os.path.join(os.path.dirname(os.path.dirname(shutil.which("git"))), "usr", "bin")
+    # And for gitd itself, which this process starts `sh` through.
+    os.environ["PATH"] = f"{BIN}{os.pathsep}{os.environ['PATH']}{os.pathsep}{SH_DIR}"
+else: (BIN / "gitd").symlink_to(GITD)
 def free_ports():
     while True:
         p = random.randint(20000, 40000)
@@ -16,13 +33,17 @@ def free_ports():
             return p
         except OSError: pass
 PORT = free_ports()
-ENV = {"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(TMP), "TMPDIR": str(TMP), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+BASE = dict(os.environ) if WINDOWS else {}
+ENV = {**BASE, "PATH": os.environ["PATH"] if WINDOWS else f"{BIN}:{os.environ['PATH']}", "HOME": str(TMP), "USERPROFILE": str(TMP),
+       "TEMP": str(TMP), "TMP": str(TMP), "TMPDIR": str(TMP), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+       "GITD_UNTESTED_SERVE": "1",
        **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 KEEPER, A, B = TMP / "keeper", TMP / "alpha", TMP / "beta"
 REPO = KEEPER / "repos" / "proj.git"
 server = None; procs = []
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
+PWD = "pwd -W" if WINDOWS else "pwd"  # MSYS `pwd` alone gives a path only MSYS knows
 def run(*a, cwd=TMP, code=0, inp=None, env=None):
     r = subprocess.run([str(x) for x in a], cwd=cwd, env={**ENV, **(env or {})}, input=inp, capture_output=True, timeout=180)
     if code is not None: assert r.returncode == code, f"{a} -> {r.returncode}, wanted {code}\n{r.stdout.decode(errors='replace')[-2000:]}\n{r.stderr.decode(errors='replace')[-3000:]}"
@@ -32,6 +53,10 @@ def git(*a, **k): return run("git", *a, **k).out.strip()
 def wk(root, *a, **k): return run(GITD, "--root", root, "worker", *a, **k)
 def js(r): return json.loads(r.out)
 def start(root, *a, **k): return js(wk(root, "start", "proj", "--json", *a, **k))
+# The whole tree at once, as a crash of the machine or of its terminal would take it.
+def kill_tree(p):
+    if WINDOWS: subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+    else: os.killpg(p.pid, signal.SIGKILL)
 def spawn(*a, **k):
     p = subprocess.Popen([str(x) for x in a], env=ENV, cwd=TMP, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **k)
     procs.append(p); return p
@@ -85,14 +110,15 @@ def lifecycle():
     c = js(wk(A, "close", w["id"], "--json")); assert c["removed"] is True
     probe = TMP / "probe"
     r = wk(A, "start", "proj", "--task", "cmd", "--", "sh", "-c",
-           f'pwd > {probe}; echo "$GITD_WORKER $GITD_REPO $GITD_BRANCH" >> {probe}; echo c > made; git add made; git commit -qm made; echo u > untracked; echo out; exit 3', code=3)
+           f'{PWD} > {probe}; echo "$GITD_WORKER $GITD_REPO $GITD_BRANCH" >> {probe}; echo c > made; git add made; git commit -qm made; echo u > untracked; echo out; exit 3', code=3)
     assert r.out == "out\n", r.out
     where, ids = probe.read_text().splitlines(); wid, repo, branch = ids.split()
     assert repo == "proj" and branch.startswith(f"agent/alpha/{wid}/") and where.endswith(wid)
     assert not pathlib.Path(where).exists() and leftovers(A) == [] and ps(A) == []
     assert show(branch, "made") == "c" and show(f"agent/alpha/{wid}/_saved", "untracked") == "u"
-    r = wk(A, "start", "proj", "--json", "--", "sh", "-c", "echo noise; true")
-    assert js(r)["status"] == 0 and js(r)["close"]["removed"] and "noise" in r.err
+    r = wk(A, "start", "proj", "--json", "--", "sh", "-c", "echo noise; true", code=1 if WINDOWS else 0)
+    if WINDOWS: assert "cannot be run with --secret or --json" in r.err and leftovers(A) == [], r.err
+    else: assert js(r)["status"] == 0 and js(r)["close"]["removed"] and "noise" in r.err
     r = wk(A, "start", "proj", "--", "/no/such/program", code=127); assert leftovers(A) == [], r.err
 
 def usage():
@@ -106,12 +132,12 @@ def usage():
 def crash_and_reap():
     probe = TMP / "crash"
     p = spawn(GITD, "--root", A, "worker", "start", "proj", "--task", "crash", "--", "sh", "-c",
-              f"echo precious > p; git add p; git commit -qm precious; echo loose > l; pwd > {probe}; exec sleep 60")
+              f"echo precious > p; git add p; git commit -qm precious; echo loose > l; {PWD} > {probe}; exec sleep 60")
     until("the command", lambda: probe.exists() and probe.read_text())
     co = pathlib.Path(probe.read_text().strip()); assert ps(A)[0]["state"] == "running"
     assert js(wk(A, "reap", "--json")) == [], "reaped a running worker"
     wk(A, "close", co.name, code=1); assert co.exists()
-    os.killpg(p.pid, signal.SIGKILL); p.wait(10)
+    kill_tree(p); p.wait(10)
     until("the orphan", lambda: ps(A)[0]["state"] == "orphan", 10)
     w = ps(A)[0]; reaped = js(wk(A, "reap", "--json"))
     assert len(reaped) == 1 and reaped[0]["removed"], reaped
@@ -355,7 +381,8 @@ def hidden_work():
     exclude = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co / "sub")) / "info" / "exclude"; exclude.parent.mkdir(exist_ok=True)
     exclude.write_text("*.data\n"); (co / "sub" / "r.data").write_text("r"); held(co, ignored="sub/r.data"); wk(A, "close", co.name, "--discard-ignored")
     # macOS file systems refuse names that are not UTF-8.
-    for name in ("a\tb",) if sys.platform == "darwin" else ("a\tb", os.fsdecode(b"a\xffb")):
+    # Windows allows neither.
+    for name in () if WINDOWS else ("a\tb",) if sys.platform == "darwin" else ("a\tb", os.fsdecode(b"a\xffb")):
         co = fresh(); repo(co / name); held(co, reason="nested git repository"); shutil.rmtree(co / name); wk(A, "close", co.name)
     co = fresh(); (co / "td").mkdir(); (co / "td" / "f").write_text("f"); git("add", "td", cwd=co); git("commit", "-qm", "td", cwd=co); repo(co / "td")
     held(co, local="repository inside td"); wk(A, "close", co.name, "--discard-local")
@@ -463,7 +490,7 @@ def build_note():
     (co / "node_modules").mkdir(); (co / "node_modules" / "m.js").write_text("x"); (co / "a.o").write_text("o")
     r = js(wk(A, "close", w["id"], "--json")); assert r["removed"], r
     line = [n for n in r["notes"] if n.startswith("discarded build output")]
-    assert len(line) == 1 and "MiB" in line[0] and all(n in line[0] for n in ("build/", "node_modules/", "a.o")), r
+    assert len(line) == 1 and (WINDOWS or "MiB" in line[0]) and all(n in line[0] for n in ("build/", "node_modules/", "a.o")), r
 
 def written_while_closing():
     w = start(A, "--task", "late")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
@@ -527,7 +554,7 @@ def saved_refs():
     probe = TMP / "reaped"
     p = spawn(GITD, "--root", A, "worker", "start", "proj", "--autosave", "1", "--", "sh", "-c", f'printf %s "$GITD_WORKER" > {probe}; exec sleep 60')
     wid = until("the command", lambda: probe.exists() and probe.read_text()); orphan = [x for x in ps(A) if x["id"] == wid][0]
-    os.killpg(p.pid, signal.SIGKILL); p.wait(10); until("the orphan", lambda: any(x["state"] == "orphan" for x in ps(A)), 10)
+    kill_tree(p); p.wait(10); until("the orphan", lambda: any(x["state"] == "orphan" for x in ps(A)), 10)
     got = js(wk(A, "reap", "--json")); assert got[0]["removed"] and not on_keeper(saved(orphan)), got
 
 def saved_refs_kept():
@@ -609,6 +636,20 @@ def names_differing_in_case():
     if folds: assert "Notes" in r.err and leftovers(A) == before, r.err
     else: wk(A, "close", js(r)["worker"]["id"])
 
+def crlf_checkout():
+    seed = TMP / "seed"; git("checkout", "-q", "-B", "crlf", "origin/main", cwd=seed)
+    (seed / ".gitattributes").write_bytes(b"* text=crlf\n"); (seed / "text").write_bytes(b"a\r\n")
+    git("add", "-A", cwd=seed); git("commit", "-qm", "crlf", cwd=seed); git("push", "-q", "origin", "crlf", cwd=seed); git("checkout", "-q", "-f", "main", cwd=seed)
+    def left(): return sorted(leftovers(A)), sorted(leftovers(B))
+    before = left()
+    w = start(A, "--base", "crlf")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
+    assert (co / "text").read_bytes() == b"a\r\n" and git("status", "--porcelain", cwd=co) == ""
+    (co / "text").write_bytes(b"a\r\nmore\r\n"); (co / "added").write_bytes(b"one\r\ntwo\r\n")
+    wk(A, "close", w["id"])
+    r = js(wk(B, "resume", "proj", w["id"], "--json")); there = pathlib.Path(r["dir"])
+    assert (there / "text").read_bytes() == b"a\r\nmore\r\n" and (there / "added").read_bytes() == b"one\r\ntwo\r\n"
+    wk(B, "close", r["resumed"]["worker"]["id"]); assert left() == before, (before, left())
+
 def empty_repository():
     run(GITD, "--root", KEEPER, "init", "empty"); at = KEEPER / "repos" / "empty.git"
     w = js(wk(A, "start", "empty", "--json")); co = pathlib.Path(w["dir"]); w = w["worker"]
@@ -618,13 +659,22 @@ def empty_repository():
     assert git("rev-list", "--count", "HEAD", cwd=co) == "1"
     wk(A, "close", w["id"]); assert not co.exists() and git("show", f"{w['branch']}:first", cwd=at) == "1"
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, empty_repository]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository]
 class Skip(Exception): pass
+# What cannot be run on Windows, and why.
+NOT_ON_WINDOWS = {
+    ctrl_c: "needs a pty; a console delivers Ctrl-C itself",
+    secrets: "`secret` is refused on Windows", secret_ctrl_c: "`secret` is refused on Windows", secret_in_files: "`secret` is refused on Windows",
+    killed_git: "shims `git` with a sh script and signals it", written_while_closing: "shims `git` with a sh script",
+    saved_refs_interrupted: "shims `git` with a sh script", removal: "needs Unix permissions",
+    stale_shallow_lock: "a stale lock is not removed on Windows", add_fails: "needs `ulimit -f`",
+}
 passed, failed, skipped = 0, [], []
 try:
     setup()
     for fn in CASES:
         if ONLY and fn.__name__ not in ONLY: continue
+        if WINDOWS and fn in NOT_ON_WINDOWS: skipped.append(fn.__name__); print(f"skip {fn.__name__} ({NOT_ON_WINDOWS[fn]})"); continue
         if fn in (secrets, secret_ctrl_c) and not (shutil.which("age") and shutil.which("age-keygen")): skipped.append(fn.__name__); print("skip secrets (no age)"); continue
         t = time.time()
         try: fn(); passed += 1; print(f"ok   {fn.__name__} ({time.time()-t:.1f}s)", flush=True)
@@ -636,7 +686,7 @@ try:
 finally:
     for p in procs:
         if p.poll() is None:
-            try: os.killpg(p.pid, signal.SIGKILL)
+            try: kill_tree(p)
             except ProcessLookupError: pass
     if server: server.kill()
     if not failed: shutil.rmtree(TMP, ignore_errors=True)

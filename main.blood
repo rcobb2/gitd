@@ -21,8 +21,21 @@ priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write
 
 priv struct Args { root: str, words: Vec<str> }
 
+// The keeper and publishing side has only been made to work on Linux, and `secret` not on
+// Windows. `GITD_UNTESTED_SERVE=1` is for running the worker tests against a local server.
+priv fn unsupported(verb: str) -> bool needs { std.sys.Env } {
+    if std.os.linux() { return false }
+    match verb {
+        "serve" => std.sys.Env.var("GITD_UNTESTED_SERVE") != .Some("1"),
+        "sync" | "publish" | "setup" => true,
+        "secret" => std.os.windows(),
+        _ => false,
+    }
+}
+
 priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
-    let root = std.sys.Env.var("GITD_ROOT") ?? "${std.sys.Env.var("HOME") ?? "."}/.gitd"
+    let home = if std.os.windows() { std.sys.Env.var("USERPROFILE") } else { std.sys.Env.var("HOME") }
+    let root = std.sys.Env.var("GITD_ROOT") ?? "${home ?? "."}/.gitd"
     let words: Vec<str> = []
     let argv = std.os.args()
     let i: u64 = 0
@@ -44,6 +57,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host, gitd.proc.Native } {
         let .Some(a) = parse_args() else { std.sys.Stdio.eprintln(USAGE); return 2 }
         let verb = if a.words.len() > 0 { a.words[0].clone() } else { "" }
+        if unsupported(verb) {
+            std.sys.Stdio.eprintln("gitd: `gitd $verb` is not supported on this system: run it on Linux")
+            return 1
+        }
         try {
             match verb {
                 "help" | "--help" | "-h" => say(USAGE),

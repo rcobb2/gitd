@@ -31,7 +31,7 @@ fn empty_directory(dir: str) -> bool needs { std.sys.Fs } {
 fn build_note(co: str, dropped: Vec<str>) -> str needs { std.sys.Process } {
     let kib: u64 = 0
     let at: u64 = 0
-    while at < dropped.len() {
+    while !std.os.windows() && at < dropped.len() {
         let cmd = std.sys.command("du")
         for a in ["-sk", "--"] { std.sys.arg(mut cmd, a) }
         let end = if at + 256 < dropped.len() { at + 256 } else { dropped.len() }
@@ -49,7 +49,8 @@ fn build_note(co: str, dropped: Vec<str>) -> str needs { std.sys.Process } {
     let shown: Vec<str> = Vec.new()
     for i in 0..(if dropped.len() < 4 { dropped.len() } else { 4 }) { shown.push(printable(dropped[i])) }
     let more = if dropped.len() > shown.len() { " and ${dropped.len() - shown.len()} more" } else { "" }
-    "discarded build output, $size: ${std.text.join(shown, ", ")}$more"
+    let measured = if std.os.windows() { "" } else { ", $size" }
+    "discarded build output$measured: ${std.text.join(shown, ", ")}$more"
 }
 
 // Everything ignored that is not build output, in the checkout and in its submodules; what
@@ -128,6 +129,7 @@ fn cut_short(co: str, rec: Record) -> bool
 // Read-only directories (a module cache, say) would stop a removal half way. Only directories
 // are touched: a file may be a hard link shared with something else.
 fn make_removable(co: str) needs { std.sys.Process } {
+    if std.os.windows() { return }
     let cmd = std.sys.command("find")
     for a in [co.clone(), "-type", "d", "!", "-perm", "-u=rwx", "-exec", "chmod", "u+rwx", "{}", ";"] {
         std.sys.arg(mut cmd, a)
@@ -136,10 +138,21 @@ fn make_removable(co: str) needs { std.sys.Process } {
     let _ = try std.sys.run_bytes(cmd, 0)
 }
 
+// `close` is usually run from inside the checkout it is about to delete.
+fn step_out(ctx: Ctx, co: str) needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
+    if !std.os.windows() || !std.sys.Fs.exists(co)? { return }
+    let here = std.sys.Fs.resolve(".")?
+    let at = std.sys.Fs.resolve(co)?
+    if here == at || std.path.is_under_in(std.path.host_flavor(), here, at) {
+        gitd.proc.change_directory(std.sys.Fs.resolve("${ctx.root}/work")?)
+    }
+}
+
 fn delete_leftover(ctx: Ctx, rec: Record) -> CloseResult
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     let co = checkout_path(ctx, rec)
+    step_out(ctx, co)?
     make_removable(co)
     std.sys.Fs.remove_tree(co)?
     remove_worker(ctx, rec)?
@@ -212,17 +225,18 @@ fn left_on_keeper(rec: Record, extra: str) -> str {
 
 // Lock order is always worker, then store.
 fn remove_worker(ctx: Ctx, rec: Record)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     std.sys.Fs.with_lock(store_lock(ctx, rec.repo), std.os.FlockMode.Exclusive) { remove_locked(ctx, rec)? }?
 }
 
 fn remove_locked(ctx: Ctx, rec: Record)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
     let store = store_of(ctx, rec.repo)
     let co = checkout_path(ctx, rec)
     if std.sys.Fs.exists(co)? {
+        step_out(ctx, co)?
         make_removable(co)
         let _ = gitd.gitcmd.probe(store, ["worktree", "unlock", co.clone()])?
         let _ = git(store, ["worktree", "remove", "--force", co.clone()])?

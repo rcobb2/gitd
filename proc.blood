@@ -45,6 +45,23 @@ pub shareable extern service Native {
     @target(os: "windows") fn wait_object(process: u64, millis: u32) -> u32 = "WaitForSingleObject"
     @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"
     @target(os: "windows") fn last_error() -> u32 = "GetLastError"
+    @target(os: "windows") fn set_directory(@ptr path: [u16]) -> i32 = "SetCurrentDirectoryW"
+}
+
+/// Moves this process to `dir`. Only Windows needs it: there a directory cannot be deleted while
+/// it is some process's current one.
+pub fn change_directory(dir: str) needs { Native } {
+    // A `match` on the target, so that the call is left out of other systems' builds.
+    match std.os.target() {
+        .Windows => windows_change_directory(dir),
+        _ => {},
+    }
+}
+
+priv fn windows_change_directory(dir: str) needs { Native } {
+    let wide = std.sys.utf8_to_utf16_nul(dir)
+    // A failure shows up as the deletion that it was meant to allow.
+    let _ = Native.set_directory(wide[0..wide.len()])
 }
 
 /// This machine's host name, empty where `<root>/config` has to name it instead.

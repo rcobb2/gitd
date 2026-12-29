@@ -268,7 +268,7 @@ pub fn resume(ctx: Ctx, repo: str, from: str) -> ResumeResult
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
-    if !ctx.root.starts_with("/") { fail refused("the gitd root must be an absolute path") }
+    if !std.path.is_abs_in(std.path.host_flavor(), ctx.root) { fail refused("the gitd root must be an absolute path") }
     let name = repo_name(repo)?
     std.sys.Fs.make_dir_all(repo_dir(ctx, name))?
     // A source on this machine may hold newer work than the keeper: upload it first.
