@@ -431,6 +431,14 @@ def deleted_on_remote_is_careful():
     r = k.publish("x/a", "--yes", code=1); assert "was deleted on origin" in r.err and not k.on_remote("x/a"), r.all
     k.fetch(); assert not k.ref("x/a") and not k.ref("other") and k.ref("main")
 
+def remote_moved_to_another_repo():
+    """Pointing at the wrong repository must not look as if every branch had been deleted there."""
+    k, tips = with_branches("remote", "x/a", "x/b"); wrong = k.dir / "wrong.git"; git("clone", "-q", "--bare", "--single-branch", "-b", "main", k.remote, wrong)
+    opts = ("branches = main,x/*", "follow = remote")
+    k.config(*opts, url=f"file://{wrong}"); k.fetch(); k.fetch(); assert k.ref("x/a") == tips["x/a"] and k.ref("x/b") == tips["x/b"], "deleted by a change of address"
+    # Back at the right one, deletions count again from the next fetch that sees the branch.
+    k.config(*opts); k.fetch(); delete_there(k, "x/a"); k.fetch(); assert not k.ref("x/a") and k.ref("x/b")
+
 def deleted_on_remote_conflicts():
     k, tips = with_branches("remote", "x/merged", "x/open")
     theirs = {}
@@ -531,7 +539,7 @@ TESTS = [gitd_as_remote, config_is_checked, first_publish_needs_yes, confirmatio
          secrets_are_refused, tokens_in_messages, large_files, fetch_and_diverge, squash_follow_keeper, squash_follow_remote,
          squash_follow_remote_keeps_unsent_work, rejected_by_the_remote, remote_without_atomic, two_keepers_race, no_prompts,
          hanging_remote, import_from_remote, deleted_on_remote, deleted_on_remote_is_careful,
-         deleted_on_remote_conflicts, deleted_on_remote_keeper_mode, deleted_on_remote_two_keepers]
+         remote_moved_to_another_repo, deleted_on_remote_conflicts, deleted_on_remote_keeper_mode, deleted_on_remote_two_keepers]
 failed = []
 try:
     for f in TESTS:

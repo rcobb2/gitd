@@ -50,6 +50,26 @@ priv fn remember(site: Site) needs { Commands } fails { std.sys.IoError, gitd.Er
     }
 }
 
+/// What was seen at another address says nothing about this one: without this, a remote pointed at the
+/// wrong repository would look as if every branch had been deleted there. Tracking refs go first, since
+/// `remember` reads them, and the address last, so that a kill in between only repeats the work.
+priv fn forget_other_address(site: Site) needs { std.sys.Fs, Commands } fails { std.sys.IoError, gitd.Error } {
+    let r = site.remote
+    let path = "${site.dir}/gitd/publish-${r.name}.url"
+    let known: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(path, 65536)?) } catch {
+        std.sys.IoError { kind: .NotFound | .Invalid, .. } => .None,
+        _ => ?,
+    }
+    if known is .Some(raw) && std.bytes.eq(raw.view_of(), std.bytes.of_str(r.url).view_of()) { return }
+    for prefix in ["${tracking(r)}/heads", seen_prefix(r)] {
+        for (name, oid) in listed(site.dir, prefix)? {
+            let _ = local_text_cmd(site.dir, ["update-ref", "-d", "$prefix/$name", oid.clone()])?
+        }
+    }
+    std.sys.Fs.make_dir_all("${site.dir}/gitd")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(r.url).view_of())?
+}
+
 priv fn fetch_tracking(site: Site, timeout_ns: u64)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
     provide { InteractiveCommands(gitd.gitcmd.environment([])) } { fetch_tracking_cmd(site, timeout_ns)? }
@@ -62,6 +82,7 @@ priv fn fetch_tracking_cmd(site: Site, timeout_ns: u64)
     clear_stale_locks("${site.dir}/${tracking(r)}", 0)?
     clear_stale_locks("${site.dir}/${sent_prefix(r)}", 0)?
     clear_stale_locks("${site.dir}/${seen_prefix(r)}", 0)?
+    forget_other_address(site)?
     remember(site)?
     let args: Vec<str> = ["fetch", "--no-tags", "--prune", "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--quiet"]
     for a in far_side(r, "upload-pack", "git-upload-pack") { args.push(a.clone()) }

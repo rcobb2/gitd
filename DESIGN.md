@@ -202,7 +202,8 @@ Sends chosen branches/tags to an external remote with the installed git, never f
 Never sends `agent/*`, `conflict/*` or `refs/gitd/*`. Fetches the remote's branches back: fast-forward updates the
 local branch, divergence becomes `conflict/<remote>/<branch>`. A per-repo mode `follow = remote` makes the keeper's branch
 track the remote's (for repos that squash-merge pull requests). There, a branch deleted on the remote is deleted
-on the keeper when its tip is still the last value seen there (`refs/gitd/seen/<remote>/…`, local to the keeper)
+on the keeper when its tip is still the last value seen there (`refs/gitd/seen/<remote>/…`, local to the keeper and
+forgotten when the address of the remote changes)
 and it is not the default branch; otherwise `publish status` shows it as `gone on remote`.
 
 ### worker
