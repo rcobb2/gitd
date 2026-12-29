@@ -672,7 +672,26 @@ def empty_repository():
     assert git("rev-list", "--count", "HEAD", cwd=co) == "1"
     wk(A, "close", w["id"]); assert not co.exists() and git("show", f"{w['branch']}:first", cwd=at) == "1"
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository]
+def autocrlf_true():
+    """With `core.autocrlf=true`, a killed and resumed worker shows only what was really edited."""
+    config = TMP / ".gitconfig"; config.write_text("[core]\n\tautocrlf = true\n")
+    try:
+        probe = TMP / "eol-probe"
+        p = spawn(GITD, "--root", A, "worker", "start", "proj", "--task", "eol", "--", "sh", "-c",
+                  "printf 'x\\r\\ny\\r\\n' > crlf.txt; printf 'x\\r\\ny\\n' > mixed.txt; git add crlf.txt mixed.txt; git commit -qm eol; "
+                  f"printf '0\\r\\n' > f0; printf 'line 4\\r\\nmore\\r\\n' > shared.txt; echo ok > {probe}; exec sleep 60")
+        until("the command", lambda: probe.exists() and probe.read_text())
+        kill_tree(p); p.wait(10)
+        until("the orphan", lambda: any(x["task"] == "eol" and x["state"] == "orphan" for x in ps(A)), 10)
+        w = next(x for x in ps(A) if x["task"] == "eol"); wk(A, "close", w["id"])
+        r = js(wk(B, "resume", "proj", w["id"], "--json")); there = pathlib.Path(r["dir"])
+        status = git("status", "--porcelain", cwd=there); changed = git("diff", "--numstat", "HEAD", cwd=there)
+        assert (status, changed) == ("M shared.txt", "1\t0\tshared.txt"), (status, changed, git("config", "--get", "core.autocrlf", cwd=there))
+        assert run("git", "cat-file", "blob", "HEAD:crlf.txt", cwd=there).stdout == b"x\ny\n"
+        wk(B, "close", r["resumed"]["worker"]["id"])
+    finally: config.unlink()
+
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 NOT_ON_WINDOWS = {

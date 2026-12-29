@@ -115,8 +115,9 @@ Tested with git 2.39.5 on a Mac and 2.49 on Windows.
 - **Refused:** `serve`, `sync`, `publish` and `setup`. On Windows also `secret`, and running a command with
   `--secret` or `--json`.
 - **Names differing only in case:** `start`, `open` and `resume` make no checkout of a commit that has both.
-- **Line endings:** gitd saves files byte for byte, whatever `core.autocrlf` says. With `autocrlf=true` (the Windows
-  default) a resumed checkout can therefore show files as modified that differ only in line endings.
+- **Line endings:** gitd saves files byte for byte, whatever `core.autocrlf` says. Work saved on a machine with
+  `autocrlf=true` (the Windows default) and resumed on one without it, Linux say, shows the files that had CRLF as
+  modified. Between machines that both have it, only real edits show.
 - **Windows:** a directory that a program is working in cannot be deleted, so leave a checkout before closing it;
   if your shell is still inside, gitd says to delete what is left and close again. A `shallow.lock` left by a crashed git has to be removed by hand. A symbolic link or the
   executable bit of a file not yet committed does not survive a `resume` there. Closing the console window
