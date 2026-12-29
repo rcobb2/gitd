@@ -26,14 +26,14 @@ priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write
 
 priv struct Args { root: str, words: Vec<str> }
 
-// The keeper and publishing side has only been made to work on Linux, and `secret` not on
-// Windows. `GITD_UNTESTED_SERVE=1` is for running the worker tests against a local server.
+// The keeper and publishing side has only been made to work on Linux, and `secret` and `swarm`
+// not on Windows. `GITD_UNTESTED_SERVE=1` is for running the worker tests against a local server.
 priv fn unsupported(verb: str) -> bool needs { std.sys.Env } {
     if std.os.linux() { return false }
     match verb {
         "serve" => std.sys.Env.var("GITD_UNTESTED_SERVE") != .Some("1"),
         "sync" | "publish" | "setup" => true,
-        "secret" => std.os.windows(),
+        "secret" | "swarm" => std.os.windows(),
         _ => false,
     }
 }
