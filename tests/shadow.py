@@ -228,6 +228,7 @@ def load_fault_library():
                 const char *suffix = at + strlen(match);
                 if (!*suffix || suffix[strspn(suffix, "0123456789-")]) return 0;
             }
+            if (!strcmp(mode, "pause")) { raise(SIGSTOP); return 0; }
             if (!strcmp(mode, "full")) { errno = ENOSPC; return -1; }
             if (!strcmp(mode, "before")) kill(getpid(), SIGKILL);
             return 1;
@@ -433,6 +434,31 @@ def timeline_model():
                  if line.endswith("\tuntil"))
     result = cli(node, "shadow", "restore", "project", until[2], "--at", until[0])
     assert node.ref(result.stdout.split()[-1]) == until[1]
+
+
+def timeline_push_during_scan():
+    node = provision("timeline-scan", start=False)
+    marker = tmp / "background-pass-stalled"
+    node.extra.update(LD_PRELOAD=str(load_fault_library()), SHADOW_HANG=str(node.archive),
+                      SHADOW_HANG_MARKER=str(marker))
+    node.start()
+    node.push(commit())
+    wait(marker.exists)
+    worker = subprocess.Popen([binary, "--root", node.root, "shadow", "_update"],
+                              cwd=node.archive, env={**env, **fault("./clock", "pause")})
+    try:
+        wait(lambda: pathlib.Path(f"/proc/{worker.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "T")
+        before_creation = time.time_ns()
+        node.push(commit(), "refs/heads/created-during-scan")
+        worker.send_signal(signal.SIGCONT)
+        assert worker.wait(timeout=30) == 0
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
+    node.stop()
+    update(node)
+    cli(node, "shadow", "restore", "project", "created-during-scan", "--at", str(before_creation), ok=False)
 
 
 def damaged_archive_indexes():
@@ -970,7 +996,7 @@ def cost():
 sections = ((tmpfs_child,) if wanted == ["tmpfs_child"] else (layout_cost,) if wanted == ["layout_cost"] else
             (basic_history, unavailable_shadow, damaged_shadow, full_shadow, interrupted_updates,
              interrupted_restore, storm, total_loss_and_peer_catchup, historical_interval,
-              timeline_model, damaged_archive_indexes, persistent_capture_warning,
+              timeline_model, timeline_push_during_scan, damaged_archive_indexes, persistent_capture_warning,
               check_inventory_and_hashes, corrupt_checkpoint_fallback, accepts_keeper_objects,
               symlinked_repos, unreadable_ref_no_duplicates, bounded_queue_scan, checkpoint_fanout, partial_root_restore,
              clock_regression, stalled_status_and_shutdown, stalled_git_shutdown, destination_changed, cost))

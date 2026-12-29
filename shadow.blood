@@ -533,9 +533,13 @@ priv fn update_repo(root: str, name: str, env: Vec<str>, when: str)
     let packed_text = text("${source.common_dir}/packed-refs", 64 * 1024 * 1024)? ?? ""
     let packed = packed_text.contains(" $PENDING")
     let changed = std.BTreeMap<str, i64>.new()
+    let sampled_at = time_of(when) ?? 0
+    let raced = false
     for row in rows {
         let previous = changed.get_cloned(row.entry.name) ?? 0
-        changed.insert(row.entry.name.clone(), std.num.max(previous, time_of(row.entry.when) ?? 0))
+        let at = time_of(row.entry.when) ?? 0
+        changed.insert(row.entry.name.clone(), std.num.max(previous, at))
+        if at > sampled_at { raced = true }
     }
     // Preserve the need for a fresh observation even if the worker dies
     // after acknowledging a displacement that returned to the same OID.
@@ -548,6 +552,8 @@ priv fn update_repo(root: str, name: str, env: Vec<str>, when: str)
             let path = observation(dest, r.name)
             let found = (text(path, 256)? ?? "").trim().split("\t")
             let after = time_of((text("$path.changed", 128)? ?? "").trim()) ?? 0
+            // This value may have arrived after the pass took its timestamp.
+            if after > sampled_at { continue }
             if found.len() == 2 && found[1] == oid.to_hex() && (time_of(found[0]) ?? 0) >= after { continue }
             rows.push(Pending { pending_ref: "", entry: Entry { when: when.clone(), name: r.name.clone(), oid: oid.to_hex(), kind: "seen" } })
         }
@@ -580,7 +586,7 @@ priv fn update_repo(root: str, name: str, env: Vec<str>, when: str)
         if public_ref(ref) { fail refusal("$name: unreadable ref $ref") }
     }
     if !broken_queue.is_empty() { fail refusal("$name: unreadable shadow queue entry") }
-    if proposed != prior && proposed is .Some(current) {
+    if !raced && proposed != prior && proposed is .Some(current) {
         let ids = checkpoint_ids(current)
         let wanted: Vec<str> = []
         for id in ids {
