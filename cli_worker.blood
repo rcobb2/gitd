@@ -115,6 +115,7 @@ pub fn with_keeper(root: str, repo: str) -> gitd.worker.Ctx
     let config = gitd.config.load(ctx.root)?
     ctx.keeper = gitd.worker.keeper_url(config, repo)?
     ctx.discard = config.discard.clone()
+    ctx.program = std.sys.Process.self_path()?
     ctx
 }
 
@@ -191,7 +192,7 @@ fn autosave_helper(ctx: gitd.worker.Ctx, id: str, seconds: u64) -> Vec<str>
 {
     if seconds == 0 { return [] }
     [
-        std.sys.Process.self_path()?, "worker", "autosave", id.clone(), "--every", "$seconds",
+        ctx.program.clone(), "worker", "autosave", id.clone(), "--every", "$seconds",
         "--runner", "${std.sys.Process.pid()}", "--root", ctx.root.clone(),
     ]
 }
@@ -201,7 +202,7 @@ fn run_with_secrets(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, arg
     fails { std.sys.IoError, gitd.Error }
 {
     let wrapped: Vec<str> = [
-        "sh", "-c", LAUNCH, "gitd-launch", std.sys.Process.self_path()?, rec.id.clone(),
+        "sh", "-c", LAUNCH, "gitd-launch", ctx.program.clone(), rec.id.clone(),
         ctx.root.clone(), gitd.worker.checkout_path(ctx, rec), rec.repo.clone(), rec.branch.clone(),
     ]
     for a in argv { wrapped.push(a.clone()) }
@@ -268,6 +269,7 @@ fn setup_again(root: str, words: Vec<str>) -> u8
     let command = gitd.config.setup_of(config, rec.repo)
     if command.is_empty() { fail gitd.Error.NotFound { msg: "no `setup.${rec.repo}` in ${ctx.root}/config" } }
     if std.os.windows() { fail gitd.Error.Refused { msg: "setup commands are not run on Windows; run it yourself: $command" } }
+    ctx.program = std.sys.Process.self_path()?
     let why = gitd.worker.setup(ctx, rec, command, config.setup_jobs)?
     if !why.is_empty() { fail gitd.Error.Refused { msg: "the setup failed ($why): $command" } }
     0

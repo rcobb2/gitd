@@ -661,6 +661,10 @@ def setup_command():
         # Run by hand in a checkout nobody works in, it keeps that open too.
         setting("sleep 3"); w = start(A, "--no-setup")["worker"]; p = spawn(GITD, "--root", A, "worker", "setup", w["id"])
         until("the hold", lambda: ps(A)[0]["agent"]); wk(A, "close", w["id"], code=1); assert p.wait(30) == 0 and ps(A)[0]["state"] == "saved"; wk(A, "close", w["id"])
+        # gitd is replaced while the setup runs.
+        mine, go = TMP / "gitd-installed", TMP / "setup.go"; shutil.copy(GITD, mine); ran.unlink(missing_ok=True); setting(f"until [ -e {go} ]; do sleep 0.1; done")
+        p = spawn(mine, "--root", A, "worker", "start", "proj", "--", "touch", ran); until("the setup", lambda: ps(A) and ps(A)[0]["agent"])
+        shutil.copy(GITD, f"{mine}.next"); os.replace(f"{mine}.next", mine); go.touch(); assert p.wait(60) == 0 and ran.exists() and leftovers(A) == [], p.stderr.read(); ran.unlink()
         # Few at a time.
         setting(f"echo + >> {gate}; sleep 0.4; echo - >> {gate}", jobs=2)
         each = [spawn(GITD, "--root", A, "worker", "start", "proj", "--", "true") for _ in range(6)]

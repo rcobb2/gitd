@@ -34,6 +34,8 @@ pub struct Ctx {
     keeper: str,
     /// Ignored paths closing may throw away besides build output, from `discard.<repo>`.
     discard: Vec<gitd.config.Discard> = [],
+    /// Our own path, read before anything that takes long: the file may be replaced meanwhile.
+    program: str = "",
 }
 
 pub struct StartOpts {

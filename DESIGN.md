@@ -355,7 +355,8 @@ time, counted with locks `<root>/setup-<n>.lock`. The config is this machine's o
 - When it fails, takes over an hour or is interrupted, a command after `--` is not started: the worker is saved and
   closed with `--discard-ignored`, as all that is ignored there came from the setup, and the exit status is 125. Without a command the checkout stays, and the exit status is 1.
 - What the setup changed besides ignored files is only pointed out: it would be saved, and maybe committed, as work.
-- `gitd worker setup` runs it again. In a worker where somebody is at work, maybe the one asking, the record stays as is.
+- `gitd worker setup` runs it again. In a worker where somebody is at work, maybe the one asking, the record stays as is;
+  that includes a second setup started while the first still runs.
 
 ### Programs on top of gitd (`addon`)
 `gitd NAME …` runs `gitd-NAME`, from beside the binary or from `PATH`, with our stdio, `GITD_ROOT` and `GITD_PROGRAM`

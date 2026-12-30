@@ -20,13 +20,18 @@ pub fn signal_group(pgid: u64, signal: str) -> bool needs { std.sys.Process } {
     ran is .Some(done) && gitd.gitcmd.exit_code(done.status) == 0
 }
 
-/// Notes `pid` as working in the checkout, so that it is neither reaped nor closed.
-fn occupy(ctx: Ctx, found: Record, pid: u64) needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
+/// Notes `pid` as working in the checkout, so that it is neither reaped nor closed. Returns the
+/// record as it was, or `.None` and changes nothing when somebody works there already.
+fn occupy(ctx: Ctx, found: Record, pid: u64) -> Option<Record> needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
         let rec = reload(ctx, found)?
-        rec.pid = pid
-        rec.pid_start = process_start(pid)
-        write_record(ctx, rec)?
+        if alive(rec) { .None } else {
+            let before = rec.clone()
+            rec.pid = pid
+            rec.pid_start = process_start(pid)
+            write_record(ctx, rec)?
+            .Some(before)
+        }
     }?
 }
 
@@ -115,12 +120,12 @@ pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64) -> str
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
-    let ours = !alive(rec)
+    let before: Option<Record> = .None
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     let ran: Result<str, gitd.Error> = try {
         try {
-            if ours { occupy(ctx, rec, std.sys.Process.pid().to_u64())? }
-            let why = setup_locked(ctx, rec, command, jobs, ours, watcher)?
+            before = occupy(ctx, rec, std.sys.Process.pid().to_u64())?
+            let why = setup_locked(ctx, rec, command, jobs, before.is_some(), watcher)?
             // One that came after the setup had ended is meant for us all the same.
             if why.is_empty() && std.sys.Signals.try_recv(watcher)?.is_some() { "interrupted" } else { why }
         } catch {
@@ -130,7 +135,7 @@ pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64) -> str
     }
     let _ = try drain_signals(watcher)
     std.sys.Signals.close(move watcher)?
-    if ours { vacate(ctx, rec)? }
+    if before is .Some(was) { vacate(ctx, was)? }
     ran?
 }
 
@@ -147,7 +152,7 @@ fn setup_locked(ctx: Ctx, rec: Record, command: str, jobs: u64, ours: bool, watc
             let before = pending(co)?
             let cmd = std.sys.command("sh")
             let words: Vec<str> = [
-                "-c", "$SETUP$command", "gitd-setup", std.sys.Process.self_path()?, ctx.root.clone(), rec.id.clone(), if ours { "hold" } else { "" },
+                "-c", "$SETUP$command", "gitd-setup", ctx.program.clone(), ctx.root.clone(), rec.id.clone(), if ours { "hold" } else { "" },
             ]
             for a in words { std.sys.arg(mut cmd, a) }
             cmd.cwd = co.clone()
