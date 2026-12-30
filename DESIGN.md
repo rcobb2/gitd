@@ -189,11 +189,12 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
   descend from: a walk back in time from both sides, as Git does. Otherwise a branch from before the current `main`
   has the whole history read again. While a repository has refs marked damaged, push and land do not use this.
   Damage in old shared history that no round has noticed yet therefore no longer stops a push, a land or a synced
-  branch: what is lost was missing from the trusted tip already. The hourly recheck finds it, at the latest after
-  about 70 minutes in a repository where nothing moves.
+  branch: what is lost was missing from the trusted tip already. The hourly recheck finds it, normally
+  within about 70 minutes in a repository where nothing moves. A restart of `serve` walks everything.
 - A round that found nothing to do remembers a fingerprint of the repository: every ref, the names, sizes and times of
   the packs, the times of the loose object directories, and the sync files. Until that changes, periodic rounds skip
-  the repository, for at most ten minutes. `gitd sync now` always looks at everything. A loose object damaged in
+  the repository, for at most ten minutes. `gitd sync now` skips no repository,
+  but still believes histories walked in the last hour. A loose object damaged in
   place, without its directory changing, is therefore noticed up to ten minutes later.
 - Known cost: every opened object store parses and sorts each pack index, about 0.1 s for 180,000 objects.
 - A peer counter ahead of a writer this process has used, or a conflicting payload at one of our dots,
