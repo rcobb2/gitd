@@ -438,7 +438,10 @@ fn close(root: str, words: Vec<str>, finishing: bool) -> u8
     let .Some(w) = parse(words, Spec { switches }) else { return usage() }
     if w.args.len() > 1 || !w.run.is_empty() { return usage() }
     let (ctx, rec) = reached(root, w)?
-    if w.has("--drop-lock") { let _ = gitd.worker.unlock_index(ctx, rec.id)? }
+    if w.has("--drop-lock") {
+        // A checkout that an earlier close moved aside has no lock to drop, and is still to be closed.
+        let _: Option<bool> = try gitd.worker.unlock_index(ctx, rec.id)
+    }
     if w.has("--into-parent") {
         let merged = gitd.worker.finish_into_parent(ctx, rec.id, close_options(w))?
         show(w.has("--json"), gitd.worker.render_merge_text(merged), gitd.worker.render_merge_json(merged))?

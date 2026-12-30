@@ -678,8 +678,10 @@ def for_supervisors():
     wk(A, "hold", w["id"], "--pid", busy.pid); assert ps(A)[0]["agent"] == busy.pid; wk(A, "close", w["id"], code=1)
     busy.kill(); busy.wait(); wk(A, "hold", w["id"], code=2)
     lock = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co)) / "index.lock"; lock.write_text(""); (co / "new").write_text("n"); git("status", cwd=co)
-    r = js(wk(A, "close", w["id"], "--json", code=None)); 
-    if not r["removed"]: assert js(wk(A, "close", w["id"], "--drop-lock", "--json"))["removed"]
+    assert "git is running" in js(wk(A, "close", w["id"], "--json", code=1))["reason"]; assert js(wk(A, "close", w["id"], "--drop-lock", "--json"))["removed"]
+    # A close that was killed after it had moved the checkout aside is still finished.
+    w = start(A)["worker"]; co = checkout(w); wk(A, "save", cwd=co); set_record(w, state="closing"); co.rename(co.with_name(f".{co.name}.removing"))
+    assert js(wk(A, "close", w["id"], "--drop-lock", "--json"))["removed"]
     assert leftovers(A) == []
 
 def written_while_closing():
