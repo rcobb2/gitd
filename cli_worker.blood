@@ -20,7 +20,7 @@ usage: gitd worker <command> [--json] [--root DIR]
   path [worker]
   setup [worker]                             run the `setup.<repo>` command again
   hold [worker] --pid N                      do not close while process N runs
-  ps
+  ps [worker]
   reap                                       save and close workers whose process died
   sweep <repo>                               drop what closed workers left in the local store
 
@@ -230,7 +230,7 @@ fn run_with_secrets(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, arg
             e => why = e.message(),
         }
         gitd.worker.stop_autosave(ctx, rec, move running)?
-        let closed = gitd.worker.finish_run(ctx, rec, ran ?? 127)
+        let closed = gitd.worker.finish_run(ctx, rec, ran ?? 127, .{})
         gitd.worker.drain_signals(outer)?
         closed
     }
@@ -252,7 +252,7 @@ fn set_up(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words) -> str
         std.sys.Stdio.eprintln("gitd: setup commands are not run on Windows; run it yourself: $command")
         return ""
     }
-    let why = gitd.worker.setup(ctx, rec, command, config.setup_jobs, true)?
+    let why = gitd.worker.setup(ctx, rec, command, config.setup_jobs)?
     if why.is_empty() { "" } else { "the setup failed ($why): $command" }
 }
 
@@ -268,8 +268,7 @@ fn setup_again(root: str, words: Vec<str>) -> u8
     let command = gitd.config.setup_of(config, rec.repo)
     if command.is_empty() { fail gitd.Error.NotFound { msg: "no `setup.${rec.repo}` in ${ctx.root}/config" } }
     if std.os.windows() { fail gitd.Error.Refused { msg: "setup commands are not run on Windows; run it yourself: $command" } }
-    // Whoever works in the checkout may be the one asking, so the record stays as it is.
-    let why = gitd.worker.setup(ctx, rec, command, config.setup_jobs, false)?
+    let why = gitd.worker.setup(ctx, rec, command, config.setup_jobs)?
     if !why.is_empty() { fail gitd.Error.Refused { msg: "the setup failed ($why): $command" } }
     0
 }
@@ -317,7 +316,8 @@ fn start_command(ctx: gitd.worker.Ctx, rec: gitd.worker.Record, w: Words, how: L
     if setup_error.is_empty() { return launch(ctx, rec, w, how)? }
     // As after a command, an impatient second Ctrl-C must not stop the saving.
     let held = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
-    let result = gitd.worker.finish_run(ctx, rec, SETUP_FAILED)
+    // The checkout is new, so whatever is ignored there is what the setup left.
+    let result = gitd.worker.finish_run(ctx, rec, SETUP_FAILED, discard_ignored: true)
     let _ = try gitd.worker.drain_signals(held)
     std.sys.Signals.close(move held)?
     result.close.notes.push(setup_error.clone())
@@ -513,9 +513,9 @@ fn all(root: str, verb: str, words: Vec<str>) -> u8
     fails { std.sys.IoError, gitd.Error }
 {
     let .Some(w) = parse(words, Spec {}) else { return usage() }
-    if !w.args.is_empty() || !w.run.is_empty() { return usage() }
+    if w.args.len() > (if verb == "ps" { 1 } else { 0 }) || !w.run.is_empty() { return usage() }
     let ctx = local(root)?
-    let found = gitd.worker.ps(ctx)?
+    let found = if w.args.is_empty() { gitd.worker.ps(ctx)? } else { gitd.worker.ps_one(ctx, w.args[0])? }
     if verb == "ps" {
         show(w.has("--json"), gitd.worker.render_ps_text(found), gitd.worker.render_ps_json(found))?
         return 0

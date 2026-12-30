@@ -5,6 +5,13 @@ const SETUP_LIMIT_SECS: u64 = 3600
 const SETUP_GRACE_NS: u64 = 10_000_000_000
 const SLOT_NOTICE_NS: u64 = 5_000_000_000
 
+// Our stdout may be a result somebody parses. With `$4` it has itself noted in the worker's record
+// before it does anything: from then on nobody closes the checkout under it, even without us.
+const SETUP: str = r#"exec 1>&2
+[ -z "$4" ] || "$1" --root "$2" worker hold "$3" --pid "$$" || exit 126
+shift 4
+"#
+
 /// Signals a whole process group, which std refuses to; "0" only asks. `false` when it is gone.
 pub fn signal_group(pgid: u64, signal: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
@@ -13,17 +20,24 @@ pub fn signal_group(pgid: u64, signal: str) -> bool needs { std.sys.Process } {
     ran is .Some(done) && gitd.gitcmd.exit_code(done.status) == 0
 }
 
-/// Notes who works in the checkout, 0 for nobody: `pid` keeps it from being reaped, `agent` from
-/// being closed should `pid` be killed first.
-fn occupy(ctx: Ctx, found: Record, pid: u64, agent: u64)
-    needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
-{
+/// Notes `pid` as working in the checkout, so that it is neither reaped nor closed.
+fn occupy(ctx: Ctx, found: Record, pid: u64) needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
         let rec = reload(ctx, found)?
         rec.pid = pid
         rec.pid_start = process_start(pid)
-        rec.agent = agent
-        rec.agent_start = process_start(agent)
+        write_record(ctx, rec)?
+    }?
+}
+
+/// Puts back who was noted before.
+fn vacate(ctx: Ctx, found: Record) needs { std.sys.Fs } fails { std.sys.IoError, gitd.Error } {
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        rec.pid = found.pid
+        rec.pid_start = found.pid_start
+        rec.agent = found.agent
+        rec.agent_start = found.agent_start
         write_record(ctx, rec)?
     }?
 }
@@ -95,18 +109,20 @@ fn pending(co: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sy
 }
 
 /// Runs the repository's setup command in the checkout, its output going to our stderr. Returns
-/// why it failed, empty when it did not. With `ours` the worker belongs to this process, which is
-/// about to start a command in it; else whoever works there already goes on doing so.
-pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64, ours: bool) -> str
+/// why it failed, empty when it did not. The worker is ours meanwhile, unless somebody works there
+/// already: whoever does may be the one asking.
+pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64) -> str
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
     fails { std.sys.IoError, gitd.Error }
 {
-    let me = std.sys.Process.pid().to_u64()
+    let ours = !alive(rec)
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     let ran: Result<str, gitd.Error> = try {
         try {
-            if ours { occupy(ctx, rec, me, 0)? }
-            setup_locked(ctx, rec, command, jobs, if ours { me } else { 0 }, watcher)?
+            if ours { occupy(ctx, rec, std.sys.Process.pid().to_u64())? }
+            let why = setup_locked(ctx, rec, command, jobs, ours, watcher)?
+            // One that came after the setup had ended is meant for us all the same.
+            if why.is_empty() && std.sys.Signals.try_recv(watcher)?.is_some() { "interrupted" } else { why }
         } catch {
             std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
             e => fail e,
@@ -114,12 +130,12 @@ pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64, ours: bool) -> str
     }
     let _ = try drain_signals(watcher)
     std.sys.Signals.close(move watcher)?
-    if ours { occupy(ctx, rec, 0, 0)? }
+    if ours { vacate(ctx, rec)? }
     ran?
 }
 
-fn setup_locked(ctx: Ctx, rec: Record, command: str, jobs: u64, owner: u64, watcher: std.sys.SignalWatcher) -> str
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
+fn setup_locked(ctx: Ctx, rec: Record, command: str, jobs: u64, ours: bool, watcher: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError, gitd.Error }
 {
     let slot = setup_slot(ctx, jobs, watcher)?
@@ -130,24 +146,19 @@ fn setup_locked(ctx: Ctx, rec: Record, command: str, jobs: u64, owner: u64, watc
             let co = checkout_path(ctx, rec)
             let before = pending(co)?
             let cmd = std.sys.command("sh")
-            // Our stdout may be a result somebody parses.
-            for a in ["-c", "exec 1>&2\n$command"] { std.sys.arg(mut cmd, a) }
+            let words: Vec<str> = [
+                "-c", "$SETUP$command", "gitd-setup", std.sys.Process.self_path()?, ctx.root.clone(), rec.id.clone(), if ours { "hold" } else { "" },
+            ]
+            for a in words { std.sys.arg(mut cmd, a) }
             cmd.cwd = co.clone()
             cmd.env = .Some(gitd.gitcmd.environment(worker_env(ctx, rec)))
             std.sys.Stdio.eprintln("gitd: setting up: $command")
-            // A group of its own, so that it can be ended with everything it started.
+            // A session of its own, so that it can be ended with everything it started, and so that
+            // what would ask on the terminal fails at once instead of waiting unseen.
             let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-                stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+                stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, detached: true, reset_sigpipe: true,
             })?
-            let waited: Result<str, gitd.Error> = try {
-                try {
-                    if owner != 0 { occupy(ctx, rec, owner, child.pid().to_u64())? }
-                    setup_wait(mut child, watcher)?
-                } catch {
-                    std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
-                    e => fail e,
-                }
-            }
+            let waited: Result<str, std.sys.IoError> = try setup_wait(mut child, watcher)
             std.sys.IoChild.abort(move child)
             let why = waited?
             let after = pending(co)?

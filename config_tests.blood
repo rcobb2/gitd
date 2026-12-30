@@ -35,8 +35,8 @@ test "every key, comments, CRLF and repeats" {
 }
 
 test "setup commands belong to a repository" {
-    let c = parse("setup.team/app = npm ci && make deps  # quick\nsetup_jobs = 2")?
-    assert setup_of(c, "team/app") == "npm ci && make deps" && setup_of(c, "app").is_empty()
+    let c = parse("setup.team/app = echo 'a #b' && make deps  # quick\nsetup_jobs = 2")?
+    assert setup_of(c, "team/app") == "echo 'a #b' && make deps  # quick" && setup_of(c, "app").is_empty()
     assert c.setup_jobs == 2 && parse("")?.setup_jobs == 4
 }
 

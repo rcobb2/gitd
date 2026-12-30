@@ -61,7 +61,9 @@ setup_jobs = 4                  # how many of these run at the same time (4 is t
 It runs in every new, opened or resumed checkout before the agent starts. If it fails, the agent is not started and the
 exit status is 125, so a broken registry never looks like a broken agent. gitd stores no packages: the package
 manager's own cache is what makes the second install fast. Use commands that leave tracked files alone (`npm ci`, not
-`npm install`). `gitd worker setup` runs it again, `--no-setup` skips it. Not on Windows yet.
+`npm install`), and if they install into an ignored directory that gitd does not take for build output, `vendor/` say,
+add `discard.project = vendor/`, or closing refuses to delete it. `gitd worker setup` runs it again, `--no-setup` skips
+it. Not on Windows yet.
 
 ## Many agents at once
 
@@ -181,7 +183,7 @@ A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Li
 Tested with git 2.39.5 and 2.50.1 on Macs and 2.49 on Windows.
 
 - **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too.
-- **Refused:** `serve`, `sync`, `publish`, `setup` and `shadow`. On Windows also `secret`, and running a
+- **Refused:** `gitd serve`, `sync`, `publish`, `shadow` and `gitd setup`. On Windows also `secret`, and running a
   command with `--secret` or `--json`.
 - **Names:** `start`, `open` and `resume` make no checkout that would not come out as committed: two names that the
   file system takes for one (case, two Unicode forms of a letter, `ß` and `SS`), a name Windows cannot hold such as

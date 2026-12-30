@@ -102,6 +102,8 @@ pub fn parse(text: str) -> Config fails { gitd.Error } {
         let .Some(eq) = at else { fail bad(number, "expected `key = value`") }
         let key: str = line[0..eq].trim().clone()
         let value: str = line[eq + 1..line.len()].trim().clone()
+        // The shell knows better which `#` starts a comment in a command.
+        if key.starts_with("setup.") && !value.is_empty() { value = raw[raw.find("=") ?? 0..raw.len()][1..].trim().clone() }
         if value.is_empty() { fail bad(number, "empty value") }
         if !is_list(key) && !seen.insert(key.clone()) { fail bad(number, "key given twice") }
         set(mut config, key, value, number)?

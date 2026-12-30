@@ -347,14 +347,15 @@ is localhost when `role = keeper`, else the first `peer` that answers for the re
 
 ### setup.<repo>
 `start`, `open` and `resume` run the command from the config once the checkout is there and before any command, in a
-process group of its own, with no stdin and its output on stderr. It gets no secrets. At most `setup_jobs` (4) run at a
+session of its own, with no stdin or terminal and its output on stderr. It gets no secrets. At most `setup_jobs` (4) run at a
 time, counted with locks `<root>/setup-<n>.lock`. The config is this machine's own; nothing in a repository can set it.
 
-- The record names gitd and the setup's process while it runs, so the worker is neither reaped nor closed under it.
+- The record names gitd and the setup's process while it runs, so the worker is neither reaped nor closed under it. The
+  setup's shell notes itself (`worker hold`) before it runs anything, so this holds even if gitd is killed right then.
 - When it fails, takes over an hour or is interrupted, a command after `--` is not started: the worker is saved and
-  closed, and the exit status is 125. Without a command the checkout stays, and the exit status is 1.
+  closed with `--discard-ignored`, as all that is ignored there came from the setup, and the exit status is 125. Without a command the checkout stays, and the exit status is 1.
 - What the setup changed besides ignored files is only pointed out: it would be saved, and maybe committed, as work.
-- `gitd worker setup` runs it again, also inside a running worker, and leaves the record alone.
+- `gitd worker setup` runs it again. In a worker where somebody is at work, maybe the one asking, the record stays as is.
 
 ### Programs on top of gitd (`addon`)
 `gitd NAME …` runs `gitd-NAME`, from beside the binary or from `PATH`, with our stdio, `GITD_ROOT` and `GITD_PROGRAM`
@@ -365,9 +366,9 @@ terminal's foreground group, as the program gets that itself. gitd's own command
 `worker start|resume|run --json -- cmd`, `worker ps|path|close --json`, `result add` and
 
 - `worker hold --pid N`: names a process below the worker's command that does the work. The worker is not closed while
-  it lives, even when the command itself is gone.
+  it lives, even when the command itself is gone. One process at a time, and only one that runs.
 - `worker close --drop-lock`: for whoever knows that nothing runs there any more. A lock is still left alone while a git
-  process works in the checkout.
+  process works in the checkout, or while the worker's own command runs.
 
 ### secret
 Named values handed to commands as environment variables, never written in the clear. `age` encrypts and

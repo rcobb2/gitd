@@ -643,6 +643,24 @@ def setup_command():
         p = wk(A, "start", "proj", "--", "touch", ran, code=125); assert p.out == "" and not ran.exists() and leftovers(A) == []
         p = wk(A, "resume", "proj", w, code=1); co = pathlib.Path(p.out.strip()); assert (co / "loose").read_text() == "loose\n" and "gitd worker setup" in p.err
         assert "exit status 7" in wk(A, "setup", cwd=co, code=1).err; wk(A, "close", cwd=co)
+        # What a failed setup leaves is nobody's work, whatever its name; a prompt on the terminal fails at once.
+        setting("echo '*.tmp' > .gitignore; echo x > left.tmp; exit 1"); wk(A, "start", "proj", "--", "touch", ran, code=125); assert leftovers(A) == [] and not ran.exists()
+        setting("read answer < /dev/tty"); pid, fd = pty.fork()
+        if pid == 0: os.execve(GITD, [GITD, "--root", str(A), "worker", "start", "proj", "--", "touch", str(ran)], ENV)
+        end = time.time() + 40; done = 0
+        while not done and time.time() < end:
+            if select.select([fd], [], [], 0.05)[0]:
+                try: os.read(fd, 4096)
+                except OSError: time.sleep(0.05)
+            done, status = os.waitpid(pid, os.WNOHANG)
+        assert done and os.waitstatus_to_exitcode(status) == 125 and not ran.exists(), "the setup waits for the terminal"
+        # A signal while what the setup left running is being ended still counts.
+        ended = TMP / "setup.ended"; setting(f"(trap '' TERM; sleep 30) & sleep 0.2; touch {ended}")
+        p = spawn(GITD, "--root", A, "worker", "start", "proj", "--", "touch", ran); until("the setup", ended.exists); time.sleep(0.5); p.terminate()
+        assert p.wait(60) == 125 and not ran.exists() and leftovers(A) == []
+        # Run by hand in a checkout nobody works in, it keeps that open too.
+        setting("sleep 3"); w = start(A, "--no-setup")["worker"]; p = spawn(GITD, "--root", A, "worker", "setup", w["id"])
+        until("the hold", lambda: ps(A)[0]["agent"]); wk(A, "close", w["id"], code=1); assert p.wait(30) == 0 and ps(A)[0]["state"] == "saved"; wk(A, "close", w["id"])
         # Few at a time.
         setting(f"echo + >> {gate}; sleep 0.4; echo - >> {gate}", jobs=2)
         each = [spawn(GITD, "--root", A, "worker", "start", "proj", "--", "true") for _ in range(6)]
@@ -676,7 +694,12 @@ def for_supervisors():
     url = run(GITD, "--root", A, "url", "proj").out.strip(); assert git("ls-remote", url, "refs/heads/main"); run(GITD, "--root", A, "url", "../x", code=1); run(GITD, "url", code=2)
     w = start(A)["worker"]; co = checkout(w); busy = subprocess.Popen(["sleep", "60"]); procs.append(busy)
     wk(A, "hold", w["id"], "--pid", busy.pid); assert ps(A)[0]["agent"] == busy.pid; wk(A, "close", w["id"], code=1)
-    busy.kill(); busy.wait(); wk(A, "hold", w["id"], code=2)
+    other = subprocess.Popen(["sleep", "60"]); procs.append(other); wk(A, "hold", w["id"], "--pid", other.pid, code=1); wk(A, "hold", w["id"], "--pid", busy.pid)
+    lock = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co)) / "index.lock"; lock.write_text(""); wk(A, "close", w["id"], "--drop-lock", code=1); assert lock.exists(); lock.unlink()
+    busy.kill(); busy.wait(); wk(A, "hold", w["id"], code=2); wk(A, "hold", w["id"], "--pid", busy.pid, code=1); wk(A, "hold", w["id"], "--pid", 99999999, code=1)
+    # One worker is found even when another repository's record cannot be read.
+    bad = A / "work" / "other"; (bad / "store.git").mkdir(parents=True); (bad / "x-y-1.json").write_text(""); wk(A, "ps", "--json", code=1)
+    assert [r["id"] for r in js(wk(A, "ps", w["id"], "--json"))] == [w["id"]] and js(wk(A, "ps", "no-such-1", "--json")) == []; shutil.rmtree(bad)
     lock = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co)) / "index.lock"; lock.write_text(""); (co / "new").write_text("n"); git("status", cwd=co)
     assert "git is running" in js(wk(A, "close", w["id"], "--json", code=1))["reason"]; assert js(wk(A, "close", w["id"], "--drop-lock", "--json"))["removed"]
     # A close that was killed after it had moved the checkout aside is still finished.

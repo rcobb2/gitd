@@ -27,13 +27,17 @@ pub fn attach(ctx: Ctx, worker: str, pid: u64)
 }
 
 /// Records the process that does the work below the command. Until it has ended the checkout is
-/// not closed, even if the command itself is gone. Fails when the worker is closed already.
+/// not closed, even if the command itself is gone. Fails when the worker is closed already, or when
+/// the record would not protect anything: only one process is noted, and it has to be running.
 pub fn attach_agent(ctx: Ctx, worker: str, pid: u64) needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
     let found = find(ctx, worker)?
     std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
         let rec = reload(ctx, found)?
+        if rec.agent != pid && lives(rec.agent, rec.agent_start) { fail refused("worker $worker is held by process ${rec.agent}, which still runs") }
+        let start = process_start(pid)
+        if start == 0 { fail refused("process $pid is not running") }
         rec.agent = pid
-        rec.agent_start = process_start(pid)
+        rec.agent_start = start
         write_record(ctx, rec)?
     }?
 }
@@ -229,10 +233,10 @@ pub fn autosave_loop(ctx: Ctx, worker: str, every: u64, runner: u64)
 }
 
 /// Saves and closes after the command; a failure to do so keeps the worker and says why.
-pub fn finish_run(ctx: Ctx, rec: Record, status: u64) -> RunResult
+pub fn finish_run(ctx: Ctx, rec: Record, status: u64, opts: CloseOpts) -> RunResult
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, gitd.proc.Native }
 {
-    let closed = try { close(ctx, rec.id, CloseOpts {})? } catch {
+    let closed = try { close(ctx, rec.id, opts)? } catch {
         std.sys.IoError { kind, path } => kept(rec, "I/O error: ${std.sys.io(kind, path)}"),
         e => kept(rec, e.message()),
     }
@@ -274,7 +278,7 @@ pub fn run(ctx: Ctx, worker: str, argv: Vec<str>, env: Vec<str>, opts: RunOpts) 
     }
     // Still held while saving: an impatient second Ctrl-C must not leave the work unsaved.
     let closed: Result<RunResult, std.sys.IoError> = match ran {
-        .Ok(status) => .Ok(finish_run(ctx, rec, status)),
+        .Ok(status) => .Ok(finish_run(ctx, rec, status, .{})),
         .Err(e) => .Err(e),
     }
     let drained: Result<(), std.sys.IoError> = try drain_signals(outer)

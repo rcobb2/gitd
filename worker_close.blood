@@ -650,12 +650,14 @@ pub fn close(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
     }?
 }
 
-/// Drops the index lock of a git that was killed in the checkout, unless one is at work there.
+/// Drops the index lock of a git that was killed in the checkout, unless somebody works there.
 /// Whether there was one to drop.
 pub fn unlock_index(ctx: Ctx, worker: str) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
 {
-    let co = checkout_path(ctx, find(ctx, worker)?)
+    let rec = find(ctx, worker)?
+    if alive(rec) { return false }
+    let co = checkout_path(ctx, rec)
     let lock = "${checkout_gitdir(co)?}/index.lock"
     if !std.sys.Fs.exists(lock)? { return false }
     drop_stale_lock(co, lock, false)?
@@ -668,6 +670,17 @@ pub fn finish(ctx: Ctx, worker: str, opts: CloseOpts) -> CloseResult
     fails { std.sys.IoError, gitd.Error }
 {
     close(ctx, worker, opts)?
+}
+
+/// `ps` for one worker, empty when there is none. A record of another that cannot be read is no
+/// trouble here.
+pub fn ps_one(ctx: Ctx, worker: str) -> Vec<Record> needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
+    let rec = find(ctx, worker) catch {
+        gitd.Error.NotFound { .. } => return [],
+        _ => ?,
+    }
+    rec.state = effective_state(rec)
+    [rec]
 }
 
 pub fn ps(ctx: Ctx) -> Vec<Record> needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error } {
