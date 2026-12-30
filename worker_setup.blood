@@ -1,0 +1,160 @@
+// `setup.<repo>`: the command that installs what a new checkout needs, run before anyone works there.
+namespace gitd.worker
+
+const SETUP_LIMIT_SECS: u64 = 3600
+const SETUP_GRACE_NS: u64 = 10_000_000_000
+const SLOT_NOTICE_NS: u64 = 5_000_000_000
+
+/// Signals a whole process group, which std refuses to; "0" only asks. `false` when it is gone.
+pub fn signal_group(pgid: u64, signal: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    for a in ["-c", r#"kill -s "$1" -- "-$2""#, "sh", signal.clone(), "$pgid"] { std.sys.arg(mut cmd, a) }
+    let ran: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 0)
+    ran is .Some(done) && gitd.gitcmd.exit_code(done.status) == 0
+}
+
+/// Notes who works in the checkout, 0 for nobody: `pid` keeps it from being reaped, `agent` from
+/// being closed should `pid` be killed first.
+fn occupy(ctx: Ctx, found: Record, pid: u64, agent: u64)
+    needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError, gitd.Error }
+{
+    std.sys.Fs.with_lock(worker_lock(ctx, found), std.os.FlockMode.Exclusive) {
+        let rec = reload(ctx, found)?
+        rec.pid = pid
+        rec.pid_start = process_start(pid)
+        rec.agent = agent
+        rec.agent_start = process_start(agent)
+        write_record(ctx, rec)?
+    }?
+}
+
+/// One of the `jobs` places for installs on this machine; `.None` when a signal came first.
+fn setup_slot(ctx: Ctx, jobs: u64, watcher: std.sys.SignalWatcher) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let began = std.sys.Clock.now()
+    let said = false
+    loop {
+        for i in 0..jobs {
+            let got: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within("${ctx.root}/setup-$i", std.time.Duration { ns: 0 })
+            match move got {
+                .Ok(lock) => return .Some(move lock),
+                .Err(e) => if !(e.kind is .TimedOut) { fail e },
+            }
+        }
+        if std.sys.Signals.try_recv(watcher)?.is_some() { return .None }
+        if !said && std.sys.Clock.now() - began > SLOT_NOTICE_NS {
+            said = true
+            std.sys.Stdio.eprintln("gitd: waiting to set up: $jobs others are at it (setup_jobs)")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
+    }
+}
+
+// Ends the whole group on a signal or when it takes too long. Why it did not end well, or empty.
+fn setup_wait(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError }
+{
+    let group = child.pid().to_u64()
+    let began = std.sys.Clock.now()
+    let told: u64 = 0
+    let killed = false
+    let why = ""
+    let status = loop {
+        if child.wait_within(POLL_NS * 2)? is .Some(status) { break status }
+        let now = std.sys.Clock.now()
+        if told == 0 {
+            if std.sys.Signals.try_recv(watcher)?.is_some() {
+                why = "interrupted"
+            } else if now - began > SETUP_LIMIT_SECS * 1_000_000_000 {
+                why = "took longer than ${SETUP_LIMIT_SECS / 60} minutes"
+            } else { continue }
+            let _ = signal_group(group, "TERM")
+            told = now
+        } else if !killed && now - told > SETUP_GRACE_NS {
+            let _ = signal_group(group, "KILL")
+            killed = true
+        }
+    }
+    // What it left running would go on writing next to the agent, or under a close.
+    if signal_group(group, "TERM") {
+        for _ in 0..10 {
+            if !signal_group(group, "0") { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
+        }
+        let _ = signal_group(group, "KILL")
+    }
+    let code = gitd.gitcmd.exit_code(status)
+    if !why.is_empty() { why } else if code == 0 { "" } else if code > 128 && code < 160 {
+        "killed by signal ${code - 128}"
+    } else { "exit status $code" }
+}
+
+fn pending(co: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    gitd.gitcmd.probe(co, ["status", "--porcelain", "--untracked-files=normal"])? ?? ""
+}
+
+/// Runs the repository's setup command in the checkout, its output going to our stderr. Returns
+/// why it failed, empty when it did not. With `ours` the worker belongs to this process, which is
+/// about to start a command in it; else whoever works there already goes on doing so.
+pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64, ours: bool) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let me = std.sys.Process.pid().to_u64()
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    let ran: Result<str, gitd.Error> = try {
+        try {
+            if ours { occupy(ctx, rec, me, 0)? }
+            setup_locked(ctx, rec, command, jobs, if ours { me } else { 0 }, watcher)?
+        } catch {
+            std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+            e => fail e,
+        }
+    }
+    let _ = try drain_signals(watcher)
+    std.sys.Signals.close(move watcher)?
+    if ours { occupy(ctx, rec, 0, 0)? }
+    ran?
+}
+
+fn setup_locked(ctx: Ctx, rec: Record, command: str, jobs: u64, owner: u64, watcher: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, gitd.proc.Native }
+    fails { std.sys.IoError, gitd.Error }
+{
+    let slot = setup_slot(ctx, jobs, watcher)?
+    match move slot {
+        .None => return "interrupted",
+        .Some(held) => {
+            defer std.sys.Fs.Lock.release(move held)
+            let co = checkout_path(ctx, rec)
+            let before = pending(co)?
+            let cmd = std.sys.command("sh")
+            // Our stdout may be a result somebody parses.
+            for a in ["-c", "exec 1>&2\n$command"] { std.sys.arg(mut cmd, a) }
+            cmd.cwd = co.clone()
+            cmd.env = .Some(gitd.gitcmd.environment(worker_env(ctx, rec)))
+            std.sys.Stdio.eprintln("gitd: setting up: $command")
+            // A group of its own, so that it can be ended with everything it started.
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+            })?
+            let waited: Result<str, gitd.Error> = try {
+                try {
+                    if owner != 0 { occupy(ctx, rec, owner, child.pid().to_u64())? }
+                    setup_wait(mut child, watcher)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+                    e => fail e,
+                }
+            }
+            std.sys.IoChild.abort(move child)
+            let why = waited?
+            let after = pending(co)?
+            if why.is_empty() && after != before {
+                std.sys.Stdio.eprintln("gitd: the setup changed files that git does not ignore:\n${printable(clip(after, 2000))}")
+            }
+            why
+        },
+    }
+}

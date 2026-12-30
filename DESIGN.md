@@ -345,72 +345,29 @@ is localhost when `role = keeper`, else the first `peer` that answers for the re
 - After a clean close the snapshot is deleted and the work lives only in its branch; if someone force-pushes or
   deletes that branch, the old tip is kept for 30 days like any other.
 
-### swarm
-Keeps N agents working through a list on one machine. It has no way of its own to run, save or recover: an attempt is
-`gitd worker start|resume --json … -- gitd swarm exec … -- cmd`, in its own session. Processes, outermost first:
+### setup.<repo>
+`start`, `open` and `resume` run the command from the config once the checkout is there and before any command, in a
+process group of its own, with no stdin and its output on stderr. It gets no secrets. At most `setup_jobs` (4) run at a
+time, counted with locks `<root>/setup-<n>.lock`. The config is this machine's own; nothing in a repository can set it.
 
-- The **supervisor** (`swarm_run`) only decides what runs next. One per swarm, held by a lock.
-- The **runner** is the ordinary `gitd worker`: autosave, secrets and their masking, save and close.
-- **exec** (`swarm_exec`) is the worker's command: time limit, log limit, check, `gitd result`, outcome.
-- The **agent** leads its own process group and has no stdin. When it ends, for whatever reason, the rest of its group
-  is ended too. A child that starts a session of its own escapes this.
+- The record names gitd and the setup's process while it runs, so the worker is neither reaped nor closed under it.
+- When it fails, takes over an hour or is interrupted, a command after `--` is not started: the worker is saved and
+  closed, and the exit status is 125. Without a command the checkout stays, and the exit status is 1.
+- What the setup changed besides ignored files is only pointed out: it would be saved, and maybe committed, as work.
+- `gitd worker setup` runs it again, also inside a running worker, and leaves the record alone.
 
-```
-<root>/swarm/<name>/
-    swarm.json                 repository, list file, supervisor's process, why it is paused
-    swarm.lock, stop, stop-now
-    tasks/<n>.json             state of a task; written only by the supervisor
-    attempts/<n>.<a>.claim     exec's process and worker; made once, by a hard link
-    attempts/<n>.<a>.agent     the agent's process; made once, by the process that becomes it or by a supervisor
-                               giving up the attempt, and then no agent starts; `.check` is the same for the check
-    attempts/<n>.<a>.outcome   how agent and check ended; written by exec
-    attempts/<n>.<a>.result    what `worker --json` printed: whether it closed, and why not
-    logs/<n>.<a>.log           first 16 MiB and last 256 KiB of output, masked by the runner
-```
+### Programs on top of gitd (`addon`)
+`gitd NAME …` runs `gitd-NAME`, from beside the binary or from `PATH`, with our stdio, `GITD_ROOT` and `GITD_PROGRAM`
+(this gitd) and returns its exit status. SIGTERM and SIGHUP are passed on. Ctrl-C is not when our group is the
+terminal's foreground group, as the program gets that itself. gitd's own commands always win.
 
-A task is its line in the list; its number stays the same when the list changes. Only `#` alone or before a space is a
-comment. A swarm belongs to one list file unless `--name` says otherwise.
+[gitd-swarm](https://github.com/rcobb2/gitd-swarm) is one, and uses only what any other could: `gitd url`,
+`worker start|resume|run --json -- cmd`, `worker ps|path|close --json`, `result add` and
 
-| State | Meaning |
-|---|---|
-| queued | to be started, or resumed after `not_before`: in its last checkout if that is still here, else from the keeper |
-| running | an attempt was started; whether it still runs is read from its processes |
-| closing | the agent is done, the checkout could not be closed; only closing is tried again, five times |
-| done | agent exited 0, check passed, worker closed |
-| failed | more failures than `--retries`; `--retry-failed` takes it up again, in its checkout if that is still here. One that never ran needs no asking |
-
-**Crash rules.** `tasks/<n>.json` says `running` before anything is spawned. An agent runs only under its exec's
-claim, and an attempt may be written off only by whoever holds its claim, so a supervisor that finds none takes it
-and a late exec then does nothing. The same goes for the shell that becomes the agent and its `.agent` file. That is
-what makes a second agent on one task impossible.
-
-The worker's record names the agent too, and no checkout is closed while the process it names lives. So whatever dies
-first, the order is always: the agent ends, its work is saved, the checkout goes.
-
-- Supervisor killed: attempts go on to the end by themselves, limits and closing included. The next run waits for
-  those alive and reads the files of those that ended. `stop --now` works without a supervisor, as exec looks for the file.
-- Runner killed: the agent goes on; the supervisor closes the worker afterwards.
-- Exec killed: nobody can learn the agent's exit status, so the supervisor ends the agent, saves, closes and resumes.
-  With no supervisor either, the agent runs until the next `run`. A group is only signalled if its leader is there with
-  the start time and boot noted for it; then all of it is ended, also what ignores SIGTERM. Children of an agent that
-  was gone before cannot be told from strangers and are left alone.
-- Attempts cut off like this, by a signal to exec or by a reboot, cost no retry up to five times per task, with a
-  growing wait from the second on.
-- An unfinished merge or rebase, or work inside a submodule, fits in no snapshot. It is not on the keeper, but its
-  checkout stays and the next attempt goes on in it (`gitd worker run`).
-- Could not be started (keeper away, a lock): waited for, doubling from `--wait` or 2 s, at no cost to the task. After
-  seven tries in a row the task is given up.
-- Ctrl-C and SIGTERM: the first starts nothing new, the second also ends the agents. SIGHUP is ignored.
-
-**Pause.** Three different tasks in a row failing within 10 seconds, or not starting at all, are taken for a broken
-setup. They get their retries back, and one task at a time is tried after `--wait`, doubling. An agent that outlives
-10 seconds or succeeds ends the pause; after six tries the run ends with exit status 3.
-
-**Log.** The cut after 16 MiB waits for the end of the line, up to 1 MiB more, because the runner outside masks secrets
-and would not know half of one. Only in a single line longer than that could one be split.
-
-**Disk.** Before each start `df` is asked for the space at the root (`--min-free`). State that cannot be written is
-kept in memory and tried again. A run told to stop does not wait for that, and the next one sees it as a crash.
+- `worker hold --pid N`: names a process below the worker's command that does the work. The worker is not closed while
+  it lives, even when the command itself is gone.
+- `worker close --drop-lock`: for whoever knows that nothing runs there any more. A lock is still left alone while a git
+  process works in the checkout.
 
 ### secret
 Named values handed to commands as environment variables, never written in the clear. `age` encrypts and

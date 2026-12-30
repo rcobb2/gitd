@@ -1,0 +1,66 @@
+// `gitd NAME ...` for a NAME gitd does not know: runs the program `gitd-NAME`, as git does.
+namespace gitd.addon
+
+const POLL_NS: u64 = 50_000_000
+
+/// The program for `verb`: beside this one, else on PATH.
+pub fn find(verb: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if verb.is_empty() || verb.starts_with("-") { return .None }
+    for i in 0..verb.len() {
+        let c = verb.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return .None }
+    }
+    let us: Option<str> = try std.sys.Process.self_path()
+    if us is .Some(path) {
+        let beside = "${std.path.parent(path) ?? "."}/gitd-$verb${if std.os.windows() { ".exe" } else { "" }}"
+        if std.sys.Fs.exists(beside) ?? false { return .Some(beside) }
+    }
+    std.sys.which("gitd-$verb", .BinaryOnly)
+}
+
+/// Runs it with our stdio and returns its exit status. It finds this gitd in `GITD_PROGRAM` and
+/// the root in `GITD_ROOT`.
+pub fn run(program: str, root: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, gitd.proc.Native } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(program)
+    for a in words { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = ["GITD_PROGRAM=${std.sys.Process.self_path()?}", "GITD_ROOT=$root"]
+    cmd.env = .Some(gitd.gitcmd.environment(env))
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    let ran: Result<u64, std.sys.IoError> = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+        let waited: Result<(), std.sys.IoError> = try wait(mut child, watcher)
+        if waited.is_err() {
+            std.sys.IoChild.abort(move child)
+            waited?
+            1
+        } else {
+            gitd.gitcmd.exit_code(std.sys.IoChild.close_exit(move child)?)
+        }
+    }
+    std.sys.Signals.close(move watcher)?
+    std.num.min<u64>(ran?, 255).to_u8()
+}
+
+fn wait(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, gitd.proc.Native } fails { std.sys.IoError }
+{
+    let pid = child.pid().to_u64()
+    while child.wait_within(POLL_NS)?.is_none() {
+        while std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+            // A terminal's Ctrl-C reaches the program by itself. Twice would mean something else to it.
+            if std.os.windows() || ((sig is .Int | .Quit) && in_foreground()) { continue }
+            let _ = try std.sys.Process.kill(pid, sig.number())
+        }
+    }
+}
+
+fn in_foreground() -> bool needs { std.sys.Fs, std.sys.Process, gitd.proc.Native } {
+    match gitd.proc.groups(std.sys.Process.pid().to_u64()) {
+        .Some((ours, terminal)) => ours == terminal,
+        .None => false,
+    }
+}

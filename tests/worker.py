@@ -620,6 +620,68 @@ def discard_config():
         wk(A, "start", "proj", "--base", "game", "--", "sh", "-c", "mkdir -p trunk/Build && echo x > trunk/Build/x"); assert leftovers(A) == []
     finally: (A / "config").write_text(config)
 
+def setup_command():
+    """setup.<repo> runs in every new checkout before its command, and a command never starts after a failed one."""
+    config, log, gate = (A / "config").read_text(), TMP / "setup.log", TMP / "setup.gate"
+    def setting(command, jobs=4): (A / "config").write_text(config + f"setup.other = false\nsetup.proj = {command}\nsetup_jobs = {jobs}\n")
+    try:
+        setting(f'mkdir -p node_modules && echo "$GITD_REPO $GITD_WORKER" >> {log} && cp shared.txt node_modules/dep && echo installed && cat')
+        ignore = "echo node_modules/ > .gitignore; git add .gitignore; git commit -qm ignore"
+        r = js(p := wk(A, "start", "proj", "--json", "--task", "deps", "--", "sh", "-c", f"cat node_modules/dep; {ignore}; echo loose > loose"))
+        assert r["status"] == 0 and r["close"]["removed"] and "installed" in p.err and "\n?? node_modules/" in p.err, p.err
+        assert log.read_text() == f"proj {r['worker']}\n" and leftovers(A) == []
+        r = js(p := wk(A, "resume", "proj", r["worker"], "--json")); co = pathlib.Path(r["dir"]); w = r["resumed"]["worker"]["id"]
+        assert (co / "node_modules" / "dep").exists() and r["setup_error"] == "" and (co / "loose").exists() and "does not ignore" not in p.err, p.err
+        assert ps(A)[0]["state"] == "saved" and ps(A)[0]["pid"] == 0, ps(A)
+        shutil.rmtree(co / "node_modules"); wk(A, "setup", cwd=co); assert (co / "node_modules" / "dep").exists()
+        wk(A, "close", w); n = len(log.read_text().splitlines()); assert n == 3
+        wk(A, "start", "proj", "--no-setup", "--", "sh", "-c", "[ ! -e node_modules ]"); assert len(log.read_text().splitlines()) == n
+        # It fails: the command does not run, and what was resumed is still there to be resumed.
+        setting("echo no network; exit 7"); ran = TMP / "setup.ran"
+        r = js(p := wk(A, "resume", "proj", w, "--json", "--", "touch", ran, code=125))
+        assert r["close"]["removed"] and not ran.exists() and p.err.splitlines()[-1].startswith("gitd: the setup failed (exit status 7): ") and "no network" in p.err, p.err
+        p = wk(A, "start", "proj", "--", "touch", ran, code=125); assert p.out == "" and not ran.exists() and leftovers(A) == []
+        p = wk(A, "resume", "proj", w, code=1); co = pathlib.Path(p.out.strip()); assert (co / "loose").read_text() == "loose\n" and "gitd worker setup" in p.err
+        assert "exit status 7" in wk(A, "setup", cwd=co, code=1).err; wk(A, "close", cwd=co)
+        # Few at a time.
+        setting(f"echo + >> {gate}; sleep 0.4; echo - >> {gate}", jobs=2)
+        each = [spawn(GITD, "--root", A, "worker", "start", "proj", "--", "true") for _ in range(6)]
+        assert [p.wait(60) for p in each] == [0] * 6
+        now = most = 0
+        for line in gate.read_text().split(): now += 1 if line == "+" else -1; most = max(most, now)
+        assert most == 2 and now == 0, gate.read_text()
+        # Told to end, it ends the whole setup and closes. Killed, the checkout waits for the setup to end.
+        pid = TMP / "setup.pid"
+        setting(f"(trap '' TERM; echo $$ > {pid}; while :; do sleep 0.1; done) & wait"); alive = lambda: pathlib.Path(f"/proc/{pid.read_text().strip()}").exists()
+        p = spawn(GITD, "--root", A, "worker", "start", "proj", "--", "touch", ran); until("the setup", lambda: pid.exists() and pid.read_text())
+        assert ps(A)[0]["state"] == "running"; wk(A, "close", ps(A)[0]["id"], code=1)
+        p.terminate(); err = p.communicate(timeout=60)[1]
+        assert p.returncode == 125 and b"interrupted" in err and leftovers(A) == [] and not ran.exists() and not (sys.platform == "linux" and alive()), err
+        pid.unlink(); setting(f"echo $$ > {pid}; sleep 3; echo late > late")
+        p = spawn(GITD, "--root", A, "worker", "start", "proj", "--", "touch", ran); until("the setup", lambda: pid.exists() and pid.read_text())
+        p.kill(); p.wait(); w = ps(A)[0]; assert w["state"] == "running" and js(wk(A, "reap", "--json")) == []
+        until("the setup's end", lambda: ps(A)[0]["state"] == "orphan"); assert js(wk(A, "reap", "--json"))[0]["removed"] and show(saved(w), "late") == "late" and not ran.exists()
+    finally: (A / "config").write_text(config)
+    assert "no `setup.proj`" in wk(A, "setup", start(A)["worker"]["id"], code=1).err; wk(A, "close", ps(A)[0]["id"])
+
+def for_supervisors():
+    """What a program that runs agents needs besides: an add-on's name and environment, the clone address, hold, --drop-lock."""
+    tool = BIN / "gitd-echo"; tool.write_text('#!/bin/sh\necho "$GITD_ROOT $# $1 $2"; "$GITD_PROGRAM" repos >/dev/null && cat; exit 9\n'); tool.chmod(0o755)
+    r = run(GITD, "--root", A, "echo", "a b", "--", "--root", "x", code=9, inp=b"in"); assert r.out == f"{A} 4 a b --\nin", r.out
+    # A copy, as there may be a real one beside the binary under test or on PATH.
+    alone = TMP / "alone"; alone.mkdir(); shutil.copy(GITD, alone / "gitd"); assert "github.com" in run(alone / "gitd", "swarm", "run", code=1, env={"PATH": "/usr/bin:/bin"}).err
+    run(GITD, "nothing", code=2); run(GITD, "../echo", code=2)
+    tool.write_text("#!/bin/sh\ntrap 'echo told; exit 3' TERM\necho up; while :; do sleep 0.1; done\n")
+    p = spawn(GITD, "echo"); assert p.stdout.readline() == b"up\n"; p.terminate(); assert p.communicate(timeout=20)[0] == b"told\n" and p.returncode == 3
+    url = run(GITD, "--root", A, "url", "proj").out.strip(); assert git("ls-remote", url, "refs/heads/main"); run(GITD, "--root", A, "url", "../x", code=1); run(GITD, "url", code=2)
+    w = start(A)["worker"]; co = checkout(w); busy = subprocess.Popen(["sleep", "60"]); procs.append(busy)
+    wk(A, "hold", w["id"], "--pid", busy.pid); assert ps(A)[0]["agent"] == busy.pid; wk(A, "close", w["id"], code=1)
+    busy.kill(); busy.wait(); wk(A, "hold", w["id"], code=2)
+    lock = pathlib.Path(git("rev-parse", "--absolute-git-dir", cwd=co)) / "index.lock"; lock.write_text(""); (co / "new").write_text("n"); git("status", cwd=co)
+    r = js(wk(A, "close", w["id"], "--json", code=None)); 
+    if not r["removed"]: assert js(wk(A, "close", w["id"], "--drop-lock", "--json"))["removed"]
+    assert leftovers(A) == []
+
 def written_while_closing():
     w = start(A, "--task", "late")["worker"]; co = pathlib.Path(wk(A, "path", w["id"]).out.strip())
     (co / ".gitignore").write_text("*.o\n*.local\n"); git("commit", "-qam", "ignore local", cwd=co)
@@ -1170,11 +1232,12 @@ def written_while_deleting():
     assert "new.txt" in r["reason"] and (aside / "new.txt").read_text() == "precious", r
     delete_and_close(w, aside)
 
-CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save, shared_branch_kept, submodule_crlf, nested_history, written_while_deleting]
+CASES = [lifecycle, usage, crash_and_reap, resume_elsewhere, parallel, vanishing_records, sweep_after_plain_fetch, autosave, keeper_down, subagents, ctrl_c, secrets, results, watch, opened, hidden_work, removal, shared_store, secret_ctrl_c, killed_git, detached, secret_in_files, stopped_autosave, build_note, setup_command, for_supervisors, written_while_closing, stale_shallow_lock, add_fails, close_together, saved_refs, saved_refs_kept, saved_refs_open, saved_refs_interrupted, saved_refs_side_branch, names_differing_in_case, crlf_checkout, empty_repository, autocrlf_true, named_branch, discard_config, links_out_of_the_checkout, removal_fails_part_way, ctrl_c_autosave, names_the_file_system_merges, batch_agents, names_windows_cannot_hold, late_writes, leftover_keeps_tracked, leftover_unreadable, submodule_hidden_edit, leftover_commit, staged_only, mount_inside, interrupted_submodule_close, leftover_discard_ignored, closing_state_after_save, shared_branch_kept, submodule_crlf, nested_history, written_while_deleting]
 class Skip(Exception): pass
 # What cannot be run on Windows, and why.
 ONLY_ON_WINDOWS = {batch_agents, names_windows_cannot_hold}
 NOT_ON_WINDOWS = {
+    setup_command: "setup commands are not run on Windows", for_supervisors: "uses sh scripts as programs",
     secrets: "`secret` is refused on Windows", secret_ctrl_c: "`secret` is refused on Windows", secret_in_files: "`secret` is refused on Windows",
     killed_git: "shims `git` with a sh script and signals it", written_while_closing: "shims `git` with a sh script",
     saved_refs_interrupted: "shims `git` with a sh script", removal: "needs Unix permissions",

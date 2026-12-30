@@ -8,34 +8,33 @@ usage: gitd <command> [--root DIR]
   repos [--json]   list repositories
   serve            run the server on this machine
   setup            print the Tailscale policy and command a keeper needs (changes nothing)
-  swarm ...        keep a number of agents working through a list of tasks
   worker ...       start, resume and close workers and their checkouts
   skill            print the guide for coding agents
   result ...       record and read check results for a commit
   watch <repo>     print ref changes as they happen
+  url <repo>       print the address to clone the repository from
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
   shadow ...       inspect or restore an independent keeper backup
   land ...         fast-forward or merge a branch on the keeper
   publish ...      send finished branches to GitHub or another remote
 
-Run `gitd <command> help` for details.
+Run `gitd <command> help` for details. `gitd NAME ...` runs the program `gitd-NAME` if there is one:
+`gitd swarm` keeps a number of agents working through a list (https://github.com/rcobb2/gitd-swarm).
 """
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
 
 priv struct Args { root: str, words: Vec<str> }
 
-// The keeper and publishing side and `swarm` have only been made to work on Linux, and `secret`
-// not on Windows. `GITD_UNTESTED_SERVE=1` is for running tests against a local server, and the
-// swarm tests on a Mac.
+// The keeper and publishing side have only been made to work on Linux, and `secret` not on
+// Windows. `GITD_UNTESTED_SERVE=1` is for running tests against a local server.
 priv fn unsupported(verb: str) -> bool needs { std.sys.Env } {
     if std.os.linux() { return false }
     match verb {
         "serve" => std.sys.Env.var("GITD_UNTESTED_SERVE") != .Some("1"),
         "sync" | "publish" | "setup" | "shadow" => true,
         "secret" => std.os.windows(),
-        "swarm" => std.os.windows() || std.sys.Env.var("GITD_UNTESTED_SERVE") != .Some("1"),
         _ => false,
     }
 }
@@ -111,11 +110,25 @@ pub fn main() -> u8 {
                 "shadow" => return gitd.cli_shadow.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "secret" => return gitd.cli_secret.command(a.root, a.words[1..a.words.len()].to_vec()),
                 "skill" => say(gitd.skill.TEXT),
-                "swarm" => return gitd.cli_swarm.command(a.root, a.words.slice(1, a.words.len())),
+                "url" => {
+                    if a.words.len() != 2 || a.words[1].starts_with("-") { std.sys.Stdio.eprintln(USAGE); return 2 }
+                    let repo = gitd.worker.repo_name(a.words[1])?
+                    say("${gitd.worker.keeper_url(gitd.config.load(a.root)?, repo)?}/$repo.git\n")
+                }
                 "worker" => return gitd.cli_worker.command(a.root, a.words.slice(1, a.words.len())),
                 "result" => return gitd.cli_result.command(a.root, a.words.slice(1, a.words.len())),
                 "watch" => return gitd.cli_watch.command(a.root, a.words.slice(1, a.words.len())),
-                _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+                _ => {
+                    if gitd.addon.find(verb) is .Some(program) {
+                        return gitd.addon.run(program, a.root, a.words.slice(1, a.words.len()))?
+                    }
+                    if verb == "swarm" {
+                        std.sys.Stdio.eprintln("gitd: `gitd swarm` is a program of its own: put `gitd-swarm` on your PATH (https://github.com/rcobb2/gitd-swarm)")
+                        return 1
+                    }
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2
+                }
             }
             0
         } catch {

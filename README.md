@@ -2,14 +2,14 @@
 
 **Agents die. Their work doesn't.**
 
-A Git server for running a swarm of coding agents on one machine, written in
+A Git server for many coding agents at work on one machine, written in
 [Blood](https://github.com/anomalyco/blood). It speaks ordinary Git over HTTP, so stock `git` works against it.
 
 - **A keeper** is the server: one process and a folder of plain bare repos.
 - **Workers** are agents, or you. Each gets a small checkout of one branch, and what it does is saved as it goes. When
   one is killed, the next goes on from there.
-- **`gitd swarm`** keeps N agents busy with a list of tasks. **`gitd land`** merges what you like. `main` cannot be
-  rewritten or deleted by a push.
+- **`gitd land`** merges what you like. `main` cannot be rewritten or deleted by a push.
+- **[gitd-swarm](https://github.com/rcobb2/gitd-swarm)**, a separate program, keeps N agents busy with a list of tasks.
 
 ```
  agent ─┐
@@ -48,29 +48,32 @@ gitd worker close         # saves uncommitted work too, then removes the checkou
 gitd worker resume project <worker>                       # pick it up again, here or on another machine
 ```
 
+## Installing dependencies
+
+A new checkout has none of what git ignores, `node_modules/` say. Name the command that installs it:
+
+```
+# ~/.gitd/config
+setup.project = npm ci          # or: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+setup_jobs = 4                  # how many of these run at the same time (4 is the default)
+```
+
+It runs in every new, opened or resumed checkout before the agent starts. If it fails, the agent is not started and the
+exit status is 125, so a broken registry never looks like a broken agent. gitd stores no packages: the package
+manager's own cache is what makes the second install fast. Use commands that leave tracked files alone (`npm ci`, not
+`npm install`). `gitd worker setup` runs it again, `--no-setup` skips it. Not on Windows yet.
+
 ## Many agents at once
 
-Write one task per line and say how many agents may run at a time:
+[gitd-swarm](https://github.com/rcobb2/gitd-swarm) is a separate program that keeps N agents busy with a list of tasks,
+retries what failed and checks what is done:
 
 ```sh
 gitd swarm run project tasks.txt --agents 20 --check './test.sh quick' -- your-agent -p '{task}'
 ```
 
-Each agent works in its own checkout, and its work is saved as for any other worker. A task is done when the agent
-exits 0 with everything committed, the check passes and its branch is on the keeper. A failed one is tried again from its saved work
-(`--retries`, default 1). If several fail within seconds, say because a login expired, the swarm pauses and says why.
-
-```sh
-gitd swarm status                 # what runs or failed; --all: every task with its branch
-gitd swarm log project-tasks 7    # what the agent on task 7 printed
-gitd swarm stop project-tasks     # or Ctrl-C: let running agents finish; again, or --now: end them, keep their work
-```
-
-Run the same command again to go on, after a stop, a crash or adding lines to the list; with `--retry-failed` it takes
-up failed tasks again too. If only the supervisor dies, the agents carry on and the next run picks them up. Whatever
-an agent leaves running is ended with it, except a child that started a session of its own (`setsid`). Nothing is
-merged: review the branches, then `gitd land` them. `gitd swarm help` lists the other options. The agent needs flags
-that let it work without asking anyone.
+It uses only gitd's public commands and their JSON, so you can write your own or use another runner. Any program named
+`gitd-NAME` on your `PATH` runs as `gitd NAME`.
 
 ## Finished work and `main`
 
@@ -178,7 +181,7 @@ A Mac or a Windows PC can contribute as a worker machine; the keeper stays on Li
 Tested with git 2.39.5 and 2.50.1 on Macs and 2.49 on Windows.
 
 - **Work:** `worker`, `result` and `watch` against a keeper over HTTP. On a Mac, `secret` too.
-- **Refused:** `serve`, `sync`, `publish`, `setup`, `shadow` and `swarm`. On Windows also `secret`, and running a
+- **Refused:** `serve`, `sync`, `publish`, `setup` and `shadow`. On Windows also `secret`, and running a
   command with `--secret` or `--json`.
 - **Names:** `start`, `open` and `resume` make no checkout that would not come out as committed: two names that the
   file system takes for one (case, two Unicode forms of a letter, `ß` and `SS`), a name Windows cannot hold such as

@@ -7,6 +7,7 @@ pub const MAX_CONFIG_BYTES: u64 = 65536
 pub const MAX_NAME_BYTES: u64 = 253
 pub const DEFAULT_LOCAL_PORT: u16 = 9417
 pub const DEFAULT_TAILNET_PORT: u16 = 9419
+pub const DEFAULT_SETUP_JOBS: u64 = 4
 pub const DEFAULT_CAPABILITY: str = "example.com/cap/gitd"
 
 @derive(Copy, Show, Eq)
@@ -30,6 +31,12 @@ pub struct Discard {
     pub paths: Vec<str>,
 }
 
+/// What installs the things a new checkout of a repository needs.
+pub struct Setup {
+    pub repo: str,
+    pub command: str,
+}
+
 pub struct Config {
     /// Lowercased. `.None` means: use this machine's tailnet name.
     pub node: Option<str>,
@@ -46,6 +53,9 @@ pub struct Config {
     pub protect: Vec<Protection>,
     pub unsafe_push: Vec<str>,
     pub discard: Vec<Discard>,
+    pub setup: Vec<Setup>,
+    /// How many setups run on this machine at the same time.
+    pub setup_jobs: u64,
 }
 
 pub fn defaults() -> Config {
@@ -62,6 +72,8 @@ pub fn defaults() -> Config {
         protect: Vec.new(),
         unsafe_push: Vec.new(),
         discard: Vec.new(),
+        setup: Vec.new(),
+        setup_jobs: DEFAULT_SETUP_JOBS,
     }
 }
 
@@ -122,6 +134,12 @@ pub fn valid_capability(cap: str) -> bool {
         if !(alnum || c == '-' || c == '_' || c == '.' || c == '/' || c == ':') { return false }
     }
     true
+}
+
+/// The setup command of `repo`, empty for none.
+pub fn setup_of(c: Config, repo: str) -> str {
+    for s in c.setup { if s.repo == repo { return s.command.clone() } }
+    ""
 }
 
 priv fn bad(line: u64, what: str) -> gitd.Error {
@@ -195,6 +213,15 @@ priv fn set(mut c: Config, key: str, value: str, line: u64) fails { gitd.Error }
             paths.push(path)
         }
         c.discard.push(Discard { repo, paths })
+    } else if key.starts_with("setup.") {
+        let repo = key[6..key.len()].clone()
+        if !gitd.repo.valid_name(repo) { fail bad(line, "invalid setup repository") }
+        c.setup.push(Setup { repo, command: value.clone() })
+    } else if key == "setup_jobs" {
+        let n: Option<u64> = try std.num.parse_u64(value)
+        let .Some(jobs) = n else { fail bad(line, "setup_jobs must be 1 to 100") }
+        if jobs == 0 || jobs > 100 { fail bad(line, "setup_jobs must be 1 to 100") }
+        c.setup_jobs = jobs
     } else if key.starts_with("unsafe-push.") {
         let repo = key[12..key.len()].clone()
         if !gitd.repo.valid_name(repo) || value != "yes" {

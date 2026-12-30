@@ -34,6 +34,12 @@ test "every key, comments, CRLF and repeats" {
     assert c.remote[2] == Raw { key: "remote.mirror", value: "two", line: 12 }
 }
 
+test "setup commands belong to a repository" {
+    let c = parse("setup.team/app = npm ci && make deps  # quick\nsetup_jobs = 2")?
+    assert setup_of(c, "team/app") == "npm ci && make deps" && setup_of(c, "app").is_empty()
+    assert c.setup_jobs == 2 && parse("")?.setup_jobs == 4
+}
+
 test "bad lines are refused with their line number" {
     let cases: Vec<(str, str)> = [
         ("nod = a", "config line 1: unknown key `nod`"),
@@ -51,6 +57,8 @@ test "bad lines are refused with their line number" {
         ("discard.p = a/,", "config line 1: discard expects paths in the repository such as `out/Build/` or `*.o`"),
         ("discard.p = ../a/", "config line 1: discard expects paths in the repository such as `out/Build/` or `*.o`"),
         ("discard.p = /a/", "config line 1: discard expects paths in the repository such as `out/Build/` or `*.o`"),
+        ("setup_jobs = 0", "config line 1: setup_jobs must be 1 to 100"),
+        ("setup.a = b\nsetup.a = c", "config line 2: key given twice"),
         ("node = ..", "config line 1: invalid node name"),
         ("node = a.lock", "config line 1: invalid node name"),
         ("capability = gitd", "config line 1: capability must look like domain/name"),
