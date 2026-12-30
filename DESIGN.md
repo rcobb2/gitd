@@ -188,6 +188,9 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
 - History checks (push, land, sync) stop at trusted tips and, after 64 new commits, also at anything those tips
   descend from: a walk back in time from both sides, as Git does. Otherwise a branch from before the current `main`
   has the whole history read again. While a repository has refs marked damaged, push and land do not use this.
+  Damage in old shared history that no round has noticed yet therefore no longer stops a push, a land or a synced
+  branch: what is lost was missing from the trusted tip already. The hourly recheck finds it, at the latest after
+  about 70 minutes in a repository where nothing moves.
 - A round that found nothing to do remembers a fingerprint of the repository: every ref, the names, sizes and times of
   the packs, the times of the loose object directories, and the sync files. Until that changes, periodic rounds skip
   the repository, for at most ten minutes. `gitd sync now` always looks at everything. A loose object damaged in

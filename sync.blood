@@ -167,6 +167,11 @@ pub fn wake(root: str, repo: str, push: bool) needs { std.sys.Fs, std.sys.Clock 
     std.sys.Fs.write_atomic("$root/sync-$suffix", "${std.sys.Clock.now()}\t$repo")?
 }
 
+/// `gitd sync now`. A file of its own: a peer's notice would overwrite the request before anyone has read it.
+pub fn request_all(root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$root/sync-now", "${std.sys.Clock.now()}")?
+}
+
 pub fn wake_secrets(root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic("$root/sync-secret-dirty", "${std.sys.Clock.now()}")?
 }
@@ -1384,6 +1389,7 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
     let status = peer_status(root, peer)
     let push = ""
     let woke = ""
+    let asked = ""
     let retries: Vec<RepoRetry> = []
     let transport_failures: u64 = 0
     let next: u64 = 0
@@ -1393,14 +1399,15 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
         let now = std.sys.Clock.now()
         let p = signal_text(root, "push")
         let w = signal_text(root, "wake")
+        let all = signal_text(root, "now")
         let pushed = p != push
         if pushed && sent_repo(p) is .Some(name) {
             try { reconcile(gitd.repo.open(root, name)?, repo_lane(root, name), .None, "", false)? } catch { _ => {} }
             try { let _ = control(peer, "_gitd/notify", .Some(name))? } catch { _ => {} }
         }
         push = p
-        if w != woke || (now >= retry && (now >= next || pushed)) {
-            let force: Option<str> = if w != woke { .Some(sent_repo(w) ?? "") } else { .None }
+        if w != woke || all != asked || (now >= retry && (now >= next || pushed)) {
+            let force: Option<str> = if all != asked { .Some("") } else if w != woke { .Some(sent_repo(w) ?? "") } else { .None }
             if !participating(peer, slots, slot, stop) { return }
             let result: Option<Option<str>> = try exclusive_round(root, node, peer, slots, slot, stop, mut retries, force)
             if !participating(peer, slots, slot, stop) { return }
@@ -1410,6 +1417,7 @@ priv fn peer_loop(root: str, node: gitd.syncstate.Node, peer: gitd.config.Peer, 
                 continue
             }
             woke = w
+            asked = all
             if result is .Some(.Some(error)) {
                 status.error = error.clone()
                 if error.is_empty() { status.last_ok = unix_now() }
@@ -1436,6 +1444,7 @@ priv fn local_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Git, Writers, gitd.proc.Native } {
     let push = ""
     let woke = ""
+    let asked = ""
     let dirty = ""
     let next: u64 = 0
     let expire: u64 = 0
@@ -1443,10 +1452,11 @@ priv fn local_loop(root: str, stop: std.sync.Shared<std.sync.Atomic<u64>>)
         let now = std.sys.Clock.now()
         let p = signal_text(root, "push")
         let w = signal_text(root, "wake")
+        let all = signal_text(root, "now")
         let secret = signal_text(root, "secret-dirty")
-        if now >= next || p != push || w != woke || secret != dirty {
-            // `gitd sync now` names no repository and has everything looked at.
-            let full = w != woke && sent_repo(w).is_none()
+        if now >= next || p != push || w != woke || all != asked || secret != dirty {
+            let full = all != asked
+            asked = all
             push = p
             woke = w
             dirty = secret

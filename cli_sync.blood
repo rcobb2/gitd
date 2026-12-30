@@ -46,7 +46,7 @@ pub fn command(root: str, words: Vec<str>) -> u8
                 if !running(root)? {
                     fail gitd.Error.Refused { msg: "no keeper is running for this root; start `gitd serve`" }
                 }
-                gitd.sync.wake(root, "", false)?
+                gitd.sync.request_all(root)?
                 respond(json, true, "sync requested\n")
             }
             "status" | "peers" => {

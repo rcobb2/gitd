@@ -819,6 +819,10 @@ def idle_keeper_is_cheap():
 def quiet_repo_still_notices():
     """A repository in which nothing moved is skipped, but not one that somebody changed by hand."""
     a, b, base = pair("quiet")
+
+    def seen(name):  # by a round: `sync status` also looks for missing objects itself
+        file = a.bare() / "gitd/sync-blocked"
+        return file.exists() and name in file.read_text()
     git("push", "-q", a.url(), *[f"{base}:refs/heads/many/{i}" for i in range(400)], cwd=src)
     tip, moved = commit(base), commit(base)
     a.push(tip, "refs/heads/w")
@@ -833,6 +837,24 @@ def quiet_repo_still_notices():
     time.sleep(65)
     used = read() - before
     assert used < 6_000_000, f"{used} bytes read while nothing happened"
+    # A peer's notice right after `gitd sync now` must not turn it into an ordinary round.
+    alone = commit(base)
+    text = git("cat-file", "commit", alone, cwd=src)
+    assert git("hash-object", "-t", "commit", "-w", "--stdin", cwd=a.bare(), inp=(text + "\n").encode()) == alone
+    loose_ref(a, "refs/heads/extra", alone + "\n")
+    converged(alone, "refs/heads/extra")
+    time.sleep(80)  # until it is quiet for the peer's state too
+    file = a.bare() / "objects" / alone[:2] / alone[2:]
+    whole = file.read_bytes()
+    file.chmod(0o644)
+    file.write_bytes(whole[:9])
+    a.now()
+    (a.root / "sync-wake").write_text("1\tproject")
+    wait(lambda: seen("refs/heads/extra"), 15)
+    file.write_bytes(whole)
+    a.now()
+    wait(lambda: not seen("refs/heads/extra"), 15)
+    git("push", "-q", a.url(), ":refs/heads/extra", cwd=src)
     # Neither is announced: only the next periodic round can see them.
     (a.bare() / "refs/heads/w").write_text(moved + "\n")
     wait(lambda: b.ref("refs/heads/w") == moved, 45)
@@ -843,7 +865,7 @@ def quiet_repo_still_notices():
     else:
         for f in (a.bare() / "objects/pack").iterdir():
             f.unlink()
-    wait(lambda: blocked_damage(a, "refs/heads/w"), 45)
+    wait(lambda: seen("refs/heads/w"), 45)
 
 
 def duplicate_keeper_name():
