@@ -816,6 +816,36 @@ def idle_keeper_is_cheap():
     assert used < 750, f"{used} ticks for ten idle rounds"
 
 
+def quiet_repo_still_notices():
+    """A repository in which nothing moved is skipped, but not one that somebody changed by hand."""
+    a, b, base = pair("quiet")
+    git("push", "-q", a.url(), *[f"{base}:refs/heads/many/{i}" for i in range(400)], cwd=src)
+    tip, moved = commit(base), commit(base)
+    a.push(tip, "refs/heads/w")
+    a.push(moved, "refs/heads/spare")
+    converged(tip, "refs/heads/w")
+    converged(moved, "refs/heads/spare")
+    time.sleep(70)
+
+    def read():
+        return int(pathlib.Path(f"/proc/{a.proc.pid}/io").read_text().split()[1])
+    before = read()
+    time.sleep(65)
+    used = read() - before
+    assert used < 6_000_000, f"{used} bytes read while nothing happened"
+    # Neither is announced: only the next periodic round can see them.
+    (a.bare() / "refs/heads/w").write_text(moved + "\n")
+    wait(lambda: b.ref("refs/heads/w") == moved, 45)
+    time.sleep(65)
+    lost = a.bare() / "objects" / moved[:2] / moved[2:]
+    if lost.exists():
+        lost.unlink()
+    else:
+        for f in (a.bare() / "objects/pack").iterdir():
+            f.unlink()
+    wait(lambda: blocked_damage(a, "refs/heads/w"), 45)
+
+
 def duplicate_keeper_name():
     a, b, _ = pair("names")
     turn(False)
@@ -1122,7 +1152,7 @@ SECTIONS = [push_over_conflict, name_collisions, rename_under_prefix, killed_git
              revocations_pass_stalled_fetches,
              running_restore_conflict, running_restore_superseded, running_recreation,
              running_state_only_restore, running_missing_state,
-             contact_repairs_collision, ordinary_restore, torn_backup, linked_through_local_ports, idle_keeper_is_cheap, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
+             contact_repairs_collision, ordinary_restore, torn_backup, linked_through_local_ports, idle_keeper_is_cheap, quiet_repo_still_notices, duplicate_keeper_name, push_waits_for_recovery, push_refused_while_recovery_fails,
              damaged_new_branch, damaged_moved_branch, damaged_history, damaged_empty_ref, damaged_tag,
              damaged_conflict, damaged_tips, damaged_kept, damaged_held, damaged_peers, push_repairs_damage,
              replay_damaged_deletion, refetch_missing_parent, maintenance_reports_damage, ages_out_fetch_temporaries,

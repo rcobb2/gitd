@@ -7,6 +7,18 @@ priv const VERIFIED_FOR: u64 = 3_600_000_000_000
 
 priv struct Verified { ids: Vec<str>, since: u64, identity: Option<std.sys.FileId> }
 
+// How long a repository in which nothing moved is left alone. Within it, what `fingerprint` cannot see, a
+// damaged object file whose size and time stayed the same, goes unnoticed.
+priv const QUIET_FOR: u64 = 600_000_000_000
+priv const MAX_QUIET_SOURCES: u64 = 64
+
+/// A full round found nothing to do in this state, with these peer states (`""` for none).
+priv struct Quiet { identity: Option<std.sys.FileId>, print: str, since: u64, sources: Vec<str> }
+
+priv fn Quiet.same(q: Quiet, identity: Option<std.sys.FileId>, print: str, now: u64) -> bool {
+    q.identity == identity && q.print == print && now >= q.since && now - q.since < QUIET_FOR
+}
+
 priv fn believed(known: Option<Verified>, now: u64) -> Vec<str> {
     if known is .Some(v) && now >= v.since && now - v.since < VERIFIED_FOR { v.ids.clone() } else { [] }
 }
@@ -23,6 +35,7 @@ priv struct WriterMemory {
     offset: i64
     repos: std.BTreeMap<str, RepoWriter>
     verified: std.BTreeMap<str, Verified>
+    quiet: std.BTreeMap<str, Quiet>
 }
 
 pub shareable service Writers {
@@ -33,6 +46,8 @@ pub shareable service Writers {
     /// Sorted ids whose whole history this process has walked in this repository.
     fn verified(repo: str, identity: Option<std.sys.FileId>, now: u64) -> Vec<str>
     fn set_verified(repo: str, identity: Option<std.sys.FileId>, ids: Vec<str>, now: u64)
+    fn quiet(repo: str, identity: Option<std.sys.FileId>, print: str, source: str, now: u64) -> bool
+    fn set_quiet(repo: str, identity: Option<std.sys.FileId>, print: str, source: str, now: u64)
 }
 
 pub fn clock_offset() -> i64 needs { std.sys.Clock } {
@@ -44,7 +59,8 @@ priv fn clock_jumped(previous: i64, now: i64) -> bool {
 }
 
 priv fn writer_memory(node: gitd.syncstate.Node, offset: i64) -> std.sync.Mutex<WriterMemory> {
-    std.sync.Mutex.new(WriterMemory { generation: node.clone(), offset, repos: std.BTreeMap.new(), verified: std.BTreeMap.new() })
+    std.sync.Mutex.new(WriterMemory { generation: node.clone(), offset, repos: std.BTreeMap.new(),
+        verified: std.BTreeMap.new(), quiet: std.BTreeMap.new() })
 }
 
 pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers needs { std.sys.Random } {
@@ -103,6 +119,26 @@ pub layer WriterMemoryLayer(initial: gitd.syncstate.Node, offset: i64): Writers 
             let since = if m.verified.get_cloned(repo) is .Some(v) && v.identity == identity &&
                 now >= v.since && now - v.since < VERIFIED_FOR { v.since } else { now }
             m.verified.insert(repo.clone(), Verified { ids: ids.clone(), since, identity })
+        }
+    }
+
+    fn quiet(repo: str, identity: Option<std.sys.FileId>, print: str, source: str, now: u64) -> bool {
+        memory.with { m =>
+            let .Some(q) = m.quiet.get_cloned(repo) else { return false }
+            q.same(identity, print, now) && (source.is_empty() || q.sources.contains(source))
+        }
+    }
+
+    // A peer's state adds to it without renewing its time.
+    fn set_quiet(repo: str, identity: Option<std.sys.FileId>, print: str, source: str, now: u64) {
+        memory.with { mut m =>
+            let q = Quiet { identity, print: print.clone(), since: now, sources: [] }
+            if m.quiet.get_cloned(repo) is .Some(old) && old.same(identity, print, now) {
+                q.since = old.since
+                q.sources = old.sources.clone()
+            }
+            if !q.sources.contains(source) && q.sources.len() < MAX_QUIET_SOURCES { q.sources.push(source.clone()) }
+            m.quiet.insert(repo.clone(), move q)
         }
     }
 
@@ -190,5 +226,22 @@ test "walked histories are believed for an hour, however often new ones are adde
         assert Writers.verified("other", .None, 6) == []
         Writers.set_verified("r", .None, ["b"], hour + 5)
         assert Writers.verified("r", .None, 2 * hour + 4) == ["b"]
+    }
+}
+
+test "a repository stays quiet only while nothing moves, and not for ever" {
+    let own = gitd.syncstate.Node.new("keeper", [0u8; 16])?
+    provide { std.sys.Random.Live, WriterMemoryLayer(own, 0) } {
+        assert !Writers.quiet("r", .None, "one", "", 100)
+        Writers.set_quiet("r", .None, "one", "peer", 100)
+        assert Writers.quiet("r", .None, "one", "", 200) && Writers.quiet("r", .None, "one", "peer", 200)
+        assert !Writers.quiet("r", .None, "one", "other", 200) && !Writers.quiet("s", .None, "one", "", 200)
+        assert !Writers.quiet("r", .None, "two", "", 200) && !Writers.quiet("r", .None, "one", "", 99)
+        // Another peer's state does not put off the next full round.
+        Writers.set_quiet("r", .None, "one", "other", QUIET_FOR)
+        assert Writers.quiet("r", .None, "one", "other", QUIET_FOR + 99)
+        assert !Writers.quiet("r", .None, "one", "other", QUIET_FOR + 100)
+        Writers.set_quiet("r", .None, "two", "", 300)
+        assert !Writers.quiet("r", .None, "two", "peer", 301) && !Writers.quiet("r", .None, "one", "", 301)
     }
 }

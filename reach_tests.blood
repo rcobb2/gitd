@@ -411,3 +411,89 @@ test "want tags, trees and blobs with blob:none; reject broken push edges" {
         assert bad_shallow
     }
 }
+
+priv fn shell(dir: str, script: str, arg: str = "") -> str
+    needs { std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone(), "sh", dir.clone(), arg.clone()]
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != .Code(0) { std.sys.Stdio.eprintln(out.stderr) }
+    assert out.status == .Code(0)
+    out.stdout.trim().clone()
+}
+
+// 200 commits on main, `side` from 100 before its end, every object loose.
+priv const FORK: str = """
+    cd "$1" && git init -q -b main . && git config fastimport.unpackLimit 100000 && awk 'BEGIN {
+      for (i = 1; i <= 200; i++) {
+        printf "commit refs/heads/main\\nmark :%d\\ncommitter t <t@e> %d +0000\\ndata 1\\nx\\n", i, 1700000000 + i
+        printf "M 644 inline d/f%d\\ndata %d\\n%d\\n\\n", i, length(i ""), i }
+      printf "commit refs/heads/side\\ncommitter t <t@e> 1700009000 +0000\\ndata 1\\ny\\nfrom :100\\nM 644 inline new\\ndata 1\\nn\\n\\n" }' |
+      git fast-import --quiet && git rev-parse main side main~190^{tree} side:new main~160^{tree}
+"""
+
+test "a branch from before the trusted tip is walked only down to where it left" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("reach-fork")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let ids: Vec<git.Oid> = []
+        for line in shell(dir, FORK)?.lines() { ids.push(git.Oid.parse(line)?) }
+        let main = ids[0]
+        let side = ids[1]
+        let repo = git.open(dir)?
+        let store = gitd.objread.open(repo)?
+        defer store.close()
+        assert connected(repo, mut store, [side], [main])? && connected(repo, mut store, [side], [main], true)?
+        // An old tree that both share is gone: only a walk through the shared history finds out.
+        let hex = ids[2].to_hex()
+        std.sys.Fs.remove("$dir/.git/objects/${hex[0..2]}/${hex[2..40]}")?
+        assert !connected(repo, mut store, [side], [main])?
+        assert connected(repo, mut store, [side], [main], true)?
+        assert !connected(repo, mut store, [side], [], true)? && connected(repo, mut store, [main], [side], true)?
+        // What is new must still be there.
+        let hex = ids[3].to_hex()
+        std.sys.Fs.remove("$dir/.git/objects/${hex[0..2]}/${hex[2..40]}")?
+        assert !connected(repo, mut store, [side], [main], true)?
+    }
+}
+
+// Random histories with merges and wrong dates. For each: tips to check, trusted tips, the objects only the former
+// need, and one of those that gets deleted.
+priv const RANDOM: str = """
+    cd "$1" && git init -q -b main . && git config fastimport.unpackLimit 100000 && awk -v seed="$2" 'BEGIN { srand(seed)
+      for (i = 1; i <= 160; i++) {
+        printf "commit refs/heads/b%d\\nmark :%d\\ncommitter t <t@e> %d +0000\\ndata 1\\nx\\n", i, i, 1700000000 + (rand() < 0.2 ? int(rand() * 400) : i)
+        if (i > 1) { p = rand() < 0.8 ? i - 1 : int(rand() * (i - 1)) + 1; printf "from :%d\\n", p
+          if (rand() < 0.2) printf "merge :%d\\n", int(rand() * (i - 1)) + 1 }
+        printf "M 644 inline f%d\\ndata %d\\n%d\\n\\n", int(rand() * 9), length(i ""), i } }' |
+      git fast-import --quiet
+    set -- $(git rev-parse b160 b$(($2 % 40 + 100)) b$(($2 * 7 % 90 + 60)) b$(($2 * 13 % 150 + 1)))
+    echo "$1 $2"; echo "$3 $4"; git rev-list --objects "$3" "$4" | cut -d' ' -f1 | sort > .git/old
+    git rev-list --objects "$1" "$2" | cut -d' ' -f1 | sort | comm -23 - .git/old | sort -R --random-source=/dev/zero | head -1
+"""
+
+test "no missing new object hides behind trusted ancestors" {
+    provide { std.sys.Host } {
+        for seed in 1..25 {
+            let temp = std.r#test.TempDir.with_prefix("reach-random")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let lines = shell(dir, RANDOM, "$seed")?.lines()
+            let sides: Vec<Vec<git.Oid>> = []
+            for i in 0..2 {
+                let ids: Vec<git.Oid> = []
+                for id in lines[i].split(" ") { ids.push(git.Oid.parse(id)?) }
+                sides.push(ids)
+            }
+            let repo = git.open(dir)?
+            let store = gitd.objread.open(repo)?
+            defer store.close()
+            assert connected(repo, mut store, sides[0], sides[1], true)?
+            if lines.len() < 3 || lines[2].is_empty() { continue }
+            let hex = lines[2].clone()
+            std.sys.Fs.remove("$dir/.git/objects/${hex[0..2]}/${hex[2..40]}")?
+            assert !connected(repo, mut store, sides[0], sides[1], true)?
+        }
+    }
+}

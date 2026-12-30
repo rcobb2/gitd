@@ -6,6 +6,9 @@ priv const MAX_OBJECTS: u64 = 4_000_000
 priv const MAX_PENDING: u64 = 1_000_000
 priv const MAX_INPUTS: u64 = 100_000
 priv const MAX_TAG_CHAIN: u64 = 256
+// New commits looked at before searching for where they left trusted history, and trusted tips used for that.
+priv const NEAR_COMMITS: u64 = 64
+priv const MAX_OLD_SIDES: u64 = 4096
 // The depth `git fetch --unshallow` asks for.
 priv const INFINITE_DEPTH: u64 = 0x7fff_ffff
 
@@ -474,9 +477,111 @@ pub fn plan(repo: git.Repo, mut store: gitd.objread.Store, w: Want) -> Plan
     Plan { objects, shallow: shallow.add, unshallow: shallow.remove }
 }
 
+@derive(Copy)
+priv struct Dated { oid: git.Oid, time: i64, old: bool }
+
+// A binary heap with the newest commit on top.
+priv fn push_dated(mut heap: Vec<Dated>, at: Dated) {
+    heap.push(at)
+    let i = heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if heap[up].time >= heap[i].time { return }
+        heap.swap(up, i)
+        i = up
+    }
+}
+
+priv fn pop_dated(mut heap: Vec<Dated>) -> Option<Dated> {
+    if heap.is_empty() { return .None }
+    let top = heap[0]
+    let last = heap.len() - 1
+    heap.swap(0, last)
+    let _ = try heap.pop()
+    let i: u64 = 0
+    while true {
+        let big = i
+        for child in [2 * i + 1, 2 * i + 2] {
+            if child < heap.len() && heap[child].time > heap[big].time { big = child }
+        }
+        if big == i { break }
+        heap.swap(big, i)
+        i = big
+    }
+    .Some(top)
+}
+
+// A branch that starts below a trusted tip never meets it, so the walk would go through the whole history
+// again. When the new commits do not reach trusted ones soon, this goes back in time from both sides, as Git
+// does, and trusts what a trusted commit descends from. Wrong dates only make the walk longer.
+priv fn trust_ancestors(mut store: gitd.objread.Store, new_tips: Vec<git.Oid>, old_tips: Vec<git.Oid>,
+    mut trusted: std.SecureMap<Key, bool>, key: std.crypto.SipKey)
+    needs { std.sys.Fs } fails { gitd.Error } {
+    let near: Vec<git.Oid> = []
+    let met: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
+    for oid in new_tips { if !oid.is_zero() { near.push(oid) } }
+    let next: u64 = 0
+    while next < near.len() && next < NEAR_COMMITS {
+        let oid = near[next]
+        next += 1
+        if met.contains(Key { oid }) || trusted.contains(Key { oid }) { continue }
+        met.insert(Key { oid }, true)
+        let read: Option<gitd.objread.Links> = try store.read_commit(oid)
+        if read is .Some(commit) { for parent in commit.parents { near.push(parent) } }
+    }
+    if next == near.len() { return }
+
+    let heap: Vec<Dated> = []
+    // `true` once it is known to be an ancestor of a trusted commit.
+    let state: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
+    let fresh: u64 = 0
+    for oid in new_tips {
+        if oid.is_zero() || state.contains(Key { oid }) || trusted.contains(Key { oid }) { continue }
+        let read: Option<gitd.objread.Links> = try store.read_commit(oid)
+        if read is .Some(commit) {
+            state.insert(Key { oid }, false)
+            push_dated(mut heap, Dated { oid, time: commit.time, old: false })
+            fresh += 1
+        }
+    }
+    for i in 0..std.num.min(old_tips.len(), MAX_OLD_SIDES) {
+        let oid = old_tips[old_tips.len() - 1 - i]
+        if state.get_cloned(Key { oid }) == .Some(true) { continue }
+        let read: Option<gitd.objread.Links> = try store.read_commit(oid)
+        if read is .Some(commit) {
+            state.insert(Key { oid }, true)
+            push_dated(mut heap, Dated { oid, time: commit.time, old: true })
+        }
+    }
+    // Only entries still counted as fresh keep it going.
+    while fresh > 0 {
+        let .Some(at) = pop_dated(mut heap) else { return }
+        let old = state.get_cloned(Key { oid: at.oid }) ?? false
+        if !at.old { fresh -= 1 }
+        if old && !at.old { continue }
+        let read: Option<gitd.objread.Links> = try store.read_commit(at.oid)
+        let .Some(commit) = read else { continue }
+        if old { trusted.insert(Key { oid: at.oid }, true) }
+        for parent in commit.parents {
+            let known = state.get_cloned(Key { oid: parent })
+            if known is .Some(was) && (was || !old) { continue }
+            let read: Option<gitd.objread.Links> = try store.read_commit(parent)
+            let .Some(above) = read else { continue }
+            if known.is_none() { bounded(state.len(), MAX_OBJECTS)? }
+            state.insert(Key { oid: parent }, old)
+            push_dated(mut heap, Dated { oid: parent, time: above.time, old })
+            if !old { fresh += 1 }
+        }
+    }
+    // Reached from a trusted commit, but not looked at before the last fresh one ran out.
+    for at in heap { if at.old { trusted.insert(Key { oid: at.oid }, true) } }
+}
+
 /// Checks new objects without walking past trusted old tips. Returns false for
 /// missing objects, wrong edge types or invalid object data; I/O failures escape.
-pub fn connected(_repo: git.Repo, mut store: gitd.objread.Store, new_tips: Vec<git.Oid>, old_tips: Vec<git.Oid>) -> bool
+/// `inherit` also trusts everything the old tips descend from; not for a repository with known damage.
+pub fn connected(_repo: git.Repo, mut store: gitd.objread.Store, new_tips: Vec<git.Oid>, old_tips: Vec<git.Oid>,
+    inherit: bool = false) -> bool
     needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError } {
     let key = walk_key()?
     let trusted: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
@@ -484,6 +589,9 @@ pub fn connected(_repo: git.Repo, mut store: gitd.objread.Store, new_tips: Vec<g
     for i in 0..old_tips.len() {
         if trusted.len() >= MAX_INPUTS { break }
         trusted.insert(Key { oid: old_tips[old_tips.len() - 1 - i] }, true)
+    }
+    if inherit && !old_tips.is_empty() && !store.has_shallow() {
+        trust_ancestors(mut store, new_tips, old_tips, mut trusted, key)?
     }
     let cuts: std.SecureMap<Key, bool> = std.SecureMap.with_key(key)
     let stop: std.SecureMap<Key, git.ObjectKind> = std.SecureMap.with_key(key)

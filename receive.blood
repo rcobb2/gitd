@@ -206,7 +206,9 @@ priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: 
     if staged is .Some(pack) { stage = .Some(pack.stage_dir()) }
     let targets = accepted(updates, verdicts)
     if targets.is_empty() { return }
-    let tips = existing_tips(repo)?
+    let damaged = gitd.sync.damaged_names(repo)?
+    let sound = damaged.is_empty()
+    let tips = existing_tips(repo, damaged)?
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
     if staged is .Some(pack) {
@@ -222,10 +224,10 @@ priv fn connect(repo: git.Repo, staged: Option<gitd.packin.Ingested>, unpacked: 
     let targets = accepted(updates, verdicts)
     if targets.is_empty() { return }
     // One walk covers every ref. Only when that fails is each ref checked by itself, to name the bad ones.
-    if complete(repo, mut store, targets, tips)? { return }
+    if complete(repo, mut store, targets, tips, sound)? { return }
     for i in 0..updates.len() {
         let u = updates[i]
-        if verdicts[i].is_none() && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips)? {
+        if verdicts[i].is_none() && !u.new.is_zero() && !complete(repo, mut store, [u.new], tips, sound)? {
             verdicts[i] = .Some("missing necessary objects; repair the keeper from a healthy peer and retry")
         }
     }
@@ -292,9 +294,9 @@ priv fn copy_rest(mut r: gitd.pkt.Reader, fd: std.os.Fd) needs { std.sys.Fs, git
     }
 }
 
-priv fn existing_tips(repo: git.Repo) -> Vec<git.Oid>
+priv fn existing_tips(repo: git.Repo, damage: Vec<str>) -> Vec<git.Oid>
     needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let damaged = gitd.sync.damaged_names(repo)?
+    let damaged = damage.clone()
     damaged.sort()
     // `list` already omits missing objects. Exclude every alias of a damaged
     // ID, including tracking, tip and kept refs, before trusting the rest.
@@ -323,9 +325,9 @@ priv fn accepted(updates: Vec<gitd.refs.Update>, verdicts: Vec<Option<str>>) -> 
     out
 }
 
-priv fn complete(repo: git.Repo, mut store: gitd.objread.Store, new: Vec<git.Oid>, tips: Vec<git.Oid>) -> bool
+priv fn complete(repo: git.Repo, mut store: gitd.objread.Store, new: Vec<git.Oid>, tips: Vec<git.Oid>, sound: bool) -> bool
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    try { gitd.reach.connected(repo, mut store, new, tips)? } catch {
+    try { gitd.reach.connected(repo, mut store, new, tips, sound)? } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
         _ => false,
     }

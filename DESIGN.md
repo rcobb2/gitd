@@ -185,6 +185,13 @@ nothing else there; human text and errors go to stderr when `--json` is set. Exi
 - A round walks only versions this process has not walked in the last hour. A walked id counts only while its
   anchor under `TIP_PREFIX` exists, so a recreated repository is walked again at once. Objects lost under an
   anchor (corruption, a partial copy) can fail peers' fetches of that repository until that hour is over.
+- History checks (push, land, sync) stop at trusted tips and, after 64 new commits, also at anything those tips
+  descend from: a walk back in time from both sides, as Git does. Otherwise a branch from before the current `main`
+  has the whole history read again. While a repository has refs marked damaged, push and land do not use this.
+- A round that found nothing to do remembers a fingerprint of the repository: every ref, the names, sizes and times of
+  the packs, the times of the loose object directories, and the sync files. Until that changes, periodic rounds skip
+  the repository, for at most ten minutes. `gitd sync now` always looks at everything. A loose object damaged in
+  place, without its directory changing, is therefore noticed up to ten minutes later.
 - Known cost: every opened object store parses and sorts each pack index, about 0.1 s for 180,000 objects.
 - A peer counter ahead of a writer this process has used, or a conflicting payload at one of our dots,
   triggers repair. Stopping `serve`, restoring a repository from a backup and starting again is ordinary

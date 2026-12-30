@@ -104,8 +104,11 @@ priv fn land(root: str, name: str, branch: str, onto: str, create: bool) -> str
     // still compare-and-swap against the exact tip used for the merge.
     let store = gitd.objread.open(repo)?
     defer gitd.objread.Store.close(move store)
+    // The target's own history was checked when it arrived. With known damage nothing is taken for granted.
+    let sound = !base.is_zero() && gitd.sync.damaged_names(repo)?.is_empty()
+    let trusted: Vec<git.Oid> = if sound { [base] } else { [] }
     if store.read_header(next)?.kind != git.ObjectKind.Commit ||
-        !gitd.reach.connected(repo, mut store, [next], [])? {
+        !gitd.reach.connected(repo, mut store, [next], trusted, true)? {
         fail refused("cannot land a branch with incomplete history")
     }
     std.sys.Fs.make_dir_all("$root/sync-status")?
