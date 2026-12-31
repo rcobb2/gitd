@@ -159,6 +159,16 @@ fn build(repo: git.Repo, base: git.Oid, items: Vec<Item>, onto: str) -> Chain
     }
 }
 
+/// The merge was in no branch while it was tested, which can take an hour.
+fn whole(repo: git.Repo, base: git.Oid, commit: git.Oid) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let store = gitd.objread.open(repo)?
+    defer gitd.objread.Store.close(move store)
+    let old: Vec<git.Oid> = if base.is_zero() { [] } else { [base] }
+    gitd.reach.connected(repo, mut store, [commit], old, true)?
+}
+
 enum Moved { Done, Target, Source }
 
 /// Moves the target from `base` to the last of `steps`, unless it or one of the branches is no longer what we
@@ -189,17 +199,17 @@ fn advance(repo: git.Repo, lane: str, target_ref: str, base: git.Oid, steps: Vec
 
 /// How many of the steps pass together, from the first on. The last one with everything is tried first; when
 /// that fails, halving finds the first that does. Fails when nothing can be told.
-fn passing(mut lab: Lab, base: git.Oid, steps: Vec<Step>, mut why: str) -> u64
+fn passing(watcher: std.sys.SignalWatcher, mut lab: Lab, base: git.Oid, steps: Vec<Step>, mut why: str) -> u64
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { gitd.Error, std.sys.IoError }
 {
     let good: u64 = 0
     let bad = steps.len()
-    why = lab.verdict(steps[bad - 1].commit, names(steps, bad))?
+    why = lab.verdict(watcher, steps[bad - 1].commit, names(steps, bad))?
     if why.is_empty() { return bad }
     while bad - good > 1 {
         let mid = (good + bad) / 2
-        let said = lab.verdict(steps[mid - 1].commit, names(steps, mid))?
+        let said = lab.verdict(watcher, steps[mid - 1].commit, names(steps, mid))?
         if said.is_empty() { good = mid } else {
             bad = mid
             why = said
@@ -207,7 +217,7 @@ fn passing(mut lab: Lab, base: git.Oid, steps: Vec<Step>, mut why: str) -> u64
     }
     // Only the first branch on top of the target is left to blame, unless it is the target itself.
     if good == 0 && !base.is_zero() {
-        let said = lab.verdict(base, "nothing else")?
+        let said = lab.verdict(watcher, base, "nothing else")?
         if !said.is_empty() { fail refused("${lab.target} itself does not pass: $said") }
     }
     good
@@ -218,7 +228,7 @@ fn names(steps: Vec<Step>, n: u64) -> str {
 }
 
 /// Lands what can be landed. `report` is right at every point, also when this fails.
-pub fn land(root: str, name: str, words: Vec<str>, opts: Opts, mut report: Report)
+pub fn land(root: str, name: str, words: Vec<str>, opts: Opts, watcher: std.sys.SignalWatcher, mut report: Report)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { gitd.Error, git.Error, std.sys.IoError }
 {
@@ -258,11 +268,16 @@ pub fn land(root: str, name: str, words: Vec<str>, opts: Opts, mut report: Repor
     let job = Job { root: root.clone(), name: name.clone(), repo, target_ref, target }
     let ended: Result<(), gitd.Error> = try {
         try {
-            if !opts.check.is_empty() && !items.is_empty() { with_lab(config, job, opts.check, mut items, mut report)? } else {
+            if !opts.check.is_empty() && !items.is_empty() { with_lab(config, job, opts.check, watcher, mut items, mut report)? } else {
                 // Many at once would otherwise keep overtaking one another. One turn is a few merges long.
-                let turn = std.sys.Fs.lock_path("${job.repo.common_dir}/gitd/land-turn")?
-                defer std.sys.Fs.Lock.release(move turn)
-                job.rounds(mut items, mut no_lab(root), mut report)?
+                let turn = gitd.worker.first_free(["${job.repo.common_dir}/gitd/land-turn"], "waiting for other lands", watcher)?
+                match move turn {
+                    .None => fail refused(INTERRUPTED),
+                    .Some(held) => {
+                        defer std.sys.Fs.Lock.release(move held)
+                        job.rounds(watcher, mut items, mut no_lab(root), mut report)?
+                    },
+                }
             }
         } catch {
             std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
@@ -276,13 +291,22 @@ pub fn land(root: str, name: str, words: Vec<str>, opts: Opts, mut report: Repor
     }
 }
 
+/// Every branch asked for is in one list or the other, whatever went wrong.
+pub fn Report.complete(mut r: Report, words: Vec<str>) {
+    for word in words {
+        let branch = word.split(":")[0].clone()
+        let known = r.landed.any { l => l.branch == branch } || r.left.any { l => l.branch == branch }
+        if !known { r.left.push(Left { branch, commit: "", reason: "not decided" }) }
+    }
+}
+
 fn Report.leave(mut r: Report, item: Item, reason: str) {
     r.left.push(Left { branch: item.branch.clone(), commit: item.commit.to_hex(), reason: reason.clone() })
 }
 
 struct Job { root: str, name: str, repo: git.Repo, target_ref: str, target: str }
 
-fn Job.rounds(job: Job, mut items: Vec<Item>, mut lab: Lab, mut report: Report)
+fn Job.rounds(job: Job, watcher: std.sys.SignalWatcher, mut items: Vec<Item>, mut lab: Lab, mut report: Report)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { gitd.Error, git.Error, std.sys.IoError }
 {
@@ -294,8 +318,12 @@ fn Job.rounds(job: Job, mut items: Vec<Item>, mut lab: Lab, mut report: Report)
         let n = steps.len()
         let why = ""
         // Nothing to test when all of it is in the target already.
-        let good = if n == 0 || steps[n - 1].commit == base { n } else { passing(mut lab, base, steps, mut why)? }
+        let good = if n == 0 || steps[n - 1].commit == base { n } else { passing(watcher, mut lab, base, steps, mut why)? }
+        if std.sys.Signals.try_recv(watcher)?.is_some() { fail refused(INTERRUPTED) }
         if good > 0 {
+            if !lab.command.is_empty() && !whole(job.repo, base, steps[good - 1].commit)? {
+                fail refused("objects of the merge are gone, by `git gc` perhaps; run gitd land again")
+            }
             match advance(job.repo, lane, job.target_ref, base, steps[0..good].to_vec())? {
                 .Done => {},
                 .Target => {

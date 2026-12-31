@@ -15,6 +15,21 @@ priv fn text(r: gitd.land.Report) -> str {
     out
 }
 
+/// `plain`: one branch without a check has always answered with the target's name alone.
+priv fn show(report: gitd.land.Report, json: bool, plain: bool) needs { std.sys.Stdio } {
+    let good = report.left.is_empty() && report.error.is_empty()
+    if json {
+        if !plain { let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n") }
+        else if good { let _ = try std.sys.Stdio.write_out("${std.json.encode(report.target)}\n") }
+    } else { let _ = try std.sys.Stdio.write_out(text(report)) }
+    if !plain {
+        for l in report.left { std.sys.Stdio.eprintln("gitd: left out ${l.branch}: ${l.reason}") }
+    } else if report.error.is_empty() {
+        for l in report.left { std.sys.Stdio.eprintln("gitd: ${l.reason}") }
+    }
+    if !report.error.is_empty() { std.sys.Stdio.eprintln("gitd: ${report.error}") }
+}
+
 pub fn command(root: str, words: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     if words.len() == 1 && (words[0] == "help" || words[0] == "--help") {
@@ -23,31 +38,37 @@ pub fn command(root: str, words: Vec<str>) -> u8
     }
     let spec = gitd.cli_worker.Spec { values: ["--onto", "--check"], switches: ["--create"] }
     let parsed = gitd.cli_worker.parse(words, spec)
+    // An empty value is a script's unset variable. Taken for no value it would land untested, or on the wrong branch.
     let usable = parsed is .Some(p) && p.args.len() >= 2 && p.run.is_empty()
         && !(p.has("--create") && p.value("--onto").is_empty())
+        && !(p.values.contains_str("--onto") && p.value("--onto").is_empty())
+        && !(p.values.contains_str("--check") && p.value("--check").trim().is_empty())
     let .Some(w) = parsed else { std.sys.Stdio.eprintln(USAGE.trim()); return 2 }
     if !usable { std.sys.Stdio.eprintln(USAGE.trim()); return 2 }
     let branches = w.args[1..w.args.len()].to_vec()
     let opts = gitd.land.Opts { onto: w.value("--onto"), create: w.has("--create"), check: w.value("--check") }
     let report = gitd.land.Report {}
     let ended: Result<(), gitd.Error> = try {
-        try { gitd.land.land(root, w.args[0], branches, opts, mut report)? } catch {
-            gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.NotFound { msg } => fail gitd.Error.Refused { msg: msg.clone() },
+        try {
+            // From here to the report nothing is cut short: what was landed is said.
+            let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+            let done: Result<(), gitd.Error> = try {
+                try { gitd.land.land(root, w.args[0], branches, opts, watcher, mut report)? } catch {
+                    gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.NotFound { msg } =>
+                        fail gitd.Error.Refused { msg: msg.clone() },
+                    std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: "$path: $kind" },
+                    _ => fail gitd.Error.Refused { msg: "the branches could not be landed" },
+                }
+            }
+            if done is .Err(e) { report.error = e.message() }
+            report.complete(branches)
+            show(report, w.has("--json"), branches.len() == 1 && opts.check.is_empty())
+            let _ = try gitd.worker.drain_signals(watcher)
+            std.sys.Signals.close(move watcher)?
+        } catch {
             std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: "$path: $kind" },
-            _ => fail gitd.Error.Refused { msg: "the branches could not be landed" },
         }
     }
-    if ended is .Err(e) { report.error = e.message() }
-    // One branch without a check has always answered with the target's name alone.
-    let plain = branches.len() == 1 && opts.check.is_empty()
-    let good = report.left.is_empty() && report.error.is_empty()
-    if w.has("--json") {
-        if !plain { let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n") }
-        else if good { let _ = try std.sys.Stdio.write_out("${std.json.encode(report.target)}\n") }
-    } else { let _ = try std.sys.Stdio.write_out(text(report)) }
-    for l in report.left {
-        if plain { std.sys.Stdio.eprintln("gitd: ${l.reason}") } else { std.sys.Stdio.eprintln("gitd: left out ${l.branch}: ${l.reason}") }
-    }
-    if !report.error.is_empty() { std.sys.Stdio.eprintln("gitd: ${report.error}") }
-    if good { 0 } else { 1 }
+    if ended is .Err(e) { std.sys.Stdio.eprintln("gitd: ${e.message()}"); return 1 }
+    if report.left.is_empty() && report.error.is_empty() { 0 } else { 1 }
 }

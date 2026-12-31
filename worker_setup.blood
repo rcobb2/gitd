@@ -54,9 +54,11 @@ pub fn first_free(paths: Vec<str>, notice: str, watcher: std.sys.SignalWatcher) 
 {
     let began = std.sys.Clock.now()
     let said = false
+    // Of several, none may be waited for while another comes free.
+    let patience: i64 = if paths.len() == 1 { TICK_NS / 2 } else { 0 }
     loop {
         for path in paths {
-            let got: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within(path, std.time.Duration { ns: 0 })
+            let got: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within(path, std.time.Duration { ns: patience })
             match move got {
                 .Ok(lock) => return .Some(move lock),
                 .Err(e) => if !(e.kind is .TimedOut) { fail e },
@@ -67,7 +69,7 @@ pub fn first_free(paths: Vec<str>, notice: str, watcher: std.sys.SignalWatcher) 
             said = true
             std.sys.Stdio.eprintln("gitd: $notice")
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
+        if patience == 0 { std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS }) }
     }
 }
 

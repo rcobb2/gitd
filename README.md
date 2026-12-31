@@ -106,14 +106,15 @@ ones before it, leaves that one out and tests the rest again. A branch that conf
 failing by itself is reported as such, not blamed on a branch.
 
 This pays when most branches are good. Twelve of them took 1 check instead of 12, with one bad 5 instead of 13, but with
-three bad 14 instead of 15.
+three bad 14 instead of 15. With more bad ones than that it takes more checks than one by one.
 
 - Every branch is either landed or left out with a reason; `--json` lists both. The exit status is 0 when all landed.
 - `BRANCH:COMMIT` lands a branch only if it is still at the commit you reviewed. Commits pushed to a branch during the
   check do not go in.
 - If `main` moves during the check, the result is merged and tested again. One checked land per repo runs at a time.
-- `setup.project` runs first. The check runs as you, on the keeper: it is the branches' code, so land what you would
+- Each test starts from a fresh checkout, so nothing one leaves behind decides the next. `setup.project` runs first. The check runs as you, on the keeper: it is the branches' code, so land what you would
   run yourself.
+- A check may take an hour. One that takes longer counts as failed.
 - A check that fails at random gets an innocent branch left out. It stays where it is; land it again.
 
 Protected branches prevent accidents, not malice: agents running as your own user can edit the config or the files.

@@ -8,55 +8,50 @@ struct Lab {
     repo: str,
     bare: str,
     target: str,
+    /// Holds the checkouts, `1` and so on; `dir` is the one in use.
+    place: str,
+    runs: u64,
     dir: str,
     /// Empty: nothing is tested and everything passes.
     command: str,
     setup: str,
     jobs: u64,
-    ready: bool,
     seen: Vec<Verdict>,
 }
 
 fn no_lab(root: str) -> Lab {
     Lab {
-        ctx: gitd.worker.Ctx { root: root.clone(), machine: "", keeper: "" }, repo: "", bare: "", target: "", dir: "",
-        command: "", setup: "", jobs: 0, ready: false, seen: [],
+        ctx: gitd.worker.Ctx { root: root.clone(), machine: "", keeper: "" }, repo: "", bare: "", target: "",
+        place: "", runs: 0, dir: "",
+        command: "", setup: "", jobs: 0, seen: [],
     }
 }
 
-/// A repository of its own that reads the keeper's objects: the merge is in no branch yet, and what the
-/// command does to refs or config stays here.
-fn Lab.prepare(mut lab: Lab) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
-    if lab.ready { return }
-    std.sys.Fs.make_dir_all(lab.dir)?
-    let _ = gitd.gitcmd.text(lab.dir, ["init", "--quiet", "--template=", "--initial-branch=gitd-land"])?
+/// The files of `commit` in a new repository that reads the keeper's objects: the merge is in no branch yet,
+/// and what the command does to refs or config stays here. New each time, so that nothing one test left
+/// behind, built files above all, decides the next.
+fn Lab.prepare(mut lab: Lab, commit: git.Oid) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, gitd.Error } {
+    lab.runs += 1
+    lab.dir = "${lab.place}/${lab.runs}"
+    gitd.worker.remove_checkout("${lab.place}/${lab.runs - 1}")
     std.sys.Fs.make_dir_all("${lab.dir}/.git/objects/info")?
+    let _ = gitd.gitcmd.text(lab.dir, ["init", "--quiet", "--template=", "--initial-branch=gitd-land"])?
     std.sys.Fs.write_atomic("${lab.dir}/.git/objects/info/alternates", "${lab.bare}/objects\n")?
-    lab.ready = true
+    let _ = gitd.gitcmd.text(lab.dir, ["checkout", "--quiet", "--detach", commit.to_hex()])?
 }
 
-/// Why this commit does not pass, empty when it does. The same files are tested only once. What git ignores
-/// stays from one test to the next, so that a second build is as quick as an agent's.
-fn Lab.verdict(mut lab: Lab, commit: git.Oid, with: str) -> str
+/// Why this commit does not pass, empty when it does. The same files are tested only once.
+fn Lab.verdict(mut lab: Lab, watcher: std.sys.SignalWatcher, commit: git.Oid, with: str) -> str
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError, gitd.Error }
 {
     if lab.command.is_empty() { return "" }
     let tree = gitd.gitcmd.text(lab.bare, ["rev-parse", "--verify", "${commit.to_hex()}^{tree}"])?
     for v in lab.seen { if v.tree == tree { return v.why.clone() } }
-    lab.prepare()?
-    let _ = gitd.gitcmd.text(lab.dir, ["checkout", "--quiet", "--force", "--detach", commit.to_hex()])?
-    let _ = gitd.gitcmd.text(lab.dir, ["clean", "-ffdq"])?
+    lab.prepare(commit)?
     std.sys.Stdio.eprintln("gitd: checking ${lab.target} with $with: ${lab.command}")
-    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
-    let ran: Result<str, std.sys.IoError> = try {
-        let said = lab.run(watcher)?
-        if said.is_empty() && std.sys.Signals.try_recv(watcher)?.is_some() { INTERRUPTED.clone() } else { said }
-    }
-    let _ = try gitd.worker.drain_signals(watcher)
-    std.sys.Signals.close(move watcher)?
-    let why = ran?
-    if why == INTERRUPTED { fail refused("interrupted") }
+    let why = lab.run(watcher)?
+    if why == INTERRUPTED || std.sys.Signals.try_recv(watcher)?.is_some() { fail refused(INTERRUPTED) }
     lab.seen.push(Verdict { tree, why: why.clone() })
     why
 }
@@ -79,34 +74,32 @@ fn Lab.run(lab: Lab, watcher: std.sys.SignalWatcher) -> str
 }
 
 /// One checked land of a repository at a time: the next one would only have to test again.
-fn with_lab(config: gitd.config.Config, job: Job, command: str, mut items: Vec<Item>, mut report: Report)
+fn with_lab(config: gitd.config.Config, job: Job, command: str, watcher: std.sys.SignalWatcher,
+    mut items: Vec<Item>, mut report: Report)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { gitd.Error, git.Error, std.sys.IoError }
 {
     if std.os.windows() { fail refused("--check does not work on Windows") }
     let bare = std.sys.Fs.resolve(job.repo.common_dir)?
-    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
-    let turn: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try gitd.worker.first_free(
-        ["$bare/gitd/land-lock"], "waiting for another `gitd land --check` in ${job.name}", watcher)
-    let closed: Result<(), std.sys.IoError> = try std.sys.Signals.close(move watcher)
+    let root = std.sys.Fs.resolve(job.root)?
+    let turn = gitd.worker.first_free(
+        ["$bare/gitd/land-lock"], "waiting for another `gitd land --check` in ${job.name}", watcher)?
     match move turn {
-        .Err(e) => fail e,
-        .Ok(.None) => fail refused("interrupted"),
-        .Ok(.Some(held)) => {
+        .None => fail refused(INTERRUPTED),
+        .Some(held) => {
             defer std.sys.Fs.Lock.release(move held)
-            closed?
             // `+` is in no repository name, so no other one's checkout is below this.
-            let place = "${std.sys.Fs.resolve(job.root)?}/land/${job.name.replace("/", "+")}"
+            let place = "$root/land/${job.name.replace("/", "+")}"
             // What a killed one left. A check that outlived it may still write there, hence a new name.
             gitd.worker.remove_checkout(place)
-            let dir = "$place/${std.sys.Clock.wall().ns / 1_000_000}"
-            let lab = Lab {
-                ctx: gitd.worker.Ctx { root: job.root.clone(), machine: "", keeper: "" }, repo: job.name.clone(), bare,
-                target: job.target.clone(), dir, command: command.clone(), setup: gitd.config.setup_of(config, job.name),
-                jobs: config.setup_jobs, ready: false, seen: [],
-            }
             defer gitd.worker.remove_checkout(place)
-            job.rounds(mut items, mut lab, mut report)?
+            let lab = Lab {
+                ctx: gitd.worker.Ctx { root, machine: "", keeper: "" }, repo: job.name.clone(), bare,
+                target: job.target.clone(),
+                place: "$place/${std.sys.Clock.wall().ns / 1_000_000}", runs: 0, dir: "", command: command.clone(), setup: gitd.config.setup_of(config, job.name),
+                jobs: config.setup_jobs, seen: [],
+            }
+            job.rounds(watcher, mut items, mut lab, mut report)?
         },
     }
 }

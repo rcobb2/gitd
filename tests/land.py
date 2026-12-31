@@ -187,7 +187,10 @@ def named_commit(r):
     assert landed(r.land(f"a:{newer}", "b")) == ["a", "b"]
     for wrong in ("a:123", "a:" + newer + "0", "a:zzzzzzzz", "a:", "a::" + newer, "nope", "-x"):
         assert r.start(wrong).wait(20) != 0, wrong
-    assert r.start("a", "a").wait(20) == 1
+    # Each is in one list or the other, also when it never came to merging.
+    for args in (["a", "a"], ["a", "b", "--onto", "missing"], ["a", "b", "--onto", "bad..name"]):
+        got = r.land(*args, code=1)
+        assert got["error"] and set(left(got)) == set(args[:2]) and not got["landed"], got
 
 
 def held(r):
@@ -254,7 +257,7 @@ def setup(r):
     log = r.top / "setups"
     (r.root / "config").open("a").write(f"setup.p = echo x >> {log}; mkdir -p cache; echo made; ! test -e no-setup\n")
     names = r.branches(4, {2})
-    got = r.land(*names, "--check", f"test -d cache && {{ {r.check}; }}", code=1)
+    got = r.land(*names, "--check", f"test -d cache && test $GITD_ROOT = {r.root} && {{ {r.check}; }}", code=1)
     assert landed(got) == ["b0", "b1", "b3"], got
     assert len(log.read_text().split()) == r.count()
     r.commit("bad", "main", {"no-setup": "x"})
@@ -267,6 +270,56 @@ def setup(r):
     got = r.land("c", "--check", "true", code=1)
     assert "main itself" in got["error"] and "exit status 3" in got["error"], got
     r.clean()
+
+
+def nothing_carried_over(r):
+    """The check wants `cache/lib`, which it copies from `lib` when there is one."""
+    base = r.commit("main", "main", {"lib": "x"})
+    r.commit("a", base, {"a": "x"})
+    r.commit("bad", base, {"broken": "x"})
+    r.git("checkout", "-q", "-B", "rmlib", base)
+    r.git("rm", "-q", "lib")
+    r.git("commit", "-qm", "rmlib")
+    r.git("push", "-q", r.url, "rmlib")
+    r.commit("late", base, {"late": "x"})
+    check = r.check + "; bad=$?; mkdir -p cache; cp lib cache/; test $bad = 0 && test -e cache/lib && ! test -e cache/stop"
+    got = r.land("a", "bad", "rmlib", "late", "--check", check, code=1)
+    assert landed(got) == ["a", "late"] and set(left(got)) == {"bad", "rmlib"}, got
+    # Nor does what a bad one leaves make the target look bad.
+    r.commit("spoils", "main", {"spoils": "x"})
+    r.commit("fine", "main", {"fine": "x"})
+    got = r.land("spoils", "fine", "--check", "mkdir -p cache; test -e spoils && touch cache/stop; ! test -e cache/stop", code=1)
+    assert landed(got) == ["fine"] and not got["error"], got
+
+
+def told_at_any_moment(r):
+    """However a signal falls, the report agrees with the repository and nothing stays behind."""
+    said = 0
+    for i in range(60):
+        name = f"s{i}"
+        tip = r.commit(name, r.base, {name: "x"})
+        process = r.start(name, "--json", "--check", "true") if i % 3 else r.start(name, "other", "--json")
+        time.sleep(0.05 + 0.006 * i)
+        process.send_signal((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)[i % 3])
+        out, err = process.communicate(timeout=30)
+        inside = name in r.files()
+        if out:
+            said += 1
+            assert (name in landed(json.loads(out))) == inside, (out, err, inside)
+        else:
+            assert not inside and process.returncode < 0, (process.returncode, err)
+        r.clean()
+    assert said > 20, said
+
+
+def gone_objects(r):
+    process, go = held(r)
+    was = r.tip()
+    r.git("gc", "-q", "--prune=now", cwd=r.bare)
+    go.touch()
+    got = r.end(process, 1)
+    assert "are gone" in got["error"] and r.tip() == was and set(left(got)) == {"b0", "b1"}, got
+    assert landed(r.land("b0", "b1", "--check", r.check)) == ["b0", "b1"]
 
 
 def check_makes_a_mess(r):
@@ -326,12 +379,13 @@ def plain(r):
     assert process.returncode == 1 and err == "gitd: branch nope is missing on the keeper; push it first\n" and not out, err
     process = r.start("nope", "--json")
     assert process.communicate()[0] == ""
-    for args in ([], ["a", "--create"], ["a", "--check"], ["a", "--unknown"]):
+    for args in ([], ["a", "--create"], ["a", "--check"], ["a", "--unknown"],
+                 ["a", "--check", ""], ["a", "--check", " \n"], ["a", "--onto", ""], ["a", "--onto", "", "--check", "true"]):
         assert r.start(*args).wait(20) == 2, args
 
 
 CASES = [one_check_for_all, finds_the_bad_one, several_bad, only_together, broken_target, conflicts, named_commit,
-         target_moves, source_moves, told_to_stop, killed, setup, check_makes_a_mess, side_by_side, incomplete, plain]
+         target_moves, source_moves, told_to_stop, killed, setup, nothing_carried_over, told_at_any_moment, gone_objects, check_makes_a_mess, side_by_side, incomplete, plain]
 failed = 0
 for case in CASES:
     if len(sys.argv) > 2 and case.__name__ not in sys.argv[2:]:
