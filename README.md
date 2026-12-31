@@ -11,6 +11,8 @@ A Git server for many coding agents at work on one machine, written in
 - **`gitd land`** merges what you like, and can test many finished branches in one go. `main` cannot be rewritten or
   deleted by a push.
 - **[gitd-swarm](https://github.com/rcobb2/gitd-swarm)**, a separate program, keeps N agents busy with a list of tasks.
+- **[git-remote-gitd](https://github.com/rcobb2/git-remote-gitd)**, another one, gives a repo on several keepers one address,
+  `gitd://project`, that works while any of them is up.
 
 ```
  agent ─┐
