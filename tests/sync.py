@@ -582,7 +582,14 @@ try:
         node = rng.choice(nodes)
         ref = f"refs/heads/soak/{count % 12}"
         tip = commit(expected.get(ref, joint))
-        node.push(tip, ref)
+        # The last value of this ref may arrive here by sync in the middle of the push, which is then refused.
+        for attempt in range(5):
+            try:
+                node.push(tip, ref)
+                break
+            except AssertionError as refusal:
+                if attempt == 4 or "ref is not at the expected value" not in str(refusal):
+                    raise
         expected[ref] = tip
         count += 1
         if count % 15 == 0:
