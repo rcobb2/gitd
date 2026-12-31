@@ -100,20 +100,24 @@ With many agents, testing every branch on its own before it goes in becomes the 
 gitd land project topic-a topic-b topic-c --check './test.sh quick'
 ```
 
-They are merged one after the other in a checkout of its own and tested once, together. If the check passes, `main` moves
-to exactly what was tested. If it fails, gitd halves the list to find the first branch that breaks it, lands the ones
-before it, leaves that one out and tests the rest again. Eight good branches take one check, eight with one bad about
-six. A branch that conflicts is left out as well, and `main` failing by itself is reported as such, not blamed on a branch.
+They are merged one after the other in a checkout of its own and tested once, together. If the check passes, `main`
+moves to exactly what was tested. If it fails, gitd halves the list to find the first branch that breaks it, lands the
+ones before it, leaves that one out and tests the rest again. A branch that conflicts is left out as well, and `main`
+failing by itself is reported as such, not blamed on a branch.
+
+This pays when most branches are good. Twelve of them took 1 check instead of 12, with one bad 5 instead of 13, but with
+three bad 14 instead of 15.
 
 - Every branch is either landed or left out with a reason; `--json` lists both. The exit status is 0 when all landed.
 - `BRANCH:COMMIT` lands a branch only if it is still at the commit you reviewed. Commits pushed to a branch during the
   check do not go in.
 - If `main` moves during the check, the result is merged and tested again. One checked land per repo runs at a time.
-- `setup.project` runs first. The check runs as you, on the keeper: it is the branches' code, so land what you would run.
+- `setup.project` runs first. The check runs as you, on the keeper: it is the branches' code, so land what you would
+  run yourself.
 - A check that fails at random gets an innocent branch left out. It stays where it is; land it again.
 
-This prevents accidents, not malice: agents running as your own user can edit the config or the files. A real
-boundary needs a separate user or container for them. `unsafe-push.project = yes` lets this machine rewrite the
+Protected branches prevent accidents, not malice: agents running as your own user can edit the config or the files.
+A real boundary needs a separate user or container for them. `unsafe-push.project = yes` lets this machine rewrite the
 default branch anyway (never delete it). A second keeper follows such a rewrite, so set it on neither or know why.
 
 ## For agents
