@@ -1,0 +1,352 @@
+// Merging finished branches on the keeper. Several go in together, tested as one if a check is given;
+// when it fails, the branch that broke it is found by halving and left out.
+namespace gitd.land
+
+// Somebody else may move the target while we merge or test. Each time costs another check.
+const ROUNDS: u64 = 8
+
+struct Item { branch: str, ref_name: str, commit: git.Oid }
+/// `commit` is the target with this branch and all before it.
+struct Step { item: Item, commit: git.Oid }
+
+@derive(std.Json)
+pub struct Landed { branch: str, commit: str }
+@derive(std.Json)
+pub struct Left { branch: str, commit: str, reason: str }
+
+@derive(std.Json)
+pub struct Report {
+    target: str = "",
+    /// The target's new tip; empty when it was not moved.
+    commit: str = "",
+    landed: Vec<Landed> = [],
+    left: Vec<Left> = [],
+    /// Why it stopped before every branch was decided; those are in `left` too.
+    error: str = "",
+}
+
+pub struct Opts { onto: str = "", create: bool = false, check: str = "" }
+
+fn refused(msg: str) -> gitd.Error { .Refused { msg: msg.clone() } }
+
+fn branch_ref(branch: str) -> str fails { gitd.Error } {
+    let name = "refs/heads/$branch"
+    if !gitd.refs.valid_ref_name(name) { fail refused("invalid branch name: $branch") }
+    name
+}
+
+fn tip(repo: git.Repo, name: str) -> git.Oid
+    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let r = try { git.refs.read_ref(repo, name)? } catch {
+        git.Error.RefNotFound => return git.Oid.zero(.Sha1),
+        _ => ?,
+    }
+    let .Direct { oid } = r.target else { fail refused("cannot land a symbolic branch: $name") }
+    oid
+}
+
+fn run_git(dir: str, args: Vec<str>) -> gitd.gitcmd.Finished
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let safe: Vec<str> = ["--no-replace-objects", "-c", "core.fsync=loose-object",
+        "-c", "commit.gpgsign=false", "-c", "user.name=gitd", "-c", "user.email=gitd@localhost"]
+    for arg in args { safe.push(arg.clone()) }
+    gitd.gitcmd.exec(dir, safe, [], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
+}
+
+fn ancestor(dir: str, a: git.Oid, b: git.Oid) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { gitd.Error, std.sys.IoError } {
+    let args: Vec<str> = ["merge-base", "--is-ancestor", a.to_hex(), b.to_hex()]
+    let result = run_git(dir, args)?
+    if result.code > 1 { fail gitd.gitcmd.failure(args, result) }
+    result.code == 0
+}
+
+fn merge(dir: str, base: git.Oid, item: Item, onto: str) -> git.Oid
+    needs { std.sys.Env, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let source = item.commit
+    if base.is_zero() || ancestor(dir, base, source)? { return source }
+    if ancestor(dir, source, base)? { return base }
+    // Git's in-core merge leaves no index, checkout, or refs to clean up. A failed merge
+    // can leave unreferenced objects, which ordinary keeper maintenance preserves.
+    let args: Vec<str> = ["merge-tree", "--write-tree", "--name-only", "--no-messages", base.to_hex(), source.to_hex()]
+    let result = run_git(dir, args)?
+    if result.code == 1 {
+        let lines = std.sys.decode_utf8_lossy(result.stdout).lines()
+        let paths: Vec<str> = []
+        for i in 1..lines.len() {
+            if lines[i].is_empty() { break }
+            paths.push(lines[i].clone())
+        }
+        fail refused("merge conflict: ${std.text.join(paths, ", ")}; resolve on ${item.branch}, push it, and run gitd land again")
+    }
+    if result.code != 0 { fail gitd.gitcmd.failure(args, result) }
+    let tree = std.sys.decode_utf8_lossy(result.stdout).trim()
+    let args: Vec<str> = ["commit-tree", tree, "-p", base.to_hex(), "-p", source.to_hex(), "-m", "Land ${item.branch} onto $onto"]
+    let result = run_git(dir, args)?
+    if result.code != 0 { fail gitd.gitcmd.failure(args, result) }
+    let hex = std.sys.decode_utf8_lossy(result.stdout).trim()
+    git.Oid.from_hex(std.bytes.of_str(hex).view_of())?
+}
+
+/// A branch as named on the command line, `BRANCH` or `BRANCH:COMMIT`: no other version of it is landed.
+fn item_of(repo: git.Repo, word: str) -> Item needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let parts = word.split(":")
+    let branch = parts[0].clone()
+    let ref_name = branch_ref(branch)?
+    let commit = tip(repo, ref_name)?
+    if commit.is_zero() { fail refused("branch $branch is missing on the keeper; push it first") }
+    if parts.len() > 1 {
+        let wanted = std.text.ascii_lower_str(parts[1])
+        if parts.len() > 2 || wanted.len() < 7 || wanted.len() > 40 { fail refused("not BRANCH:COMMIT with at least 7 digits: $word") }
+        if !commit.to_hex().starts_with(wanted) { fail refused("branch $branch is at ${short(commit)}, not at ${parts[1]}") }
+    }
+    Item { branch, ref_name, commit }
+}
+
+fn short(oid: git.Oid) -> str { oid.to_hex()[0..12].clone() }
+
+/// The branches merged one after the other, without those that cannot be.
+struct Chain { steps: Vec<Step>, left: Vec<(Item, str)> }
+
+fn build(repo: git.Repo, base: git.Oid, items: Vec<Item>, onto: str) -> Chain
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let running = std.sys.Fs.lock_path("${repo.common_dir}/${gitd.maintain.PUSH_LOCK}", .Shared)?
+    defer std.sys.Fs.Lock.release(move running)
+    // The target's own history was checked when it arrived. With known damage nothing is taken for granted.
+    let sound = !base.is_zero() && gitd.sync.damaged_names(repo)?.is_empty()
+    let left: Vec<(Item, str)> = []
+    let hollow: Vec<str> = []
+    loop {
+        let steps: Vec<Step> = []
+        let at = base
+        for item in items {
+            if hollow.contains(item.branch) { continue }
+            let merged: Result<git.Oid, gitd.Error> = try {
+                try { merge(repo.common_dir, at, item, onto)? } catch {
+                    std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+                    gitd.Error.Refused { msg } => fail refused(msg),
+                    _ => fail refused("cannot be merged"),
+                }
+            }
+            match merged {
+                .Ok(next) => {
+                    at = next
+                    steps.push(Step { item: item.clone(), commit: next })
+                },
+                .Err(e) => left.push((item.clone(), e.message())),
+            }
+        }
+        // Opened after the merges, whose objects it has to see.
+        let store = gitd.objread.open(repo)?
+        defer gitd.objread.Store.close(move store)
+        let trusted: Vec<git.Oid> = if sound { [base] } else { [] }
+        let bad: Option<Item> = .None
+        for step in steps {
+            if store.read_header(step.commit)?.kind != git.ObjectKind.Commit
+                || !gitd.reach.connected(repo, mut store, [step.commit], trusted, true)?
+            {
+                bad = .Some(step.item.clone())
+                break
+            }
+            trusted.push(step.commit)
+        }
+        let .Some(item) = bad else { return Chain { steps, left } }
+        hollow.push(item.branch.clone())
+        left = left.filter { l => hollow.contains(l.0.branch) }
+        left.push((item, "cannot land a branch with incomplete history"))
+    }
+}
+
+enum Moved { Done, Target, Source }
+
+/// Moves the target from `base` to the last of `steps`, unless it or one of the branches is no longer what we
+/// worked with. New commits on a branch do not matter: what was there when we were asked goes in.
+fn advance(repo: git.Repo, lane: str, target_ref: str, base: git.Oid, steps: Vec<Step>) -> Moved
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+    let seen: Vec<git.Oid> = []
+    for step in steps {
+        let now = tip(repo, step.item.ref_name)?
+        let kept = !now.is_zero() && (now == step.item.commit || ancestor(repo.common_dir, step.item.commit, now)?)
+        if !kept { return .Source }
+        seen.push(now)
+    }
+    let lane = gitd.sync.settled_lane(repo, lane)?
+    defer std.sys.Fs.Lock.release(move lane)
+    if gitd.sync.journal_pending(repo)? { fail refused("keeper is recovering this repository; run gitd land again") }
+    if tip(repo, target_ref)? != base { return .Target }
+    for i in 0..steps.len() {
+        if tip(repo, steps[i].item.ref_name)? != seen[i] { return .Source }
+    }
+    let next = steps[steps.len() - 1].commit
+    if next == base { return .Done }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let done = gitd.refs.apply(repo, [gitd.refs.Update { name: target_ref.clone(), old: base, new: next }], false, now)?
+    if done[0] is .Err(e) { fail e.clone() }
+    .Done
+}
+
+/// How many of the steps pass together, from the first on. The last one with everything is tried first; when
+/// that fails, halving finds the first that does. Fails when nothing can be told.
+fn passing(mut lab: Lab, base: git.Oid, steps: Vec<Step>, mut why: str) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { gitd.Error, std.sys.IoError }
+{
+    let good: u64 = 0
+    let bad = steps.len()
+    why = lab.verdict(steps[bad - 1].commit, names(steps, bad))?
+    if why.is_empty() { return bad }
+    while bad - good > 1 {
+        let mid = (good + bad) / 2
+        let said = lab.verdict(steps[mid - 1].commit, names(steps, mid))?
+        if said.is_empty() { good = mid } else {
+            bad = mid
+            why = said
+        }
+    }
+    // Only the first branch on top of the target is left to blame, unless it is the target itself.
+    if good == 0 && !base.is_zero() {
+        let said = lab.verdict(base, "nothing else")?
+        if !said.is_empty() { fail refused("${lab.target} itself does not pass: $said") }
+    }
+    good
+}
+
+fn names(steps: Vec<Step>, n: u64) -> str {
+    if n == 1 { steps[0].item.branch.clone() } else { "$n branches, the last ${steps[n - 1].item.branch}" }
+}
+
+/// Lands what can be landed. `report` is right at every point, also when this fails.
+pub fn land(root: str, name: str, words: Vec<str>, opts: Opts, mut report: Report)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let config = gitd.config.load(root)?
+    if config.role != .Keeper { fail refused("run gitd land on the keeper") }
+    let repo = gitd.repo.open(root, name)?
+    let target_ref = if opts.onto.is_empty() {
+        let .Symbolic { target } = git.refs.read_head(repo)?.target else {
+            fail refused("there is no default branch; use --onto")
+        }
+        if !target.starts_with("refs/heads/") || !gitd.refs.valid_ref_name(target) {
+            fail refused("invalid default branch; use --onto")
+        }
+        target
+    } else { branch_ref(opts.onto)? }
+    if target_ref.starts_with("refs/heads/conflict/") { fail refused("land a conflict branch onto a regular branch") }
+    let target = target_ref[11..target_ref.len()].clone()
+    report.target = target.clone()
+    let items: Vec<Item> = []
+    for word in words {
+        let found: Result<Item, gitd.Error> = try {
+            try { item_of(repo, word)? } catch { gitd.Error.Refused { msg } => fail refused(msg), _ => fail refused("cannot be read") }
+        }
+        match found {
+            .Ok(item) => {
+                for other in items { if other.branch == item.branch { fail refused("${item.branch} is named twice") } }
+                items.push(item)
+            },
+            .Err(e) => report.left.push(Left { branch: word.split(":")[0].clone(), commit: "", reason: e.message() }),
+        }
+    }
+    // A new repository may land its first branch; elsewhere a missing target is a typing mistake.
+    if tip(repo, target_ref)?.is_zero() && !opts.onto.is_empty() && !opts.create {
+        fail refused("there is no branch $target; add --create to make it")
+    }
+    std.sys.Fs.make_dir_all("$root/sync-status")?
+    let job = Job { root: root.clone(), name: name.clone(), repo, target_ref, target }
+    let ended: Result<(), gitd.Error> = try {
+        try {
+            if !opts.check.is_empty() && !items.is_empty() { with_lab(config, job, opts.check, mut items, mut report)? } else {
+                // Many at once would otherwise keep overtaking one another. One turn is a few merges long.
+                let turn = std.sys.Fs.lock_path("${job.repo.common_dir}/gitd/land-turn")?
+                defer std.sys.Fs.Lock.release(move turn)
+                job.rounds(mut items, mut no_lab(root), mut report)?
+            }
+        } catch {
+            std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+            gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.NotFound { msg } => fail refused(msg),
+            _ => fail refused("the repository could not be read"),
+        }
+    }
+    if ended is .Err(e) {
+        report.error = e.message()
+        for item in items { report.leave(item, "not decided") }
+    }
+}
+
+fn Report.leave(mut r: Report, item: Item, reason: str) {
+    r.left.push(Left { branch: item.branch.clone(), commit: item.commit.to_hex(), reason: reason.clone() })
+}
+
+struct Job { root: str, name: str, repo: git.Repo, target_ref: str, target: str }
+
+fn Job.rounds(job: Job, mut items: Vec<Item>, mut lab: Lab, mut report: Report)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let lane = gitd.sync.repo_lane(job.root, job.name)
+    let lost: u64 = 0
+    while !items.is_empty() {
+        let base = tip(job.repo, job.target_ref)?
+        let Chain { steps, left } = build(job.repo, base, items, job.target)?
+        let n = steps.len()
+        let why = ""
+        // Nothing to test when all of it is in the target already.
+        let good = if n == 0 || steps[n - 1].commit == base { n } else { passing(mut lab, base, steps, mut why)? }
+        if good > 0 {
+            match advance(job.repo, lane, job.target_ref, base, steps[0..good].to_vec())? {
+                .Done => {},
+                .Target => {
+                    lost += 1
+                    if lost == ROUNDS { fail refused("${job.target} kept moving; run gitd land again") }
+                    continue
+                },
+                .Source => {
+                    lost += 1
+                    if lost == ROUNDS { fail refused("the branches kept changing; run gitd land again") }
+                    job.drop_withdrawn(mut items, mut report)?
+                    continue
+                },
+            }
+            let new = steps[good - 1].commit
+            if new != base {
+                report.commit = new.to_hex()
+                let _ = try gitd.sync.wake(job.root, job.name, true)
+            }
+            for step in steps[0..good] {
+                report.landed.push(Landed { branch: step.item.branch.clone(), commit: step.item.commit.to_hex() })
+            }
+        }
+        let decided = steps[0..good].to_vec().map { s => s.item.branch.clone() }
+        if good < n {
+            let item = steps[good].item.clone()
+            let on = if good > 0 { steps[good - 1].commit } else { base }
+            let reason = if on.is_zero() { why.clone() } else { "$why on top of ${job.target} at ${short(on)}" }
+            report.leave(item, reason)
+            decided.push(item.branch.clone())
+        } else {
+            // Anything left out for a conflict has now met all it could conflict with.
+            for l in left {
+                report.leave(l.0, l.1)
+                decided.push(l.0.branch.clone())
+            }
+        }
+        items = items.filter { i => !decided.contains(i.branch) }
+    }
+}
+
+/// Takes out the branches that no longer hold what we were asked to land.
+fn Job.drop_withdrawn(job: Job, mut items: Vec<Item>, mut report: Report)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError }
+{
+    let kept: Vec<Item> = []
+    for item in items {
+        let now = tip(job.repo, item.ref_name)?
+        if !now.is_zero() && ancestor(job.repo.common_dir, item.commit, now)? { kept.push(item.clone()) } else {
+            report.leave(item, "the branch was deleted or rewritten meanwhile")
+        }
+    }
+    items = kept
+}

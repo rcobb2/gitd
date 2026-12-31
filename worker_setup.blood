@@ -47,15 +47,16 @@ fn vacate(ctx: Ctx, found: Record) needs { std.sys.Fs } fails { std.sys.IoError,
     }?
 }
 
-/// One of the `jobs` places for installs on this machine; `.None` when a signal came first.
-fn setup_slot(ctx: Ctx, jobs: u64, watcher: std.sys.SignalWatcher) -> Option<std.sys.Fs.Lock>
+/// The first of these lock files to come free; `.None` when a signal came first. `notice` is said once
+/// when that takes long.
+pub fn first_free(paths: Vec<str>, notice: str, watcher: std.sys.SignalWatcher) -> Option<std.sys.Fs.Lock>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
 {
     let began = std.sys.Clock.now()
     let said = false
     loop {
-        for i in 0..jobs {
-            let got: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within("${ctx.root}/setup-$i", std.time.Duration { ns: 0 })
+        for path in paths {
+            let got: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within(path, std.time.Duration { ns: 0 })
             match move got {
                 .Ok(lock) => return .Some(move lock),
                 .Err(e) => if !(e.kind is .TimedOut) { fail e },
@@ -64,7 +65,7 @@ fn setup_slot(ctx: Ctx, jobs: u64, watcher: std.sys.SignalWatcher) -> Option<std
         if std.sys.Signals.try_recv(watcher)?.is_some() { return .None }
         if !said && std.sys.Clock.now() - began > SLOT_NOTICE_NS {
             said = true
-            std.sys.Stdio.eprintln("gitd: waiting to set up: $jobs others are at it (setup_jobs)")
+            std.sys.Stdio.eprintln("gitd: $notice")
         }
         std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
     }
@@ -113,6 +114,51 @@ fn pending(co: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sy
     gitd.gitcmd.probe(co, ["status", "--porcelain", "--untracked-files=normal"])? ?? ""
 }
 
+/// Runs a command in a session of its own, so that it can be ended with everything it started, and so
+/// that what would ask on the terminal fails at once instead of waiting unseen. Returns why it did not
+/// end well: empty when it did, "interrupted" for a signal to us.
+pub fn run_group(argv: Vec<str>, cwd: str, env: Vec<str>, watcher: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(gitd.gitcmd.environment(env))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, detached: true, reset_sigpipe: true,
+    })?
+    let waited: Result<str, std.sys.IoError> = try setup_wait(mut child, watcher)
+    std.sys.IoChild.abort(move child)
+    waited?
+}
+
+/// The setup command in any directory. With `hold` the shell first notes itself as that worker's agent.
+pub fn run_setup(ctx: Ctx, co: str, hold: str, env: Vec<str>, command: str, jobs: u64, watcher: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let places: Vec<str> = []
+    for i in 0..jobs { places.push("${ctx.root}/setup-$i") }
+    let slot = first_free(places, "waiting to set up: $jobs others are at it (setup_jobs)", watcher)?
+    match move slot {
+        .None => "interrupted",
+        .Some(held) => {
+            defer std.sys.Fs.Lock.release(move held)
+            let before = pending(co)?
+            std.sys.Stdio.eprintln("gitd: setting up: $command")
+            let why = run_group([
+                "sh", "-c", "$SETUP$command", "gitd-setup", ctx.program.clone(), ctx.root.clone(), hold.clone(),
+                if hold.is_empty() { "" } else { "hold" },
+            ], co, env, watcher)?
+            let after = pending(co)?
+            if why.is_empty() && after != before {
+                std.sys.Stdio.eprintln("gitd: the setup changed files that git does not ignore:\n${printable(clip(after, 2000))}")
+            }
+            why
+        },
+    }
+}
+
 /// Runs the repository's setup command in the checkout, its output going to our stderr. Returns
 /// why it failed, empty when it did not. The worker is ours meanwhile, unless somebody works there
 /// already: whoever does may be the one asking.
@@ -125,7 +171,8 @@ pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64) -> str
     let ran: Result<str, gitd.Error> = try {
         try {
             before = occupy(ctx, rec, std.sys.Process.pid().to_u64())?
-            let why = setup_locked(ctx, rec, command, jobs, before.is_some(), watcher)?
+            let hold = if before.is_some() { rec.id.clone() } else { "" }
+            let why = run_setup(ctx, checkout_path(ctx, rec), hold, worker_env(ctx, rec), command, jobs, watcher)?
             // One that came after the setup had ended is meant for us all the same.
             if why.is_empty() && std.sys.Signals.try_recv(watcher)?.is_some() { "interrupted" } else { why }
         } catch {
@@ -137,40 +184,4 @@ pub fn setup(ctx: Ctx, rec: Record, command: str, jobs: u64) -> str
     std.sys.Signals.close(move watcher)?
     if before is .Some(was) { vacate(ctx, was)? }
     ran?
-}
-
-fn setup_locked(ctx: Ctx, rec: Record, command: str, jobs: u64, ours: bool, watcher: std.sys.SignalWatcher) -> str
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { std.sys.IoError, gitd.Error }
-{
-    let slot = setup_slot(ctx, jobs, watcher)?
-    match move slot {
-        .None => return "interrupted",
-        .Some(held) => {
-            defer std.sys.Fs.Lock.release(move held)
-            let co = checkout_path(ctx, rec)
-            let before = pending(co)?
-            let cmd = std.sys.command("sh")
-            let words: Vec<str> = [
-                "-c", "$SETUP$command", "gitd-setup", ctx.program.clone(), ctx.root.clone(), rec.id.clone(), if ours { "hold" } else { "" },
-            ]
-            for a in words { std.sys.arg(mut cmd, a) }
-            cmd.cwd = co.clone()
-            cmd.env = .Some(gitd.gitcmd.environment(worker_env(ctx, rec)))
-            std.sys.Stdio.eprintln("gitd: setting up: $command")
-            // A session of its own, so that it can be ended with everything it started, and so that
-            // what would ask on the terminal fails at once instead of waiting unseen.
-            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-                stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, detached: true, reset_sigpipe: true,
-            })?
-            let waited: Result<str, std.sys.IoError> = try setup_wait(mut child, watcher)
-            std.sys.IoChild.abort(move child)
-            let why = waited?
-            let after = pending(co)?
-            if why.is_empty() && after != before {
-                std.sys.Stdio.eprintln("gitd: the setup changed files that git does not ignore:\n${printable(clip(after, 2000))}")
-            }
-            why
-        },
-    }
 }

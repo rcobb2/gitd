@@ -1,151 +1,53 @@
+// `gitd land`: merge finished branches on the keeper.
 namespace gitd.cli_land
 
-priv const USAGE: str = "usage: gitd land <repo> <branch> [--onto <branch> [--create]] [--json]\n"
+priv const USAGE: str = """
+usage: gitd land <repo> <branch>[:COMMIT]... [--onto BRANCH [--create]] [--check COMMAND] [--json]
 
-priv fn refused(msg: str) -> gitd.Error { .Refused { msg: msg.clone() } }
+Merges the branches in this order. One that conflicts is left out. With --check they are merged and tested
+together before the target moves, and one that makes the check fail is found and left out. With :COMMIT a branch
+is landed only if it is still there. Exit status 0 when all of them landed.
+"""
 
-priv fn branch_ref(branch: str) -> str fails { gitd.Error } {
-    let name = "refs/heads/$branch"
-    if !gitd.refs.valid_ref_name(name) { fail refused("invalid branch name: $branch") }
-    name
-}
-
-priv fn tip(repo: git.Repo, name: str) -> git.Oid
-    needs { std.sys.Fs } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let r = try { git.refs.read_ref(repo, name)? } catch {
-        git.Error.RefNotFound => return git.Oid.zero(.Sha1),
-        _ => ?,
-    }
-    let .Direct { oid } = r.target else { fail refused("cannot land a symbolic branch: $name") }
-    oid
-}
-
-priv fn run_git(dir: str, args: Vec<str>) -> gitd.gitcmd.Finished
-    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let safe: Vec<str> = ["--no-replace-objects", "-c", "core.fsync=loose-object",
-        "-c", "commit.gpgsign=false", "-c", "user.name=gitd", "-c", "user.email=gitd@localhost"]
-    for arg in args { safe.push(arg.clone()) }
-    gitd.gitcmd.exec(dir, safe, [], gitd.gitcmd.LOCAL_TIMEOUT_NS, 0)?
-}
-
-priv fn ancestor(dir: str, a: git.Oid, b: git.Oid) -> bool
-    needs { std.sys.Env, std.sys.Process } fails { gitd.Error, std.sys.IoError } {
-    let args: Vec<str> = ["merge-base", "--is-ancestor", a.to_hex(), b.to_hex()]
-    let result = run_git(dir, args)?
-    if result.code > 1 { fail gitd.gitcmd.failure(args, result) }
-    result.code == 0
-}
-
-priv fn merge(dir: str, base: git.Oid, source: git.Oid, branch: str, onto: str) -> git.Oid
-    needs { std.sys.Env, std.sys.Process } fails { gitd.Error, git.Error, std.sys.IoError } {
-    if base.is_zero() || ancestor(dir, base, source)? { return source }
-    if ancestor(dir, source, base)? { return base }
-    // Git's in-core merge leaves no index, checkout, or refs to clean up. A failed merge
-    // can leave unreferenced objects, which ordinary keeper maintenance preserves.
-    let args: Vec<str> = ["merge-tree", "--write-tree", "--name-only", "--no-messages", base.to_hex(), source.to_hex()]
-    let result = run_git(dir, args)?
-    if result.code == 1 {
-        let lines = std.sys.decode_utf8_lossy(result.stdout).lines()
-        let paths: Vec<str> = []
-        for i in 1..lines.len() {
-            if lines[i].is_empty() { break }
-            paths.push(lines[i].clone())
-        }
-        fail refused("merge conflict: ${std.text.join(paths, ", ")}; resolve on $branch, push it, and run gitd land again")
-    }
-    if result.code != 0 { fail gitd.gitcmd.failure(args, result) }
-    let tree = std.sys.decode_utf8_lossy(result.stdout).trim()
-    let args: Vec<str> = ["commit-tree", tree, "-p", base.to_hex(), "-p", source.to_hex(), "-m", "Land $branch onto $onto"]
-    let result = run_git(dir, args)?
-    if result.code != 0 { fail gitd.gitcmd.failure(args, result) }
-    let hex = std.sys.decode_utf8_lossy(result.stdout).trim()
-    git.Oid.from_hex(std.bytes.of_str(hex).view_of())?
-}
-
-priv fn advance(repo: git.Repo, path: str, source_ref: str, source: git.Oid, target_ref: str, base: git.Oid, next: git.Oid)
-    needs { std.sys.Fs, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
-    let lane = gitd.sync.settled_lane(repo, path)?
-    defer std.sys.Fs.Lock.release(move lane)
-    if gitd.sync.journal_pending(repo)? { fail refused("keeper is recovering this repository; run gitd land again") }
-    if tip(repo, source_ref)? != source { fail refused("source branch moved; run gitd land again") }
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let done = gitd.refs.apply(repo, [gitd.refs.Update { name: target_ref.clone(), old: base, new: next }], false, now)?
-    if done[0] is .Err(e) { fail e.clone() }
-}
-
-priv fn land(root: str, name: str, branch: str, onto: str, create: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
-    fails { gitd.Error, git.Error, std.sys.IoError } {
-    if gitd.config.load(root)?.role != .Keeper { fail refused("run gitd land on the keeper") }
-    let source_ref = branch_ref(branch)?
-    let repo = gitd.repo.open(root, name)?
-    let target_ref = if onto.is_empty() {
-        let .Symbolic { target } = git.refs.read_head(repo)?.target else {
-            fail refused("there is no default branch; use --onto")
-        }
-        if !target.starts_with("refs/heads/") || !gitd.refs.valid_ref_name(target) {
-            fail refused("invalid default branch; use --onto")
-        }
-        target
-    } else { branch_ref(onto)? }
-    if target_ref.starts_with("refs/heads/conflict/") { fail refused("land a conflict branch onto a regular branch") }
-    let running = std.sys.Fs.lock_path("${repo.common_dir}/${gitd.maintain.PUSH_LOCK}", .Shared)?
-    defer std.sys.Fs.Lock.release(move running)
-    let source = tip(repo, source_ref)?
-    if source.is_zero() { fail refused("branch $branch is missing on the keeper; push it first") }
-    let base = tip(repo, target_ref)?
-    let target = target_ref[11..target_ref.len()].clone()
-    // A new repository may land its first branch; elsewhere a missing target is a typing mistake.
-    if base.is_zero() && !onto.is_empty() && !create {
-        fail refused("there is no branch $target; add --create to make it")
-    }
-    let next = merge(repo.common_dir, base, source, branch, target)?
-    // Verify the candidate before taking the sync lock. Ref changes under the lock
-    // still compare-and-swap against the exact tip used for the merge.
-    let store = gitd.objread.open(repo)?
-    defer gitd.objread.Store.close(move store)
-    // The target's own history was checked when it arrived. With known damage nothing is taken for granted.
-    let sound = !base.is_zero() && gitd.sync.damaged_names(repo)?.is_empty()
-    let trusted: Vec<git.Oid> = if sound { [base] } else { [] }
-    if store.read_header(next)?.kind != git.ObjectKind.Commit ||
-        !gitd.reach.connected(repo, mut store, [next], trusted, true)? {
-        fail refused("cannot land a branch with incomplete history")
-    }
-    std.sys.Fs.make_dir_all("$root/sync-status")?
-    advance(repo, gitd.sync.repo_lane(root, name), source_ref, source, target_ref, base, next)?
-    let _ = try gitd.sync.wake(root, name, true)
-    target
+priv fn text(r: gitd.land.Report) -> str {
+    let out = ""
+    for l in r.landed { out.push("landed ${l.branch} onto ${r.target}\n") }
+    out
 }
 
 pub fn command(root: str, words: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     if words.len() == 1 && (words[0] == "help" || words[0] == "--help") {
-        let _ = try std.sys.Stdio.write_out(USAGE)
+        let _ = try std.sys.Stdio.write_out("${USAGE.trim()}\n")
         return 0
     }
-    let positional: Vec<str> = []
-    let json = false
-    let create = false
-    for word in words {
-        match word { "--json" => json = true, "--create" => create = true, _ => positional.push(word.clone()) }
+    let spec = gitd.cli_worker.Spec { values: ["--onto", "--check"], switches: ["--create"] }
+    let parsed = gitd.cli_worker.parse(words, spec)
+    let usable = parsed is .Some(p) && p.args.len() >= 2 && p.run.is_empty()
+        && !(p.has("--create") && p.value("--onto").is_empty())
+    let .Some(w) = parsed else { std.sys.Stdio.eprintln(USAGE.trim()); return 2 }
+    if !usable { std.sys.Stdio.eprintln(USAGE.trim()); return 2 }
+    let branches = w.args[1..w.args.len()].to_vec()
+    let opts = gitd.land.Opts { onto: w.value("--onto"), create: w.has("--create"), check: w.value("--check") }
+    let report = gitd.land.Report {}
+    let ended: Result<(), gitd.Error> = try {
+        try { gitd.land.land(root, w.args[0], branches, opts, mut report)? } catch {
+            gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.NotFound { msg } => fail gitd.Error.Refused { msg: msg.clone() },
+            std.sys.IoError { kind, path } => fail gitd.Error.Refused { msg: "$path: $kind" },
+            _ => fail gitd.Error.Refused { msg: "the branches could not be landed" },
+        }
     }
-    let n = positional.len()
-    if (n != 2 || create) && (n != 4 || positional[2] != "--onto" || positional[3].is_empty()) {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
+    if ended is .Err(e) { report.error = e.message() }
+    // One branch without a check has always answered with the target's name alone.
+    let plain = branches.len() == 1 && opts.check.is_empty()
+    let good = report.left.is_empty() && report.error.is_empty()
+    if w.has("--json") {
+        if !plain { let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n") }
+        else if good { let _ = try std.sys.Stdio.write_out("${std.json.encode(report.target)}\n") }
+    } else { let _ = try std.sys.Stdio.write_out(text(report)) }
+    for l in report.left {
+        if plain { std.sys.Stdio.eprintln("gitd: ${l.reason}") } else { std.sys.Stdio.eprintln("gitd: left out ${l.branch}: ${l.reason}") }
     }
-    let onto = if n == 4 { positional[3].clone() } else { "" }
-    try {
-        let branch = positional[1].clone()
-        let target = land(root, positional[0], branch, onto, create)?
-        let text = if json { "${std.json.encode(target)}\n" } else { "landed $branch onto $target\n" }
-        std.sys.Stdio.write_out(text)?
-        0
-    } catch {
-        gitd.Error.Refused { msg } | gitd.Error.Conflict { msg } | gitd.Error.NotFound { msg } => {
-            std.sys.Stdio.eprintln("gitd: $msg"); 1
-        },
-        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("gitd: $path: $kind"); 1 },
-        _ => { std.sys.Stdio.eprintln("gitd: the branch could not be landed"); 1 },
-    }
+    if !report.error.is_empty() { std.sys.Stdio.eprintln("gitd: ${report.error}") }
+    if good { 0 } else { 1 }
 }

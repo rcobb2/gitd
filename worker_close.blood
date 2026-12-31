@@ -158,6 +158,13 @@ fn make_removable(co: str) needs { std.sys.Process } {
     let _ = try std.sys.run_bytes(cmd, 0)
 }
 
+/// Deletes a checkout nobody's work is in, as far as that is possible.
+pub fn remove_checkout(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    make_removable(dir)
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
 // `close` is usually run from inside the checkout it is about to delete.
 fn step_out(ctx: Ctx, co: str) needs { std.sys.Fs, gitd.proc.Native } fails { std.sys.IoError } {
     if !std.os.windows() || !std.sys.Fs.exists(co)? { return }

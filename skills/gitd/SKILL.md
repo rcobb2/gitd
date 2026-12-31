@@ -57,6 +57,8 @@ or wrong. Run `gitd worker history` first to download the rest.
 
 A push to `main` may be refused as protected. Do not look for a way around it: push your own branch and say it is
 ready. `gitd land <repo> <branch>` merges it on the keeper; run it only if you were asked to.
+`gitd land <repo> <branch>... --check COMMAND` tests several together and leaves out the one that breaks them. Left out
+for a conflict or a failed check: merge `main` into your branch, fix it there, push, and say it is ready again.
 
 ## Subagents
 

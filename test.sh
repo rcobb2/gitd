@@ -14,7 +14,7 @@ step check blood check
 step build blood build -o "$bin"
 [ $failed = 0 ] || exit 1
 step unit blood test
-suites="e2e access worker"
+suites="e2e access worker land"
 [ "${1:-}" = quick ] || suites="$suites swarm server publish secret sync sync_faults shadow"
 for s in $suites; do step "$s" python3 -I "tests/$s.py" "$bin"; done
 if [ "${1:-}" != quick ]; then step sync_model python3 -I tests/sync_model.py "$bin" --seed 1 --rounds 3 --ops 12; fi

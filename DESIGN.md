@@ -131,7 +131,18 @@ fetch from the followed remote calls `repo.adopt_head`: the other side's default
 branch. `agent/*` and `conflict/*` never count. HEAD is not replicated afterwards; `gitd default` sets it per keeper.
 
 `land` runs on the keeper: `merge-tree --write-tree` without a checkout, a connectivity check, then one
-compare-and-swap under the repo lane after checking that the source has not moved. It never forces.
+compare-and-swap under the repo lane. It never forces. Commits added to a source meanwhile stay out; one that was
+rewritten or deleted is dropped. Lands without a check take turns (`gitd/land-turn`): they are short, and would
+otherwise overtake each other until one gives up.
+
+Several branches make a chain, each merge on top of the one before, so that any prefix can go in as it was tested.
+`--check` tries the whole chain, and on failure halves it for the first prefix that fails. The prefix before it lands,
+its last branch is left out, and a new chain is built from the rest. Conflicts count only once a chain went in whole:
+the other side may have been left out. If the first branch fails on the target, the target is tested too before anything is
+blamed. Verdicts are kept per tree for the run. The checkout (`land/<repo>/`) is a repository of its own that borrows the
+keeper's objects through `alternates`, so the command cannot reach the keeper's refs by accident; ignored files stay
+between checks. `gitd/land-lock` lets one checked land run per repository and tells the next that what it finds in
+`land/` is left over. No keeper lock is held while a check runs.
 
 ### upload, receive, serve
 Fetch, push and HTTP routing. `serve.App(Site { root, capability, door }, gates, stop)` is one `httpd.Handler`

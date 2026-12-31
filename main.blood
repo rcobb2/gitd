@@ -16,7 +16,7 @@ usage: gitd <command> [--root DIR]
   secret ...       store secrets and run commands with them
   sync ...         keeper-to-keeper replication
   shadow ...       inspect or restore an independent keeper backup
-  land ...         fast-forward or merge a branch on the keeper
+  land ...         merge finished branches on the keeper, tested together if you like
   publish ...      send finished branches to GitHub or another remote
 
 Run `gitd <command> help` for details. `gitd NAME ...` runs the program `gitd-NAME` if there is one:

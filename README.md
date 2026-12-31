@@ -8,7 +8,8 @@ A Git server for many coding agents at work on one machine, written in
 - **A keeper** is the server: one process and a folder of plain bare repos.
 - **Workers** are agents, or you. Each gets a small checkout of one branch, and what it does is saved as it goes. When
   one is killed, the next goes on from there.
-- **`gitd land`** merges what you like. `main` cannot be rewritten or deleted by a push.
+- **`gitd land`** merges what you like, and can test many finished branches in one go. `main` cannot be rewritten or
+  deleted by a push.
 - **[gitd-swarm](https://github.com/rcobb2/gitd-swarm)**, a separate program, keeps N agents busy with a list of tasks.
 
 ```
@@ -92,6 +93,24 @@ Finished branches then go in on purpose, as a fast-forward or a clean merge, nev
 ```sh
 gitd land project agent/laptop/tidy-dingo-ce822b/fix-the-parser      # --onto BRANCH for another
 ```
+
+With many agents, testing every branch on its own before it goes in becomes the slow part. So name several, and a check:
+
+```sh
+gitd land project topic-a topic-b topic-c --check './test.sh quick'
+```
+
+They are merged one after the other in a checkout of its own and tested once, together. If the check passes, `main` moves
+to exactly what was tested. If it fails, gitd halves the list to find the first branch that breaks it, lands the ones
+before it, leaves that one out and tests the rest again. Eight good branches take one check, eight with one bad about
+six. A branch that conflicts is left out as well, and `main` failing by itself is reported as such, not blamed on a branch.
+
+- Every branch is either landed or left out with a reason; `--json` lists both. The exit status is 0 when all landed.
+- `BRANCH:COMMIT` lands a branch only if it is still at the commit you reviewed. Commits pushed to a branch during the
+  check do not go in.
+- If `main` moves during the check, the result is merged and tested again. One checked land per repo runs at a time.
+- `setup.project` runs first. The check runs as you, on the keeper: it is the branches' code, so land what you would run.
+- A check that fails at random gets an innocent branch left out. It stays where it is; land it again.
 
 This prevents accidents, not malice: agents running as your own user can edit the config or the files. A real
 boundary needs a separate user or container for them. `unsafe-push.project = yes` lets this machine rewrite the
