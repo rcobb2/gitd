@@ -310,6 +310,14 @@ def told_at_any_moment(r):
             assert not inside and process.returncode < 0, (process.returncode, err)
         r.clean()
     assert said > 20, said
+    # Just after the target has moved, with a checkout that takes a while to delete.
+    r.commit("last", "main", {"last": "x"})
+    ref, was = r.bare / "refs/heads/main", r.tip()
+    process = r.start("last", "--json", "--check", "mkdir cache && cd cache && seq 20000 | xargs touch")
+    wait(lambda: ref.exists() and ref.read_text().strip() != was)
+    process.send_signal(signal.SIGINT)
+    assert landed(r.end(process, 0)) == ["last"]
+    r.clean()
 
 
 def gone_objects(r):
