@@ -13,6 +13,7 @@ A Git server for many coding agents at work on one machine, written in
 - **[gitd-swarm](https://github.com/rcobb2/gitd-swarm)**, a separate program, keeps N agents busy with a list of tasks.
 - **[git-remote-gitd](https://github.com/rcobb2/git-remote-gitd)**, another one, gives a repo on several keepers one address,
   `gitd://project`, that works while any of them is up.
+- **[gitd-web](https://github.com/rcobb2/gitd-web)**, a third, shows it all in a browser: agents, branches, checks and changes.
 
 ```
  agent ─┐
