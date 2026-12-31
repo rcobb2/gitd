@@ -188,9 +188,9 @@ def named_commit(r):
     for wrong in ("a:123", "a:" + newer + "0", "a:zzzzzzzz", "a:", "a::" + newer, "nope", "-x"):
         assert r.start(wrong).wait(20) != 0, wrong
     # Each is in one list or the other, also when it never came to merging.
-    for args in (["a", "a"], ["a", "b", "--onto", "missing"], ["a", "b", "--onto", "bad..name"]):
+    for args in (["a", "a"], ["a:1234567", "a"], ["a", "b", "--onto", "missing"], ["a", "b", "--onto", "bad..name"]):
         got = r.land(*args, code=1)
-        assert got["error"] and set(left(got)) == set(args[:2]) and not got["landed"], got
+        assert got["error"] and set(left(got)) == {a.split(":")[0] for a in args[:2]} and len(got["left"]) == len(left(got)) and not got["landed"], got
 
 
 def held(r):
@@ -320,6 +320,31 @@ def told_at_any_moment(r):
     r.clean()
 
 
+def stops_while_sync_works(r):
+    """The lane belongs to a sync round, or a round has left its journal."""
+    import fcntl, hashlib
+    r.commit("a", r.base, {"a": "x"})
+    r.land("a", "--onto", "warm", "--create")
+    was = r.tip()
+    key = hashlib.sha256(b"p").hexdigest()[:32]
+    lanes = [p for p in (r.root / "sync-status").iterdir() if key in p.name]
+    assert lanes, list((r.root / "sync-status").iterdir())
+    with lanes[0].open() as lane:
+        fcntl.flock(lane, fcntl.LOCK_EX)
+        for args in (["a"], ["a", "--check", "true"]):
+            process = r.start(*args)
+            time.sleep(0.7)
+            assert process.poll() is None, "did not wait: the wrong lock?"
+            process.send_signal(signal.SIGTERM)
+            began = time.monotonic()
+            _, err = process.communicate(timeout=20)
+            assert process.returncode == 1 and "interrupted" in err and time.monotonic() - began < 2 and r.tip() == was, err
+        process = r.start("a", "--json")
+        time.sleep(0.5)
+    assert r.end(process, 0) == "main" and r.tip() != was
+    r.clean()
+
+
 def gone_objects(r):
     process, go = held(r)
     was = r.tip()
@@ -393,7 +418,7 @@ def plain(r):
 
 
 CASES = [one_check_for_all, finds_the_bad_one, several_bad, only_together, broken_target, conflicts, named_commit,
-         target_moves, source_moves, told_to_stop, killed, setup, nothing_carried_over, told_at_any_moment, gone_objects, check_makes_a_mess, side_by_side, incomplete, plain]
+         target_moves, source_moves, told_to_stop, killed, setup, nothing_carried_over, told_at_any_moment, stops_while_sync_works, gone_objects, check_makes_a_mess, side_by_side, incomplete, plain]
 failed = 0
 for case in CASES:
     if len(sys.argv) > 2 and case.__name__ not in sys.argv[2:]:

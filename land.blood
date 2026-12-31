@@ -169,12 +169,33 @@ fn whole(repo: git.Repo, base: git.Oid, commit: git.Oid) -> bool
     gitd.reach.connected(repo, mut store, [commit], old, true)?
 }
 
+/// `sync.settled_lane`, given up for a signal.
+fn lane_of(repo: git.Repo, lane: str, watcher: std.sys.SignalWatcher) -> std.sys.Fs.Lock
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { gitd.Error, std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let free = gitd.worker.first_free([lane.clone()], "waiting for a sync round", watcher)?
+        match move free {
+            .None => fail refused(INTERRUPTED),
+            .Some(held) => {
+                let pending = gitd.sync.journal_pending(repo) catch { _ => false }
+                if !pending || std.sys.Clock.now() >= deadline { return move held }
+                std.sys.Fs.Lock.release(move held)
+            },
+        }
+        if std.sys.Signals.try_recv(watcher)?.is_some() { fail refused(INTERRUPTED) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
 enum Moved { Done, Target, Source }
 
 /// Moves the target from `base` to the last of `steps`, unless it or one of the branches is no longer what we
 /// worked with. New commits on a branch do not matter: what was there when we were asked goes in.
-fn advance(repo: git.Repo, lane: str, target_ref: str, base: git.Oid, steps: Vec<Step>) -> Moved
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { gitd.Error, git.Error, std.sys.IoError } {
+fn advance(repo: git.Repo, lane: str, target_ref: str, base: git.Oid, steps: Vec<Step>,
+    watcher: std.sys.SignalWatcher) -> Moved
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { gitd.Error, git.Error, std.sys.IoError } {
     let seen: Vec<git.Oid> = []
     for step in steps {
         let now = tip(repo, step.item.ref_name)?
@@ -182,8 +203,9 @@ fn advance(repo: git.Repo, lane: str, target_ref: str, base: git.Oid, steps: Vec
         if !kept { return .Source }
         seen.push(now)
     }
-    let lane = gitd.sync.settled_lane(repo, lane)?
+    let lane = lane_of(repo, lane, watcher)?
     defer std.sys.Fs.Lock.release(move lane)
+    if std.sys.Signals.try_recv(watcher)?.is_some() { fail refused(INTERRUPTED) }
     if gitd.sync.journal_pending(repo)? { fail refused("keeper is recovering this repository; run gitd land again") }
     if tip(repo, target_ref)? != base { return .Target }
     for i in 0..steps.len() {
@@ -248,16 +270,16 @@ pub fn land(root: str, name: str, words: Vec<str>, opts: Opts, watcher: std.sys.
     let target = target_ref[11..target_ref.len()].clone()
     report.target = target.clone()
     let items: Vec<Item> = []
+    let named = Set.new<str>()
     for word in words {
+        let branch = word.split(":")[0].clone()
+        if !named.insert(branch.clone()) { fail refused("$branch is named twice") }
         let found: Result<Item, gitd.Error> = try {
             try { item_of(repo, word)? } catch { gitd.Error.Refused { msg } => fail refused(msg), _ => fail refused("cannot be read") }
         }
         match found {
-            .Ok(item) => {
-                for other in items { if other.branch == item.branch { fail refused("${item.branch} is named twice") } }
-                items.push(item)
-            },
-            .Err(e) => report.left.push(Left { branch: word.split(":")[0].clone(), commit: "", reason: e.message() }),
+            .Ok(item) => items.push(item),
+            .Err(e) => report.left.push(Left { branch, commit: "", reason: e.message() }),
         }
     }
     // A new repository may land its first branch; elsewhere a missing target is a typing mistake.
@@ -324,7 +346,7 @@ fn Job.rounds(job: Job, watcher: std.sys.SignalWatcher, mut items: Vec<Item>, mu
             if !lab.command.is_empty() && !whole(job.repo, base, steps[good - 1].commit)? {
                 fail refused("objects of the merge are gone, by `git gc` perhaps; run gitd land again")
             }
-            match advance(job.repo, lane, job.target_ref, base, steps[0..good].to_vec())? {
+            match advance(job.repo, lane, job.target_ref, base, steps[0..good].to_vec(), watcher)? {
                 .Done => {},
                 .Target => {
                     lost += 1
